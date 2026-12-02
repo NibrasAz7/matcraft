@@ -8705,7 +8705,15 @@ impl Session {
                     _ if name == "bar" => SeriesKind::Bar,
                     _ => SeriesKind::Line,
                 };
-                let out = self.add_series(kind, args)?;
+                let mut v = self.eval_args(args)?;
+                let bar_opts = if kind == SeriesKind::Bar { Some(Self::bar_options(&mut v)?) } else { None };
+                // Without `hold`, add_series replaces the axes contents.
+                let before = if self.figure_mut().hold { self.figure_mut().series.len() } else { 0 };
+                let out = self.add_series_vals(kind, v)?;
+                if let Some((stacked, width)) = bar_opts {
+                    // One call's columns form side-by-side groups or stacks.
+                    self.layout_bars(before, stacked, width);
+                }
                 {
                     // Set the scale *after* add_series — a `!hold` replace
                     // resets axis state to linear defaults.
@@ -9785,21 +9793,26 @@ impl Session {
                 Ok(Some(Value::Num(n)))
             }
             "barh" => {
-                let v = self.eval_args(args)?;
-                let (values, positions) = match v.len() {
-                    1 => {
-                        let y = v[0].to_matrix()?;
-                        (y, None)
-                    }
-                    _ => {
-                        let x = v[0].to_matrix()?;
-                        let y = v[1].to_matrix()?;
-                        (y, Some(x))
-                    }
+                let mut v = self.eval_args(args)?;
+                let (stacked, width) = Self::bar_options(&mut v)?;
+                let nnum = v.iter().take_while(|a| matches!(a, Value::Mat(_) | Value::Num(_))).count();
+                let (values, positions) = match nnum {
+                    1 => (v[0].to_matrix()?, None),
+                    2 => (v[1].to_matrix()?, Some(v[0].to_matrix()?)),
+                    _ => return Err(LangError::new("barh needs (y), (x, y) and optional width/style/colour", 0)),
+                };
+                // An optional colour spec (`'r'`) after the data.
+                let spec = match v.get(nnum) {
+                    Some(Value::Str(s)) if !is_plot_prop(s) => matplot::LineSpec::parse(s),
+                    _ => matplot::LineSpec::new(),
                 };
                 if !self.figure_mut().hold {
                     self.figure_mut().reset_axes();
                 }
+                let first = self.figure_mut().series.len();
+                // A vector (row or column) is one series; a matrix has one
+                // series per column and one group per row.
+                let values = if values.rows() == 1 { values.transpose() } else { values };
                 let rows = values.rows();
                 let cols = values.cols();
                 let pos: Vec<f64> = match positions {
@@ -9808,10 +9821,11 @@ impl Session {
                 };
                 for c in 0..cols {
                     let vals: Vec<f64> = (0..rows).map(|r| values.get(r, c).unwrap_or(f64::NAN)).collect();
-                    let shift = if cols > 1 { (c as f64 - (cols as f64 - 1.0) / 2.0) * 0.8 / cols as f64 } else { 0.0 };
-                    let ypos: Vec<f64> = pos.iter().map(|&p| p + shift).collect();
-                    self.figure_mut().push(SeriesKind::BarH, vals, ypos, matplot::LineSpec::new());
+                    // A colour spec applies to a lone series; columns cycle.
+                    let sp = if cols == 1 { spec.clone() } else { matplot::LineSpec::new() };
+                    self.figure_mut().push(SeriesKind::BarH, vals, pos.clone(), sp);
                 }
+                self.layout_bars(first, stacked, width);
                 Ok(None)
             }
             "annotation" => {
@@ -10019,8 +10033,80 @@ impl Session {
     /// Parse `plot`-family arguments into series on the current figure:
     /// `(y)`, `(x, y)`, `(x, y, spec)`, and multi-triplets; matrix `y`
     /// expands to one series per column.
-    fn add_series(&mut self, kind: matplot::SeriesKind, args: &[Expr]) -> Result<Option<Value>, LangError> {
-        let v = self.eval_args(args)?;
+    /// `bar`/`barh` options the generic series path doesn't know: the
+    /// `'grouped'`/`'stacked'`/`'hist'`/`'histc'` style word, a trailing
+    /// width scalar (`bar(y, 0.5)`, `bar(x, y, 0.5)`) and a `'BarWidth'`
+    /// pair. Removes them from `v`; returns `(stacked, width)`.
+    fn bar_options(v: &mut Vec<Value>) -> Result<(bool, Option<f64>), LangError> {
+        let mut stacked = false;
+        let mut width = None;
+        let mut i = 0;
+        while i < v.len() {
+            match v.get(i) {
+                Some(Value::Str(s)) if matches!(s.to_ascii_lowercase().as_str(), "grouped" | "stacked" | "hist" | "histc") => {
+                    stacked |= s.eq_ignore_ascii_case("stacked");
+                    v.remove(i);
+                }
+                Some(Value::Str(s)) if s.eq_ignore_ascii_case("barwidth") => {
+                    let w = v.get(i + 1).ok_or_else(|| LangError::new("bar: 'BarWidth' needs a value", 0))?.scalar()?;
+                    width = Some(w);
+                    v.drain(i..(i + 2).min(v.len()));
+                }
+                _ => i += 1,
+            }
+        }
+        // Leading numeric arguments: (y), (x, y) and an optional width.
+        let nnum = v.iter().take_while(|a| matches!(a, Value::Mat(_) | Value::Num(_))).count();
+        let numel = |k: usize| v.get(k).and_then(|a| a.to_matrix().ok()).map(|m| m.numel()).unwrap_or(0);
+        if nnum == 3 || (nnum == 2 && numel(1) == 1 && numel(0) > 1) {
+            width = Some(v.remove(nnum - 1).scalar()?);
+        }
+        if let Some(w) = width {
+            if !(w.is_finite() && w > 0.0) {
+                return Err(LangError::new("bar: width must be a positive number", 0));
+            }
+        }
+        Ok((stacked, width))
+    }
+
+    /// Lay out the bar series a `bar`/`barh` call just added (from index
+    /// `first`): side-by-side groups, or cumulative stacks where positive
+    /// and negative values stack separately, plus the bar width.
+    fn layout_bars(&mut self, first: usize, stacked: bool, width: Option<f64>) {
+        let fig = self.figure_mut();
+        let added = fig.series.len().saturating_sub(first);
+        if stacked && added > 0 {
+            let n = fig.series.iter().skip(first).map(|s| s.x.len().min(s.y.len())).max().unwrap_or(0);
+            let (mut pos, mut neg) = (vec![0.0; n], vec![0.0; n]);
+            for s in fig.series.iter_mut().skip(first) {
+                let horizontal = s.kind == matplot::SeriesKind::BarH;
+                let vals = if horizontal { &mut s.x } else { &mut s.y };
+                let mut base = Vec::with_capacity(vals.len());
+                for (i, v) in vals.iter_mut().enumerate() {
+                    let acc = if *v >= 0.0 { pos.get_mut(i) } else { neg.get_mut(i) };
+                    match acc {
+                        Some(acc) if v.is_finite() => {
+                            base.push(*acc);
+                            *acc += *v;
+                            *v = *acc;
+                        }
+                        _ => base.push(0.0),
+                    }
+                }
+                s.bar.base = base;
+                s.bar.width = width;
+            }
+            return;
+        }
+        for (k, s) in fig.series.iter_mut().skip(first).enumerate() {
+            if added > 1 {
+                s.bar.group = Some((k, added));
+            }
+            s.bar.width = width;
+        }
+    }
+
+    fn add_series_vals(&mut self, kind: matplot::SeriesKind, v: Vec<Value>) -> Result<Option<Value>, LangError> {
         if let Some(Value::Object(o)) = v.first() {
             if o.class_name == "graph" || o.class_name == "digraph" {
                 return self.plot_graph_object(o);
@@ -19640,6 +19726,42 @@ mod tests {
         assert_eq!(mat_of(&s, "GX"), vec![0.5, 1.0, 1.5, 0.5, 1.0, 1.5, 0.5, 1.0, 1.5]);
         assert_eq!(mat_of(&s, "GY"), vec![6.0, 8.0, 10.0, 8.0, 10.0, 12.0, 10.0, 12.0, 14.0]);
         assert!(s.run("gradient([1 2 3], [0 1])").is_err());
+    }
+
+    #[test]
+    fn bar_groups_stacks_and_widths() {
+        use matplot::SeriesKind;
+        let mut s = Session::new();
+        // Matrix columns of one call are grouped side by side.
+        s.run("bar([1 2 3; 4 5 6]);").unwrap();
+        let groups: Vec<_> = s.figures()[0].series.iter().map(|x| x.bar.group).collect();
+        assert_eq!(groups, vec![Some((0, 3)), Some((1, 3)), Some((2, 3))]);
+        // A scalar after the data is the bar width, not y data.
+        s.run("bar([3 5 2 7], 0.4);").unwrap();
+        let f = &s.figures()[0];
+        assert_eq!(f.series.len(), 1);
+        assert_eq!(f.series[0].bar.width, Some(0.4));
+        assert_eq!(f.series[0].y, vec![3.0, 5.0, 2.0, 7.0]);
+        // Stacked: positives and negatives accumulate separately.
+        s.run("bar([1 2 3; -1 2 -2], 'stacked');").unwrap();
+        let f = &s.figures()[0];
+        assert_eq!(f.series[0].y, vec![1.0, -1.0]);
+        assert_eq!(f.series[2].y, vec![6.0, -3.0]);
+        assert_eq!(f.series[2].bar.base, vec![3.0, -1.0]);
+        assert!(f.series.iter().all(|x| x.bar.group.is_none()));
+        // barh of a row vector is one series at y = 1..n.
+        s.run("barh([3 5 2 7]);").unwrap();
+        let f = &s.figures()[0];
+        assert_eq!(f.series.len(), 1);
+        assert_eq!(f.series[0].kind, SeriesKind::BarH);
+        assert_eq!(f.series[0].y, vec![1.0, 2.0, 3.0, 4.0]);
+        // Bars under hold overlay instead of grouping.
+        s.run("bar([1 2 3]); hold on; bar([3 2 1]); hold off;").unwrap();
+        assert!(s.figures()[0].series.iter().all(|x| x.bar.group.is_none()));
+        // The limits leave room for the end bars: [0.5, 4.5] padded.
+        s.run("bar([3 5 2 7]);").unwrap();
+        let (x0, x1, _, _) = matplot::view_limits(&s.figures()[0]);
+        assert!(x0 < 0.6 && x1 > 4.4, "{x0} {x1}");
     }
 
     #[test]

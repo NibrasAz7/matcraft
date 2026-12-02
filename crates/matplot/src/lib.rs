@@ -32,7 +32,22 @@ pub struct Series {
     pub colors: Vec<Rgb>,
     /// `quiver`/`quiver3` vectors paired with `x`/`y`/`z` bases.
     pub vectors: Vec<(f64, f64, f64)>,
+    /// `bar`/`barh` layout: grouping, stacking base and width.
+    pub bar: BarLayout,
     pub spec: LineSpec,
+}
+
+/// How a `bar`/`barh` series sits in its slot.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BarLayout {
+    /// `(series index, series count)` for the columns of one `bar(Y)` call:
+    /// drawn side by side (MATLAB groups one call's columns; bars added
+    /// under `hold on` overlay).
+    pub group: Option<(usize, usize)>,
+    /// Per-point bottom for `'stacked'` bars (empty: the zero baseline).
+    pub base: Vec<f64>,
+    /// `BarWidth`: the fraction of the slot a lone bar fills (default 0.8).
+    pub width: Option<f64>,
 }
 
 impl Series {
@@ -719,6 +734,7 @@ impl Figure {
         }
         self.series.push(Series {
             kind,
+            bar: BarLayout::default(),
             x,
             y,
             z: Vec::new(),
@@ -740,6 +756,7 @@ impl Figure {
         }
         self.series.push(Series {
             kind: SeriesKind::Line3,
+            bar: BarLayout::default(),
             x,
             y,
             z,
@@ -774,6 +791,7 @@ impl Figure {
         }
         self.series.push(Series {
             kind,
+            bar: BarLayout::default(),
             x,
             y,
             z,
@@ -802,6 +820,7 @@ impl Figure {
         }
         self.series.push(Series {
             kind: SeriesKind::Dendrogram,
+            bar: BarLayout::default(),
             x,
             y,
             z,
@@ -823,6 +842,7 @@ impl Figure {
         }
         self.series.push(Series {
             kind,
+            bar: BarLayout::default(),
             x,
             y,
             z,
@@ -843,6 +863,7 @@ impl Figure {
         spec.color = Some(CYCLE[0]);
         self.series.push(Series {
             kind: SeriesKind::Venn,
+            bar: BarLayout::default(),
             x: vec![-1.2, 1.2],
             y: vec![-1.2, 1.2],
             z: counts,
@@ -864,6 +885,7 @@ impl Figure {
         spec.color = Some(Rgb(0x77, 0x77, 0x77));
         self.series.push(Series {
             kind: SeriesKind::Graph,
+            bar: BarLayout::default(),
             x,
             y,
             z: adjacency,
@@ -884,6 +906,7 @@ impl Figure {
         spec.color = Some(self.next_color());
         self.series.push(Series {
             kind: SeriesKind::Pie,
+            bar: BarLayout::default(),
             x: Vec::new(),
             y: values,
             z: Vec::new(),
@@ -907,6 +930,7 @@ impl Figure {
         }
         self.series.push(Series {
             kind: SeriesKind::Text,
+            bar: BarLayout::default(),
             x: vec![x],
             y: vec![y],
             z: Vec::new(),
@@ -927,6 +951,7 @@ impl Figure {
     pub fn push_rgba(&mut self, x: Vec<f64>, y: Vec<f64>, rows: usize, cols: usize, rgba: Vec<u8>) {
         self.series.push(Series {
             kind: SeriesKind::ImageRgb,
+            bar: BarLayout::default(),
             x,
             y,
             z: Vec::new(),
@@ -1045,6 +1070,21 @@ fn view2d(fig: &Figure) -> (f64, f64, f64, f64) {
         if !fig.xlog && s.kind == SeriesKind::BarH {
             xmin = xmin.min(0.0);
             xmax = xmax.max(0.0);
+        }
+        // Bars are as wide as most of their slot: half a slot past the end
+        // positions keeps the first and last bars inside the axes.
+        let span_of = |v: &[f64]| v.iter().filter(|t| t.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &t| (a.min(t), b.max(t)));
+        if !fig.xlog && s.kind == SeriesKind::Bar {
+            let (lo, hi) = span_of(&s.x);
+            let h = bar_slot(&s.x) / 2.0;
+            xmin = xmin.min(lo - h);
+            xmax = xmax.max(hi + h);
+        }
+        if !fig.ylog && s.kind == SeriesKind::BarH {
+            let (lo, hi) = span_of(&s.y);
+            let h = bar_slot(&s.y) / 2.0;
+            ymin = ymin.min(lo - h);
+            ymax = ymax.max(hi + h);
         }
     }
     let (x0, x1) = limits(xmin, xmax, fig.xlim.map(|(a, b)| (tx(a), tx(b))));
@@ -1343,39 +1383,36 @@ fill=\"none\" stroke=\"{tick_col}\" stroke-width=\"1.2\"/>\n"
         };
         match s.kind {
             SeriesKind::Bar => {
-                // Bar width: 80% of the smallest x gap (in data space).
-                let mut gap = f64::INFINITY;
-                for i in 1..n {
-                    gap = gap.min((s.x[i] - s.x[i - 1]).abs());
-                }
-                let bw = if gap.is_finite() { gap * 0.8 } else { (x1 - x0) * 0.05 };
-                let bw_px = bw / xspan * aw;
-                let base = sy(0.0).clamp(ay, ay + ah);
+                let (bw, off) = bar_geom(s, &s.x);
+                let bw_px = (bw / xspan * aw).abs().max(1.0);
+                let off_px = off / xspan * aw * if fig.xrev { -1.0 } else { 1.0 };
+                let base0 = sy(0.0);
                 for i in 0..n {
                     if let Some((cx, top)) = pt(i) {
+                        // Stacked bars start where the previous series ended.
+                        let base = s.bar.base.get(i).map(|&b| sy(b)).filter(|b| b.is_finite()).unwrap_or(base0).clamp(ay, ay + ah);
                         let (yt, hh) = if top <= base { (top, base - top) } else { (base, top - base) };
                         o.push_str(&format!(
                             "<rect x=\"{:.2}\" y=\"{yt:.2}\" width=\"{bw_px:.2}\" height=\"{hh:.2}\" \
 fill=\"{col}\" fill-opacity=\"0.75\" stroke=\"{col}\" stroke-width=\"1\"/>\n",
-                            cx - bw_px / 2.0
+                            cx + off_px - bw_px / 2.0
                         ));
                     }
                 }
             }
             SeriesKind::BarH => {
-                let mut gap = f64::INFINITY;
-                for i in 1..n {
-                    gap = gap.min((s.y[i] - s.y[i - 1]).abs());
-                }
-                let bh = if gap.is_finite() { gap * 0.8 } else { (y1 - y0) * 0.05 };
-                let bh_px = (bh / yspan * ah).max(1.0);
-                let base = sx(0.0).clamp(ax, ax + aw);
+                let (bh, off) = bar_geom(s, &s.y);
+                let bh_px = (bh / yspan * ah).abs().max(1.0);
+                // Screen y grows downward unless the axis is reversed.
+                let off_px = -off / yspan * ah * if fig.yrev { -1.0 } else { 1.0 };
+                let base0 = sx(0.0);
                 for i in 0..n {
                     if let Some((val, pos)) = pt(i) {
+                        let base = s.bar.base.get(i).map(|&b| sx(b)).filter(|b| b.is_finite()).unwrap_or(base0).clamp(ax, ax + aw);
                         let (xl, w) = if val <= base { (val, base - val) } else { (base, val - base) };
                         o.push_str(&format!(
                             "<rect x=\"{xl:.2}\" y=\"{:.2}\" width=\"{w:.2}\" height=\"{bh_px:.2}\" fill=\"{col}\" fill-opacity=\"0.75\" stroke=\"{col}\" stroke-width=\"1\"/>\n",
-                            pos - bh_px / 2.0
+                            pos + off_px - bh_px / 2.0
                         ));
                     }
                 }
@@ -1843,6 +1880,40 @@ fill=\"#ffffff\" fill-opacity=\"0.9\" stroke=\"#cccccc\"/>\n"
 
 /// Half the median spacing of a coordinate vector — the cell half-width used
 /// to turn `imagesc` centre coordinates into cell edges.
+/// Smallest gap between bar positions — the slot one group occupies
+/// (1 for a single bar, as `bar(5)` draws a 0.8-wide bar).
+fn bar_slot(pos: &[f64]) -> f64 {
+    let mut gap = f64::INFINITY;
+    for w in pos.windows(2) {
+        let d = (w[1] - w[0]).abs();
+        if d > 0.0 && d.is_finite() {
+            gap = gap.min(d);
+        }
+    }
+    if gap.is_finite() {
+        gap
+    } else {
+        1.0
+    }
+}
+
+/// Width of one bar and its offset from the group centre, in data units.
+/// A lone series fills `BarWidth` (0.8) of the slot; `n` grouped series
+/// share a group `min(0.8, n/(n+1.5))` of the slot wide (scaled by
+/// `BarWidth / 0.8`) and sit side by side.
+fn bar_geom(s: &Series, pos: &[f64]) -> (f64, f64) {
+    let slot = bar_slot(pos);
+    let bw = s.bar.width.filter(|w| w.is_finite() && *w > 0.0).unwrap_or(0.8);
+    match s.bar.group {
+        Some((k, n)) if n > 1 => {
+            let nf = n as f64;
+            let w = slot * 0.8f64.min(nf / (nf + 1.5)) * (bw / 0.8) / nf;
+            (w, (k as f64 - (nf - 1.0) / 2.0) * w)
+        }
+        _ => (slot * bw, 0.0),
+    }
+}
+
 fn half_step(v: &[f64]) -> f64 {
     if v.len() < 2 {
         return 0.5;
