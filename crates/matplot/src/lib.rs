@@ -1029,7 +1029,7 @@ impl Figure {
     pub fn push_graph(&mut self, x: Vec<f64>, y: Vec<f64>, adjacency: Vec<f64>, labels: Vec<String>, directed: bool, colors: Vec<Rgb>) {
         let n = x.len();
         let mut spec = LineSpec::new();
-        spec.color = Some(Rgb(0x77, 0x77, 0x77));
+        spec.color = Some(CYCLE[0]);
         self.series.push(Series {
             kind: SeriesKind::Graph,
             bar: BarLayout::default(),
@@ -1931,7 +1931,10 @@ preserveAspectRatio=\"none\"{render} href=\"data:image/png;base64,{}\"/>\n",
             SeriesKind::Graph => {
                 let n = s.zshape.0;
                 let directed = s.levels.first().copied().unwrap_or(0.0) != 0.0;
-                let edge_color = s.spec.color.unwrap_or(Rgb(0x77, 0x77, 0x77)).hex();
+                // MATLAB's graph plot: thin half-transparent edges, arrows
+                // midway along directed edges, small filled nodes, labels to
+                // the upper right.
+                let edge_color = s.spec.color.unwrap_or(CYCLE[0]).hex();
                 for i in 0..n {
                     for j in 0..n {
                         let w = s.z.get(j * n + i).copied().unwrap_or(0.0);
@@ -1944,7 +1947,7 @@ preserveAspectRatio=\"none\"{render} href=\"data:image/png;base64,{}\"/>\n",
                             continue;
                         }
                         o.push_str(&format!(
-                            "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{edge_color}\" stroke-width=\"1.2\"/>\n",
+                            "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{edge_color}\" stroke-opacity=\"0.5\" stroke-width=\"1\"/>\n",
                             x0, y0, x1, y1
                         ));
                         if directed {
@@ -1952,7 +1955,8 @@ preserveAspectRatio=\"none\"{render} href=\"data:image/png;base64,{}\"/>\n",
                             let dy = y1 - y0;
                             let len = (dx * dx + dy * dy).sqrt().max(1e-9);
                             let (ux, uy) = (dx / len, dy / len);
-                            let (ax, ay) = (x1 - 8.0 * ux, y1 - 8.0 * uy);
+                            // Arrow tip a little past the edge's midpoint.
+                            let (ax, ay) = ((x0 + x1) / 2.0 + 4.0 * ux, (y0 + y1) / 2.0 + 4.0 * uy);
                             o.push_str(&format!(
                                 "<path d=\"M{ax:.2},{ay:.2}L{:.2},{:.2}L{:.2},{:.2}Z\" fill=\"{edge_color}\"/>\n",
                                 ax - 4.0 * ux - 3.0 * uy,
@@ -1968,13 +1972,13 @@ preserveAspectRatio=\"none\"{render} href=\"data:image/png;base64,{}\"/>\n",
                     if !p.0.is_finite() || !p.1.is_finite() {
                         continue;
                     }
-                    let color = s.colors.get(i).copied().unwrap_or(CYCLE[0]).hex();
-                    o.push_str(&format!("<circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"7\" fill=\"{}\" stroke=\"#333333\"/>\n", p.0, p.1, color));
+                    let color = s.colors.get(i).copied().or(s.spec.color).unwrap_or(CYCLE[0]).hex();
+                    o.push_str(&format!("<circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"3\" fill=\"{}\"/>\n", p.0, p.1, color));
                     if let Some(label) = s.labels.get(i) {
                         o.push_str(&format!(
-                            "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"9\" fill=\"#1a1a1a\" text-anchor=\"middle\">{}</text>\n",
-                            p.0,
-                            p.1 - 9.0,
+                            "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"10\" fill=\"#262626\">{}</text>\n",
+                            p.0 + 4.0,
+                            p.1 - 4.0,
                             esc(label)
                         ));
                     }

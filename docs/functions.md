@@ -34,7 +34,7 @@ files or depend on the host platform use a descriptive output.
 - [dsp](#dsp) — 23 functions
 - [solvers](#solvers) — 18 functions
 - [control](#control) — 27 functions
-- [graph objects](#graph-objects) — 15 functions
+- [graph objects](#graph-objects) — 19 functions
 - [distances and clustering](#distances-and-clustering) — 17 functions
 - [chemistry and sequences](#chemistry-and-sequences) — 16 functions
 - [statistics](#statistics) — 79 functions
@@ -497,12 +497,16 @@ files or depend on the host platform use a descriptive output.
 | --- | --- | --- | --- |
 | **`graph`** <code>graph(A) &#124; graph(s,t[,w])</code> | Undirected graph. | <code>G = graph([0 1 1;1 0 0;1 0 0]); r = numnodes(G);</code> | <code>[3]</code> |
 | **`digraph`** <code>digraph(A) &#124; digraph(s,t[,w])</code> | Directed graph. | <code>D = digraph([1 2],[2 3]); r = numnodes(D);</code> | <code>[3]</code> |
-| **`gplot`** <code>gplot(A,XY)</code> | Plot a graph from an adjacency matrix and coordinates. | <code>r = gplot([0 1;1 0],[0 0;1 0]);</code> | <code>[1]</code> |
+| **`gplot`** <code>gplot(A,XY[,spec]) &#124; [X,Y] = gplot(A,XY)</code> | Draw the edges of an adjacency matrix as lines between coordinates, or return the NaN-separated segments. | <code>[X,Y] = gplot([0 1;1 0],[0 0;1 0]); r = numel(X);</code> | <code>[6]</code> |
 | **`numnodes`** <code>numnodes(G)</code> | Number of graph nodes. | <code>G = graph([0 1;1 0]); r = numnodes(G);</code> | <code>[2]</code> |
 | **`numedges`** <code>numedges(G)</code> | Number of graph edges. | <code>G = graph([0 1;1 0]); r = numedges(G);</code> | <code>[1]</code> |
 | **`degree`** <code>degree(G)</code> | Node degrees. | <code>G = graph([0 1 1;1 0 0;1 0 0]); r = degree(G);</code> | <code>[2;1;1]</code> |
-| **`conncomp`** <code>conncomp(G)</code> | Connected-component labels. | <code>G = graph([0 1;1 0]); [c,k] = conncomp(G); r = k;</code> | <code>[1]</code> |
+| **`indegree`** <code>indegree(G[,nodes])</code> | Edges into each node of a digraph. | <code>D = digraph([1 2 3],[2 3 2]); r = indegree(D);</code> | <code>[0;2;1]</code> |
+| **`outdegree`** <code>outdegree(G[,nodes])</code> | Edges out of each node of a digraph. | <code>D = digraph([1 2 3],[2 3 2]); r = outdegree(D);</code> | <code>[1;1;1]</code> |
+| **`conncomp`** <code>[bins,sizes] = conncomp(G[,'Type','weak'])</code> | Component number of each node and the size of each component (strong components for a digraph unless `'Type','weak'`). | <code>G = graph([0 1;1 0]); [c,k] = conncomp(G); r = k;</code> | <code>[2]</code> |
 | **`neighbors`** <code>neighbors(G,node)</code> | Adjacent nodes. | <code>G = graph([0 1;1 0]); r = neighbors(G,1);</code> | <code>[2]</code> |
+| **`successors`** <code>successors(G,node)</code> | Nodes a digraph's edges lead to from a node. | <code>D = digraph([1 1 2],[2 3 3]); r = successors(D,1);</code> | <code>[2;3]</code> |
+| **`predecessors`** <code>predecessors(G,node)</code> | Nodes with an edge into a node of a digraph. | <code>D = digraph([1 1 2],[2 3 3]); r = predecessors(D,3);</code> | <code>[1;2]</code> |
 | **`shortestpath`** <code>shortestpath(G,s,t)</code> | Shortest path and distance. | <code>G = graph([0 1 1;1 0 0;1 0 0]); [p,d] = shortestpath(G,2,3); r = d;</code> | <code>[2]</code> |
 | **`distances`** <code>distances(G[,s])</code> | All-pairs or single-source shortest distances. | <code>G = graph([0 1 1;1 0 0;1 0 0]); r = distances(G);</code> | <code>[0 1 1;1 0 2;1 2 0]</code> |
 | **`bfsearch`** <code>bfsearch(G,s)</code> | Breadth-first search order. | <code>G = graph([0 1 1;1 0 0;1 0 0]); r = bfsearch(G,1);</code> | <code>[1;2;3]</code> |
@@ -1158,7 +1162,7 @@ files or depend on the host platform use a descriptive output.
 | **`lines`** <code>lines([n])</code> | Lines colormap. | <code>r = size(lines(4));</code> | <code>[4 3]</code> |
 | **`volcano`** <code>volcano(log2fc,p)</code> | Volcano plot. | <code>clf; r = volcano([-3 -1 1 3],[0.001 0.2 0.01 0.0001]);</code> | <code>[1]</code> |
 | **`dendrogram`** <code>dendrogram(Z)</code> | Hierarchical-clustering dendrogram. | <code>clf; Z = linkage([1 2 3],'single'); r = dendrogram(Z);</code> | <code>[1]</code> |
-| **`clustergram`** <code>clustergram(X)</code> | Clustered heatmap ordered by average-linkage trees. | <code>clf; clustergram([1 2 3;4 5 6;7 8 9;10 11 12]); r = gcf;</code> | <code>[1]</code> |
+| **`clustergram`** <code>clustergram(X)</code> | Clustered heatmap ordered by average-linkage trees; ticks show the original row and column numbers. | <code>clf; clustergram([1 2 3;4 5 6;7 8 9;10 11 12]); r = gcf;</code> | <code>[1]</code> |
 | **`venn`** <code>venn(A,B[,C,D])</code> | Venn diagram for 2-4 sets. | <code>clf; r = venn({'a','b'},{'b','c'});</code> | <code>[1]</code> |
 | **`venncounts`** <code>venncounts(A,B,...)</code> | Region counts for 2-10 sets. | <code>r = venncounts({'a','b'},{'b','c'});</code> | <code>[0 0 0;1 0 1;0 1 1;1 1 1]</code> |
 | **`quiver`** <code>quiver(X,Y,U,V)</code> | 2-D vector field. | <code>clf; r = quiver(1:2,1:2,[1 1],[0 0]);</code> | <code>[1]</code> |

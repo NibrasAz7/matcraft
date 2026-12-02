@@ -62,7 +62,7 @@ pub const FUNCTION_GROUPS: &[(&str, &str)] = &[
     ),
     (
         "graph objects",
-        "graph digraph gplot numnodes numedges degree conncomp neighbors shortestpath distances bfsearch dfsearch adjacency incidence isgraph",
+        "graph digraph gplot numnodes numedges degree indegree outdegree conncomp neighbors successors predecessors shortestpath distances bfsearch dfsearch adjacency incidence isgraph",
     ),
     (
         "distances and clustering",

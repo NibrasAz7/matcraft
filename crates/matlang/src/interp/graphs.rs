@@ -227,6 +227,64 @@ fn weak_components(a: &Matrix) -> Vec<usize> {
     labels
 }
 
+/// Strongly connected components of a digraph (every node reaches every
+/// other inside one), labelled 1.. in order of their smallest node.
+fn strong_components(a: &Matrix) -> Vec<usize> {
+    let n = a.rows();
+    let edge = |u: usize, v: usize| a.get(u, v).unwrap_or(0.0) != 0.0;
+    // Kosaraju: finish order on the graph, then sweep the reversed graph
+    // in reverse finish order.
+    let mut seen = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    for start in 0..n {
+        if seen[start] {
+            continue;
+        }
+        seen[start] = true;
+        let mut stack = vec![(start, 0usize)];
+        while let Some(&mut (u, ref mut next)) = stack.last_mut() {
+            if let Some(v) = (*next..n).find(|&v| edge(u, v) && !seen[v]) {
+                *next = v + 1;
+                seen[v] = true;
+                stack.push((v, 0));
+            } else {
+                order.push(u);
+                stack.pop();
+            }
+        }
+    }
+    let mut comp = vec![usize::MAX; n];
+    let mut count = 0usize;
+    for &root in order.iter().rev() {
+        if comp[root] != usize::MAX {
+            continue;
+        }
+        comp[root] = count;
+        let mut stack = vec![root];
+        while let Some(u) = stack.pop() {
+            for (v, c) in comp.iter_mut().enumerate() {
+                if *c == usize::MAX && edge(v, u) {
+                    *c = count;
+                    stack.push(v);
+                }
+            }
+        }
+        count += 1;
+    }
+    // Renumber by first appearance in node order.
+    let mut map = vec![0usize; count];
+    let mut next = 1usize;
+    comp.iter()
+        .map(|&c| {
+            if map[c] == 0 {
+                map[c] = next;
+                next += 1;
+            }
+            map[c]
+        })
+        .collect()
+}
+
 fn degree(a: &Matrix, directed: bool) -> Vec<f64> {
     let n = a.rows();
     (0..n)
@@ -316,20 +374,12 @@ impl Session {
             x.push(angle.cos());
             y.push(angle.sin());
         }
-        let palette = [
-            matplot::Rgb(0x00, 0x72, 0xBD),
-            matplot::Rgb(0xD9, 0x53, 0x19),
-            matplot::Rgb(0xED, 0xB1, 0x20),
-            matplot::Rgb(0x7E, 0x2F, 0x8E),
-            matplot::Rgb(0x77, 0xAC, 0x30),
-            matplot::Rgb(0x4D, 0xBE, 0xEE),
-            matplot::Rgb(0xA2, 0x14, 0x2F),
-        ];
-        let colors = (0..n).map(|i| palette[i % palette.len()]).collect();
         if !self.figure_mut().hold {
             self.figure_mut().series.clear();
         }
-        self.figure_mut().push_graph(x, y, a.data().to_vec(), names, directed, colors);
+        // Every node and edge in the first default colour, as MATLAB's
+        // graph plot draws them.
+        self.figure_mut().push_graph(x, y, a.data().to_vec(), names, directed, Vec::new());
         Ok(Some(Value::Num(self.cur_fig as f64)))
     }
 
@@ -420,7 +470,7 @@ impl Session {
                 Ok(vec![make_graph(a, names, GraphKind { directed, weighted, named })?])
             }
             "numnodes" | "numedges" | "degree" | "conncomp" | "neighbors" | "shortestpath" | "distances" | "bfsearch" | "dfsearch" | "adjacency"
-            | "incidence" => {
+            | "incidence" | "indegree" | "outdegree" | "successors" | "predecessors" => {
                 let (a, names, directed) = graph_parts(argv.first().ok_or_else(|| LangError::new(format!("{name} needs a graph"), 0))?)?;
                 let n = a.rows();
                 match name {
@@ -437,6 +487,37 @@ impl Session {
                         Ok(vec![Value::Num(count as f64)])
                     }
                     "degree" => Ok(vec![Value::Mat(Matrix::col_vector(degree(&a, directed)))]),
+                    "indegree" | "outdegree" | "successors" | "predecessors" if !directed => {
+                        Err(LangError::new(format!("{name} needs a digraph; use degree or neighbors for a graph"), 0))
+                    }
+                    "indegree" | "outdegree" => {
+                        // Edges into (or out of) each node, a column; or for
+                        // the nodes asked about.
+                        let incoming = name == "indegree";
+                        let count = |u: usize| -> f64 {
+                            (0..n).filter(|&v| if incoming { a.get(v, u) } else { a.get(u, v) }.unwrap_or(0.0) != 0.0).count() as f64
+                        };
+                        let ids: Vec<usize> = match argv.get(1) {
+                            None => (0..n).collect(),
+                            Some(Value::Cell(c)) => c.items.iter().map(|v| node_arg(Some(v), &names, name).map(|x| x.0)).collect::<Result<_, _>>()?,
+                            Some(Value::Str(_)) => vec![node_arg(argv.get(1), &names, name)?.0],
+                            Some(v) => v
+                                .to_numeric()?
+                                .data()
+                                .iter()
+                                .map(|&k| node_arg(Some(&Value::Num(k)), &names, name).map(|x| x.0))
+                                .collect::<Result<_, _>>()?,
+                        };
+                        Ok(vec![Value::Mat(Matrix::col_vector(ids.iter().map(|&u| count(u)).collect()))])
+                    }
+                    "successors" | "predecessors" => {
+                        // Nodes an edge leads to (or comes from), a column in
+                        // node order.
+                        let (u, by_name) = node_arg(argv.get(1), &names, name)?;
+                        let after = name == "successors";
+                        let ids: Vec<usize> = (0..n).filter(|&v| if after { a.get(u, v) } else { a.get(v, u) }.unwrap_or(0.0) != 0.0).collect();
+                        Ok(vec![nodes_out(&ids, &names, by_name, true)])
+                    }
                     "adjacency" => Ok(vec![Value::Mat(a)]),
                     "incidence" => {
                         let mut edges = Vec::new();
@@ -462,9 +543,25 @@ impl Session {
                         Ok(vec![Value::Mat(out)])
                     }
                     "conncomp" => {
-                        let labels = weak_components(&a);
+                        // A row of component numbers and a row of component
+                        // sizes. Digraphs use strong components unless
+                        // 'Type', 'weak' is given.
+                        let weak = argv.windows(2).any(|w| {
+                            matches!(&w[0], Value::Str(k) if k.eq_ignore_ascii_case("type"))
+                                && matches!(&w[1], Value::Str(t) if t.eq_ignore_ascii_case("weak"))
+                        });
+                        let labels = if directed && !weak { strong_components(&a) } else { weak_components(&a) };
                         let k = labels.iter().copied().max().unwrap_or(0);
-                        Ok(vec![Value::Mat(Matrix::col_vector(labels.into_iter().map(|v| v as f64).collect())), Value::Num(k as f64)])
+                        let mut sizes = vec![0.0; k];
+                        for &l in &labels {
+                            if let Some(slot) = sizes.get_mut(l.wrapping_sub(1)) {
+                                *slot += 1.0;
+                            }
+                        }
+                        Ok(vec![
+                            Value::Mat(Matrix::row_vector(labels.into_iter().map(|v| v as f64).collect())),
+                            Value::Mat(Matrix::row_vector(sizes)),
+                        ])
                     }
                     "neighbors" => {
                         // A column of neighbouring nodes (successors and
@@ -565,13 +662,29 @@ impl Session {
                 if xy.rows() < a.rows() || xy.cols() < 2 {
                     return Err(LangError::new("gplot: XY must be an n-by-2 matrix", 0));
                 }
-                let x: Vec<f64> = (0..a.rows()).map(|i| xy.get(i, 0).unwrap_or(0.0)).collect();
-                let y: Vec<f64> = (0..a.rows()).map(|i| xy.get(i, 1).unwrap_or(0.0)).collect();
-                let names: Vec<String> = (1..=a.rows()).map(|i| i.to_string()).collect();
-                if !self.figure_mut().hold {
-                    self.figure_mut().series.clear();
+                // One line segment per nonzero of A, NaN-separated, as
+                // MATLAB's gplot draws it: lines only, no node markers.
+                let (mut gx, mut gy) = (Vec::new(), Vec::new());
+                for j in 0..a.cols() {
+                    for i in 0..a.rows() {
+                        if a.get(i, j).unwrap_or(0.0) != 0.0 {
+                            gx.extend([xy.get(i, 0).unwrap_or(0.0), xy.get(j, 0).unwrap_or(0.0), f64::NAN]);
+                            gy.extend([xy.get(i, 1).unwrap_or(0.0), xy.get(j, 1).unwrap_or(0.0), f64::NAN]);
+                        }
+                    }
                 }
-                self.figure_mut().push_graph(x, y, a.data().to_vec(), names, false, Vec::new());
+                if nout >= 2 {
+                    // `[X, Y] = gplot(A, xy)` returns the segments unplotted.
+                    return Ok(vec![Value::Mat(Matrix::col_vector(gx)), Value::Mat(Matrix::col_vector(gy))]);
+                }
+                let spec = match argv.get(2) {
+                    Some(Value::Str(s)) => matplot::LineSpec::parse(s),
+                    _ => matplot::LineSpec::new(),
+                };
+                if !self.figure_mut().hold {
+                    self.figure_mut().reset_axes();
+                }
+                self.figure_mut().push(matplot::SeriesKind::Line, gx, gy, spec);
                 Ok(vec![Value::Num(self.cur_fig as f64)])
             }
             "isgraph" => {

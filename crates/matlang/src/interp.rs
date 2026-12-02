@@ -7293,7 +7293,7 @@ impl Session {
                 Ok(out.into_iter().next())
             }
             "graph" | "digraph" | "gplot" | "numnodes" | "numedges" | "degree" | "conncomp" | "neighbors" | "shortestpath" | "distances"
-            | "bfsearch" | "dfsearch" | "adjacency" | "incidence" | "isgraph" => {
+            | "bfsearch" | "dfsearch" | "adjacency" | "incidence" | "isgraph" | "indegree" | "outdegree" | "successors" | "predecessors" => {
                 let v = self.eval_args(args)?;
                 let out = self.graph_builtin(name, v, 1)?;
                 Ok(out.into_iter().next())
@@ -8438,7 +8438,12 @@ impl Session {
             fig.sub = None;
             fig.yrev = true;
             fig.colorbar = true;
-            fig.title = Some("clustergram".into());
+            // Rows and columns keep their original numbers as tick labels,
+            // in clustered order.
+            fig.xticks = Some((1..=ordered.cols()).map(|i| i as f64).collect());
+            fig.xticklabels = Some(col_order.iter().map(|c| (c + 1).to_string()).collect());
+            fig.yticks = Some((1..=ordered.rows()).map(|i| i as f64).collect());
+            fig.yticklabels = Some(row_order.iter().map(|r| (r + 1).to_string()).collect());
             let xs: Vec<f64> = (1..=ordered.cols()).map(|i| i as f64).collect();
             let ys: Vec<f64> = (1..=ordered.rows()).map(|i| i as f64).collect();
             fig.push_grid(
@@ -12006,7 +12011,7 @@ impl Session {
                 self.metrics_builtin(name, v, nout)?
             }
             "graph" | "digraph" | "gplot" | "numnodes" | "numedges" | "degree" | "conncomp" | "neighbors" | "shortestpath" | "distances"
-            | "bfsearch" | "dfsearch" | "adjacency" | "incidence" | "isgraph" => {
+            | "bfsearch" | "dfsearch" | "adjacency" | "incidence" | "isgraph" | "indegree" | "outdegree" | "successors" | "predecessors" => {
                 let v = self.eval_args(args)?;
                 self.graph_builtin(name, v, nout)?
             }
@@ -18314,6 +18319,10 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "degree",
     "conncomp",
     "neighbors",
+    "indegree",
+    "outdegree",
+    "successors",
+    "predecessors",
     "shortestpath",
     "distances",
     "bfsearch",
@@ -20425,6 +20434,41 @@ mod tests {
         assert_eq!(mat_of(&s, "cl"), vec![0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
         assert_eq!(mat_of(&s, "dl"), vec![0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
         assert_eq!(mat_of(&s, "er"), vec![0.0, 0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn graph_plots_components_and_digraph_queries() {
+        let mut s = Session::new();
+        // Components: a row of bin numbers and a row of sizes; a digraph
+        // splits into strong components unless 'Type','weak' is given.
+        s.run("[b, z] = conncomp(graph([1 3], [2 4])); D = digraph([1 2 3 3], [2 3 1 4]); [bd, zd] = conncomp(D); bw = conncomp(D, 'Type', 'weak');")
+            .unwrap();
+        assert_eq!(s.get("b").map(|v| v.dims_vec()), Some(vec![1, 4]));
+        assert_eq!(mat_of(&s, "b"), vec![1.0, 1.0, 2.0, 2.0]);
+        assert_eq!(mat_of(&s, "z"), vec![2.0, 2.0]);
+        assert_eq!((mat_of(&s, "bd"), mat_of(&s, "zd")), (vec![1.0, 1.0, 1.0, 2.0], vec![3.0, 1.0]));
+        assert_eq!(mat_of(&s, "bw"), vec![1.0; 4]);
+        // In- and out-degrees, successors and predecessors of a digraph.
+        s.run("E = digraph([1 1 2], [2 3 3]); ind = indegree(E); outd = outdegree(E); sc = successors(E, 1); pr = predecessors(E, 3);").unwrap();
+        assert_eq!(mat_of(&s, "ind"), vec![0.0, 1.0, 2.0]);
+        assert_eq!(mat_of(&s, "outd"), vec![2.0, 1.0, 0.0]);
+        assert_eq!((mat_of(&s, "sc"), mat_of(&s, "pr")), (vec![2.0, 3.0], vec![1.0, 2.0]));
+        assert!(s.run("indegree(graph([0 1; 1 0]))").is_err());
+        // gplot draws lines only; [X, Y] = gplot returns the segments.
+        s.run("[X, Y] = gplot([0 1; 1 0], [0 0; 1 0]); figure; gplot([0 1; 1 0], [0 0; 1 0]);").unwrap();
+        assert_eq!(mat_of(&s, "X").len(), 6);
+        assert_eq!(s.figures()[0].series[0].kind, matplot::SeriesKind::Line);
+        // A graph plot draws every node in one colour with translucent edges.
+        s.run("figure; plot(graph([1 2], [2 3]));").unwrap();
+        let svg = matplot::to_svg(&s.figures()[1]);
+        assert_eq!(svg.matches("r=\"3\" fill=\"#0072bd\"").count(), 3, "{svg}");
+        assert!(svg.contains("stroke-opacity=\"0.5\""));
+        // clustergram labels rows and columns with their original numbers.
+        s.run("figure; clustergram([1 2 3; 9 9 9; 2 3 4; 8 8 9]);").unwrap();
+        let f = &s.figures()[2];
+        let rows = f.yticklabels.clone().unwrap_or_default();
+        assert_eq!(rows.len(), 4);
+        assert!(rows.iter().any(|r| r == "4") && f.title.is_none(), "{rows:?}");
     }
 
     #[test]
@@ -25525,7 +25569,7 @@ end",
 
         s.run("clf; clustergram([1 2 3; 4 5 6; 7 8 9; 10 11 12]);").unwrap();
         assert_eq!(s.figs[0].series[0].kind, SeriesKind::Image);
-        assert_eq!(s.figs[0].title.as_deref(), Some("clustergram"));
+        assert_eq!(s.figs[0].title, None);
         assert!(matplot::to_svg(&s.figs[0]).contains("<rect"));
 
         s.run("clf; [X,Y] = meshgrid(1:3,1:3); U = ones(3); V = zeros(3); streamline(X,Y,U,V,1,1);").unwrap();
