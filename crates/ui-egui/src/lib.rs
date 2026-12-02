@@ -853,7 +853,9 @@ impl MatApp {
             }
         }
         let Some((_, bounds)) = &mut self.fig_scene else { return };
-        egui::Scene::new().zoom_range(0.05..=20.0).show(ui, bounds, |ui| {
+        // The wheel zooms here too, like the line-plot and 3-D views (egui's
+        // Scene pans on a plain wheel by default).
+        egui::Scene::new().zoom_range(0.05..=20.0).scroll_zooms(true).show(ui, bounds, |ui| {
             ui.image(egui::load::SizedTexture::new(id, size));
         });
     }
