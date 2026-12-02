@@ -1100,7 +1100,7 @@ files or depend on the host platform use a descriptive output.
 | **`savepath`** <code>savepath([file])</code> | Persist the current search path. | <code>savepath</code> | <code>savepath stores the path for future sessions.</code> |
 | **`path`** <code>path([newpath])</code> | Get or set the search path. | <code>r = ischar(path);</code> | <code>[1]</code> |
 | **`pwd`** <code>pwd</code> | Current folder. | <code>r = ischar(pwd);</code> | <code>[1]</code> |
-| **`cd`** <code>cd(dir)</code> | Change the current folder. | <code>old = pwd; cd(tempdir); r = ischar(pwd); cd(old);</code> | <code>[1]</code> |
+| **`cd`** <code>old = cd(dir)</code> | Change the current folder; returns the folder it left. | <code>old = pwd; o2 = cd(tempdir); r = strcmp(o2, old); cd(old);</code> | <code>[1]</code> |
 | **`dir`** <code>dir([pattern])</code> | List folder contents. | <code>r = isstruct(dir('.'));</code> | <code>[1]</code> |
 | **`ls`** <code>ls([pattern])</code> | List folder contents to the console. | <code>ls</code> | <code>ls prints the current folder listing.</code> |
 | **`genpath`** <code>genpath(dir)</code> | Search path including subfolders. | <code>r = contains(genpath(pwd),pwd);</code> | <code>[1]</code> |

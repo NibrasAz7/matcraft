@@ -2063,6 +2063,26 @@ impl Session {
                         return Ok(Flow::Normal);
                     }
                 }
+                // Calls that hand back a value only when one is asked for
+                // (graphics handles, `cd(folder)`'s old folder) print
+                // nothing as a statement and leave `ans` alone; a bare `cd`
+                // shows the current folder.
+                let quiet = match e {
+                    Expr::CallOrIndex(n, a) => {
+                        self.var_get(n).is_none() && (QUIET_AS_STATEMENT.contains(&n.as_str()) || (n == "cd" && !a.is_empty()))
+                    }
+                    Expr::Ident(n) => QUIET_AS_STATEMENT.contains(&n.as_str()) || n == "cd",
+                    _ => false,
+                };
+                if quiet {
+                    let shown = self.eval_multi(e)?;
+                    if let (Expr::Ident(n), Some(Value::Str(dir))) = (e, shown.first()) {
+                        if n == "cd" && !suppress {
+                            out.push_str(&format!("\n{dir}\n\n"));
+                        }
+                    }
+                    return Ok(Flow::Normal);
+                }
                 // A bare comma-separated list echoes each element through
                 // `ans` in turn, like M-code (`c{1:2}` prints ans twice).
                 for v in self.eval_multi(e)? {
@@ -7934,17 +7954,20 @@ impl Session {
             }
             "pwd" => Ok(Some(Value::Str(std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default()))),
             "cd" => {
+                // `cd` gives the current folder; `old = cd(new)` gives the
+                // folder it left.
                 let v = self.eval_args(args)?;
+                let here = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
                 if let Some(Value::Str(s)) = v.first() {
                     std::env::set_current_dir(s).map_err(|e| LangError::new(format!("cd: {e}"), 0))?;
                     // Keep the working directory on the search path.
                     if let Ok(d) = std::env::current_dir() {
-                        if self.paths.first() == Some(&d) || !self.paths.contains(&d) {
+                        if !self.paths.contains(&d) {
                             self.paths.insert(0, d);
                         }
                     }
                 }
-                Ok(Some(Value::Str(std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default())))
+                Ok(Some(Value::Str(here)))
             }
             "dir" | "ls" => {
                 let v = self.eval_args(args)?;
@@ -17829,6 +17852,26 @@ fn histcounts(m: &Matrix, nb: usize) -> (Vec<f64>, Vec<f64>) {
 
 /// Every name `builtin()` recognises — used by `exist` and by the engine's
 /// function catalogue. Keep in sync with the `match` above.
+/// Builtins that return a value (a graphics handle) only when the caller
+/// asks for one: as a bare statement they print nothing and leave `ans`.
+const QUIET_AS_STATEMENT: &[&str] = &[
+    "figure",
+    "subplot",
+    "axes",
+    "tiledlayout",
+    "nexttile",
+    "quiver",
+    "quiver3",
+    "dendrogram",
+    "imshow",
+    "venn",
+    "volcano",
+    "clustergram",
+    "gplot",
+    "annotation",
+    "waitbar",
+];
+
 pub const BUILTIN_NAMES: &[&str] = &[
     "zeros",
     "ones",
@@ -20234,6 +20277,23 @@ mod tests {
         s.run("bar([3 5 2 7]);").unwrap();
         let (x0, x1, _, _) = matplot::view_limits(&s.figures()[0]);
         assert!(x0 < 0.6 && x1 > 4.4, "{x0} {x1}");
+    }
+
+    #[test]
+    fn handle_calls_and_cd_print_nothing_as_statements() {
+        let mut s = Session::new();
+        // Graphics calls return a handle only when asked for one.
+        let out = s.run("figure\nsubplot(2,1,1)\nimshow(magic(3))\nquiver(1,1,1,1)").unwrap();
+        assert!(!out.contains("ans"), "{out}");
+        assert!(s.get("ans").is_none());
+        s.run("h = figure;").unwrap();
+        assert_eq!(mat_of(&s, "h"), vec![2.0]);
+        // `cd(folder)` is silent and `old = cd(folder)` gives the folder it
+        // left; a bare `cd` shows the current folder without `ans`.
+        let here = std::env::current_dir().unwrap().display().to_string();
+        let out = s.run("cd(pwd)\nold = cd(pwd);\ncd").unwrap();
+        assert!(!out.contains("ans") && out.contains(&here), "{out}");
+        assert_eq!(s.get("old").map(|v| matches!(v, Value::Str(d) if *d == here)), Some(true));
     }
 
     #[test]
