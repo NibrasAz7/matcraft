@@ -694,10 +694,14 @@ impl MatApp {
     fn restore_layout(&mut self) {
         let legacy = Self::layout_path()
             .map(|path| craft_settings::LegacyFile::<MatLayout> {
-                path,
+                paths: vec![path],
                 // The field names match `layout.json`'s keys, so the old
                 // file parses as a `MatLayout` directly.
-                parse: |bytes| serde_json::from_slice::<MatLayout>(bytes).map_err(|e| e.to_string()),
+                parse: |slots| match slots.first() {
+                    Some(Ok(Some(bytes))) => serde_json::from_slice::<MatLayout>(bytes).map(|layout| (layout, Vec::new())).map_err(|e| e.to_string()),
+                    Some(Err(e)) => Err(e.to_string()),
+                    Some(Ok(None)) | None => Err("no legacy layout.json".into()),
+                },
             })
             .into_iter()
             .collect();
@@ -1288,6 +1292,23 @@ fn same_path(a: &str, b: &str) -> bool {
     a == b || a.replace('\\', "/") == b.replace('\\', "/")
 }
 
+/// When the root window was asked to close and nothing this frame cancelled
+/// it (the unsaved-buffers prompt sends `CancelClose`), quit through the
+/// platform's own path where it has one (macOS `terminate:`), keeping the
+/// window open for that quit to close. Elsewhere `craft_quit::quit` returns
+/// `false` and eframe closes the window as usual. Call last in `logic`.
+fn route_close_through_platform_quit(ctx: &egui::Context) {
+    if ctx.viewport_id() != egui::ViewportId::ROOT || !ctx.input(|i| i.viewport().close_requested()) {
+        return;
+    }
+    if ctx.viewport(|v| v.commands.contains(&egui::ViewportCommand::CancelClose)) {
+        return;
+    }
+    if craft_quit::quit() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+    }
+}
+
 impl eframe::App for MatApp {
     /// Non-painting work: control requests, screenshot replies, figure
     /// texture refresh. Runs before `ui`, also while the window is hidden.
@@ -1380,7 +1401,7 @@ impl eframe::App for MatApp {
         }
         // Last, so it sees our `CancelClose`: where the platform has its own
         // quit (macOS) the window close is routed through it.
-        craft_quit::on_close_request(ctx);
+        route_close_through_platform_quit(ctx);
         // Keep the app live while control requests may arrive.
         if self.control_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));

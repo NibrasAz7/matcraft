@@ -21,7 +21,7 @@ path = "src/lib.rs"
 matlang = { path = "../matlang" }
 matplot = { path = "../matplot" }
 matcraft_engine = { path = "../engine" }
-craft-quit = { path = "../../../craft-libs/crates/quit", features = ["egui"] }
+craft-quit = { path = "../../../craft-libs/crates/quit", features = ["ui"] }
 craft-settings = { path = "../../../craft-libs/crates/settings" }
 egui = "0.37"
 eframe = "0.37"
