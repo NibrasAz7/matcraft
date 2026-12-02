@@ -1004,7 +1004,7 @@ pub fn axes_rect(fig: &Figure) -> (f64, f64, f64, f64) {
 
 /// Whether `colorbar` is on and something is colour-mapped (true-colour
 /// rasters have a grid but no mapped data).
-fn has_colorbar(fig: &Figure) -> bool {
+pub fn has_colorbar(fig: &Figure) -> bool {
     fig.colorbar && fig.series.iter().any(|s| s.zshape != (0, 0) && s.kind != SeriesKind::ImageRgb)
 }
 
@@ -1846,6 +1846,12 @@ preserveAspectRatio=\"none\" href=\"data:image/png;base64,{}\"/>\n",
 /// Title, axis labels and the legend box — shared by the 2-D, 3-D and pie
 /// renderers.
 fn draw_labels(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64) {
+    draw_title_legend(o, fig, ax, ay, aw, ah, true);
+}
+
+/// Title and legend, plus the 2-D x/y axis names when `axis_names` (3-D
+/// axes place theirs along the box edges instead — see [`labels3d`]).
+fn draw_title_legend(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64, axis_names: bool) {
     if let Some(t) = &fig.title {
         o.push_str(&format!(
             "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"15\" font-weight=\"bold\" text-anchor=\"middle\">{}</text>\n",
@@ -1853,6 +1859,10 @@ fn draw_labels(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64)
             ay - 16.0,
             esc(t)
         ));
+    }
+    if !axis_names {
+        draw_legend(o, fig, ax, ay, aw);
+        return;
     }
     if let Some(t) = &fig.xlabel {
         o.push_str(&format!(
@@ -1872,8 +1882,11 @@ fn draw_labels(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64)
             esc(t)
         ));
     }
+    draw_legend(o, fig, ax, ay, aw);
+}
 
-    // Legend box, top-right inside the axes.
+/// Legend box, top-right inside the axes.
+fn draw_legend(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64) {
     if !fig.legend.is_empty() {
         let rows = fig.legend.len().min(fig.series.len().max(1));
         let lw = fig.legend.iter().take(rows).map(|s| s.chars().count()).max().unwrap_or(0) as f64 * 7.5 + 46.0;
@@ -2228,6 +2241,101 @@ fill=\"{col}\" stroke=\"#ffffff\" stroke-width=\"1\"/>\n"
 
 /// The 8 corners of the data box, indexed `x*4 + y*2 + z` (lo=0/hi=1 each).
 /// The 8 corners of the 3-D axes box, indexed `x*4 + y*2 + z`.
+/// Horizontal anchoring of a [`Label3d`] at its position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Anchor {
+    Start,
+    Middle,
+    End,
+}
+
+/// One text item of a 3-D axes: a tick value or an axis name, positioned in
+/// the caller's screen space (y down).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Label3d {
+    pub x: f64,
+    pub y: f64,
+    pub text: String,
+    pub anchor: Anchor,
+    /// Rotated to read bottom-to-top (the z-axis name).
+    pub vertical: bool,
+    /// An axis name rather than a tick value.
+    pub name: bool,
+}
+
+/// Tick values and axis names for a 3-D box with data `bounds`
+/// `[x0, x1, y0, y1, z0, z1]` under `fig.view`, laid out through `px`
+/// (data point → screen, y down) — shared by the SVG export and the
+/// Studio's GPU viewport so both place them alike. x/y ticks sit along the
+/// bottom edges nearest the camera, pushed away from the box centre; z
+/// ticks sit left of the leftmost vertical edge, clear of the plotted data;
+/// each axis name sits beyond the middle of its tick edge.
+pub fn labels3d(fig: &Figure, bounds: [f64; 6], px: &dyn Fn(f64, f64, f64) -> (f64, f64)) -> Vec<Label3d> {
+    let [x0, x1, y0, y1, z0, z1] = bounds;
+    let (az, el) = (fig.view.0.to_radians(), fig.view.1.to_radians());
+    let (cx, cy) = (el.cos() * az.sin(), -el.cos() * az.cos());
+    let (xn, yn) = (if cx > 0.0 { x1 } else { x0 }, if cy > 0.0 { y1 } else { y0 });
+    let centre = px((x0 + x1) / 2.0, (y0 + y1) / 2.0, (z0 + z1) / 2.0);
+    // Unit screen direction from the box centre to `p` (down if degenerate).
+    let away = |p: (f64, f64)| {
+        let (dx, dy) = (p.0 - centre.0, p.1 - centre.1);
+        let len = (dx * dx + dy * dy).sqrt();
+        if len > 1e-6 && len.is_finite() {
+            (dx / len, dy / len)
+        } else {
+            (0.0, 1.0)
+        }
+    };
+    let mut out = Vec::new();
+    let mut edge = |name: &Option<String>, tick_pts: Vec<(f64, (f64, f64))>, mid: (f64, f64)| {
+        let d = away(mid);
+        for (v, p) in tick_pts {
+            out.push(Label3d {
+                x: p.0 + d.0 * 14.0,
+                y: p.1 + d.1 * 14.0 + 3.5,
+                text: tick_label(v),
+                anchor: Anchor::Middle,
+                vertical: false,
+                name: false,
+            });
+        }
+        if let Some(t) = name {
+            out.push(Label3d {
+                x: mid.0 + d.0 * 36.0,
+                y: mid.1 + d.1 * 36.0 + 4.0,
+                text: t.clone(),
+                anchor: Anchor::Middle,
+                vertical: false,
+                name: true,
+            });
+        }
+    };
+    let xt: Vec<_> = ticks(x0, x1, 4).into_iter().map(|v| (v, px(v, yn, z0))).collect();
+    edge(&fig.xlabel, xt, px((x0 + x1) / 2.0, yn, z0));
+    let yt: Vec<_> = ticks(y0, y1, 4).into_iter().map(|v| (v, px(xn, v, z0))).collect();
+    edge(&fig.ylabel, yt, px(xn, (y0 + y1) / 2.0, z0));
+    // z: the vertical edge furthest left on screen.
+    let corners = [(x0, y0), (x0, y1), (x1, y0), (x1, y1)];
+    let zmid = (z0 + z1) / 2.0;
+    let (zx, zy) = corners
+        .iter()
+        .copied()
+        .min_by(|a, b| px(a.0, a.1, zmid).0.partial_cmp(&px(b.0, b.1, zmid).0).unwrap_or(std::cmp::Ordering::Equal))
+        .unwrap_or((x0, y0));
+    let mut zleft = f64::INFINITY;
+    for v in ticks(z0, z1, 5) {
+        let p = px(zx, zy, v);
+        zleft = zleft.min(p.0);
+        out.push(Label3d { x: p.0 - 8.0, y: p.1 + 3.5, text: tick_label(v), anchor: Anchor::End, vertical: false, name: false });
+    }
+    if let Some(t) = &fig.zlabel {
+        let m = px(zx, zy, zmid);
+        let x = if zleft.is_finite() { zleft } else { m.0 } - 44.0;
+        out.push(Label3d { x, y: m.1, text: t.clone(), anchor: Anchor::Middle, vertical: true, name: true });
+    }
+    out
+}
+
 pub fn box_corners(x0: f64, x1: f64, y0: f64, y1: f64, z0: f64, z1: f64) -> Vec<(f64, f64, f64)> {
     let mut out = Vec::with_capacity(8);
     for &x in &[x0, x1] {
@@ -2307,39 +2415,6 @@ fn draw_axes3d(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64,
             }
         }
     }
-    // Ticks on the three edges nearest the camera: x-edge (y=y0,z=z0),
-    // y-edge (x=x0,z=z0), z-edge (x=x0,y=y0) — flipped to the far side when
-    // the view quadrant puts them behind.
-    let (xn_ear, yn_ear) = (if cx > 0.0 { x1 } else { x0 }, if cy > 0.0 { y1 } else { y0 });
-    let tick_col = "#1a1a1a";
-    for tv in ticks(x0, x1, 4) {
-        let p = px(prj(tv, yn_ear, z0));
-        o.push_str(&format!(
-            "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"10\" fill=\"{tick_col}\" text-anchor=\"middle\">{}</text>\n",
-            p.0,
-            p.1 + 12.0,
-            tick_label(tv)
-        ));
-    }
-    for tv in ticks(y0, y1, 4) {
-        let p = px(prj(xn_ear, tv, z0));
-        o.push_str(&format!(
-            "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"10\" fill=\"{tick_col}\" text-anchor=\"middle\">{}</text>\n",
-            p.0,
-            p.1 + 12.0,
-            tick_label(tv)
-        ));
-    }
-    for tv in ticks(z0, z1, 5) {
-        let p = px(prj(xn_ear, yn_ear, tv));
-        o.push_str(&format!(
-            "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"10\" fill=\"{tick_col}\" text-anchor=\"end\">{}</text>\n",
-            p.0 - 4.0,
-            p.1 + 3.0,
-            tick_label(tv)
-        ));
-    }
-
     o.push_str(&format!("<clipPath id=\"{clip_id}\"><rect x=\"{ax:.2}\" y=\"{ay:.2}\" width=\"{aw:.2}\" height=\"{ah:.2}\"/></clipPath>\n"));
     o.push_str(&format!("<g clip-path=\"url(#{clip_id})\">\n"));
     let (cl, ch) = caxis(fig);
@@ -2491,7 +2566,25 @@ fn draw_axes3d(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64,
         }
     }
     o.push_str("</g>\n");
-    draw_labels(o, fig, ax, ay, aw, ah);
+    // Tick values and axis names go on top of the data so nothing hides
+    // them.
+    let proj = |x: f64, y: f64, z: f64| px(prj(x, y, z));
+    for l in labels3d(fig, [x0, x1, y0, y1, z0, z1], &proj) {
+        let anchor = match l.anchor {
+            Anchor::Start => "start",
+            Anchor::Middle => "middle",
+            Anchor::End => "end",
+        };
+        let size = if l.name { 13 } else { 10 };
+        let rot = if l.vertical { format!(" transform=\"rotate(-90 {:.2} {:.2})\"", l.x, l.y) } else { String::new() };
+        o.push_str(&format!(
+            "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"{size}\" fill=\"#1a1a1a\" text-anchor=\"{anchor}\"{rot}>{}</text>\n",
+            l.x,
+            l.y,
+            esc(&l.text)
+        ));
+    }
+    draw_title_legend(o, fig, ax, ay, aw, ah, false);
     draw_colorbar(o, fig, ax, ay, aw, ah);
 }
 
@@ -2648,6 +2741,32 @@ mod tests {
     fn poly_area(p: &[(f64, f64)]) -> f64 {
         let n = p.len();
         (0..n).map(|i| p[i].0 * p[(i + 1) % n].1 - p[(i + 1) % n].0 * p[i].1).sum::<f64>().abs() / 2.0
+    }
+
+    #[test]
+    fn labels3d_puts_z_ticks_left_of_the_box_and_names_every_axis() {
+        let mut f = Figure::new();
+        f.xlabel = Some("ex".into());
+        f.ylabel = Some("why".into());
+        f.zlabel = Some("zed".into());
+        // A plain orthographic projection with screen y down.
+        for view in [(-37.5, 30.0), (60.0, 20.0), (150.0, 40.0), (-120.0, 15.0)] {
+            f.view = view;
+            let (az, el) = (view.0.to_radians(), view.1.to_radians());
+            let c = (el.cos() * az.sin(), -el.cos() * az.cos(), el.sin());
+            let hl = (c.0 * c.0 + c.1 * c.1).sqrt();
+            let r = (-c.1 / hl, c.0 / hl);
+            let s = (-c.2 * r.1, c.2 * r.0, c.0 * r.1 - c.1 * r.0);
+            let px = |x: f64, y: f64, z: f64| (300.0 + 100.0 * (r.0 * x + r.1 * y), 200.0 - 100.0 * (s.0 * x + s.1 * y + s.2 * z));
+            let ls = labels3d(&f, [-1.0, 1.0, -1.0, 1.0, -1.0, 1.0], &px);
+            let leftmost_box =
+                [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)].iter().map(|&(x, y)| px(x, y, 0.0).0).fold(f64::INFINITY, f64::min);
+            let zticks: Vec<_> = ls.iter().filter(|l| !l.name && l.anchor == Anchor::End).collect();
+            assert!(!zticks.is_empty());
+            assert!(zticks.iter().all(|l| l.x < leftmost_box), "{view:?}: z ticks must sit left of the box");
+            let names: Vec<_> = ls.iter().filter(|l| l.name).map(|l| (l.text.as_str(), l.vertical)).collect();
+            assert_eq!(names, vec![("ex", false), ("why", false), ("zed", true)], "{view:?}");
+        }
     }
 
     #[test]

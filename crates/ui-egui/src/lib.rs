@@ -912,31 +912,79 @@ impl MatApp {
             }
         }
         let Some(geom) = self.fig_gpu.get(&idx).cloned() else { return };
-        let aspect = (rect.width() / rect.height().max(1.0)).max(1e-3);
+        let lang = self.session.lang();
+        let Some(fig) = lang.figures().get(idx) else { return };
+        // Same layout as the export: a strip for the title above and one for
+        // the colorbar on the right; the GPU scene fills the rest.
+        let top = if fig.title.is_some() { 30.0 } else { 0.0 };
+        let right = if matplot::has_colorbar(fig) { 64.0 } else { 0.0 };
+        let plot = egui::Rect::from_min_max(rect.min + egui::vec2(0.0, top), rect.max - egui::vec2(right, 0.0));
+        if plot.width() < 8.0 || plot.height() < 8.0 {
+            return;
+        }
+        let aspect = (plot.width() / plot.height().max(1.0)).max(1e-3);
         let cb = gpufig::GpuFig { geom: geom.clone(), az: azel.0, el: azel.1, view: view3d, aspect };
-        ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, cb));
-        // Tick labels on the three near-camera box edges — same edge
-        // selection as `to_svg` — painted over the GPU output.
-        let (_, _, cdir) = gpufig::view_basis(azel.0, azel.1);
+        ui.painter().add(egui_wgpu::Callback::new_paint_callback(plot, cb));
+        // Overlays are clipped to the figure area, so a zoomed or panned
+        // scene never paints labels over neighbouring panels.
+        let painter = ui.painter_at(rect);
+        let ink = ui.visuals().text_color();
         let [x0, x1, y0, y1, z0, z1] = geom.bounds;
-        let (xn_e, yn_e) = (if cdir[0] > 0.0 { x1 } else { x0 }, if cdir[1] > 0.0 { y1 } else { y0 });
         let norm = |v: f64, lo: f64, hi: f64| (v - (lo + hi) / 2.0) / (hi - lo).abs().max(f64::EPSILON) * 2.0;
-        let px_of = |x: f64, y: f64, z: f64| {
+        let px = |x: f64, y: f64, z: f64| {
             let n = (norm(x, x0, x1), norm(y, y0, y1), norm(z, z0, z1));
             let (nx, ny) = gpufig::to_ndc(azel.0, azel.1, view3d, aspect, n);
-            egui::pos2(rect.center().x + nx * rect.width() / 2.0, rect.center().y - ny * rect.height() / 2.0)
+            (f64::from(plot.center().x + nx * plot.width() / 2.0), f64::from(plot.center().y - ny * plot.height() / 2.0))
         };
-        let label = |ui: &egui::Ui, p: egui::Pos2, s: String, off: egui::Vec2| {
-            ui.painter().text(p + off, egui::Align2::CENTER_CENTER, s, egui::FontId::proportional(10.0), ui.visuals().text_color());
-        };
-        for tv in matplot::ticks(x0, x1, 4) {
-            label(ui, px_of(tv, yn_e, z0), matplot::tick_label(tv), egui::vec2(0.0, 12.0));
+        for l in matplot::labels3d(fig, geom.bounds, &px) {
+            let font = egui::FontId::proportional(if l.name { 13.0 } else { 10.0 });
+            let galley = painter.layout_no_wrap(l.text.clone(), font, ink);
+            let size = galley.size();
+            // `labels3d` positions follow SVG's text baseline; centre on it.
+            let c = egui::pos2(l.x as f32, l.y as f32 - if l.name { 4.0 } else { 3.5 });
+            let left = match l.anchor {
+                matplot::Anchor::Start => c.x,
+                matplot::Anchor::Middle => c.x - size.x / 2.0,
+                matplot::Anchor::End => c.x - size.x,
+            };
+            let mut shape = egui::epaint::TextShape::new(egui::pos2(left, c.y - size.y / 2.0), galley, ink);
+            if l.vertical {
+                shape = shape.with_angle_and_anchor(-std::f32::consts::FRAC_PI_2, egui::Align2::CENTER_CENTER);
+            }
+            painter.add(shape);
         }
-        for tv in matplot::ticks(y0, y1, 4) {
-            label(ui, px_of(xn_e, tv, z0), matplot::tick_label(tv), egui::vec2(0.0, 12.0));
+        if let Some(t) = &fig.title {
+            painter.text(egui::pos2(rect.center().x, rect.top() + 15.0), egui::Align2::CENTER_CENTER, t, egui::FontId::proportional(15.0), ink);
         }
-        for tv in matplot::ticks(z0, z1, 5) {
-            label(ui, px_of(xn_e, yn_e, tv), matplot::tick_label(tv), egui::vec2(-14.0, 0.0));
+        if right > 0.0 {
+            // Colorbar: a vertical strip of the colormap with nice ticks.
+            let (cl, ch) = matplot::caxis(fig);
+            let span = (ch - cl).abs().max(f64::EPSILON);
+            let bar =
+                egui::Rect::from_min_max(egui::pos2(plot.right() + 10.0, plot.top() + 10.0), egui::pos2(plot.right() + 24.0, plot.bottom() - 10.0));
+            let steps = 48;
+            for k in 0..steps {
+                let t0 = k as f32 / steps as f32;
+                let t1 = (k + 1) as f32 / steps as f32;
+                let c = fig.cmap.map(f64::from((t0 + t1) / 2.0));
+                let seg = egui::Rect::from_min_max(
+                    egui::pos2(bar.left(), bar.bottom() - t1 * bar.height()),
+                    egui::pos2(bar.right(), bar.bottom() - t0 * bar.height()),
+                );
+                painter.rect_filled(seg.expand(0.3), 0.0, egui::Color32::from_rgb(c.0, c.1, c.2));
+            }
+            painter.rect_stroke(bar, 0.0, egui::Stroke::new(0.6, ink), egui::StrokeKind::Outside);
+            for tv in matplot::ticks(cl, ch, 6) {
+                let y = bar.bottom() - ((tv - cl) / span) as f32 * bar.height();
+                painter.line_segment([egui::pos2(bar.right() - 3.0, y), egui::pos2(bar.right(), y)], egui::Stroke::new(0.6, ink));
+                painter.text(
+                    egui::pos2(bar.right() + 4.0, y),
+                    egui::Align2::LEFT_CENTER,
+                    matplot::tick_label(tv),
+                    egui::FontId::proportional(10.0),
+                    ink,
+                );
+            }
         }
     }
 
