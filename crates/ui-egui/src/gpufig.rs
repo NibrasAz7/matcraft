@@ -15,7 +15,7 @@
 use std::sync::Arc;
 
 use egui_wgpu::wgpu;
-use matplot::{Figure, SeriesKind, Shading};
+use matplot::{Figure, SeriesKind};
 
 /// One vertex: normalized position ([-1,1]³ data space) + RGBA colour.
 #[repr(C)]
@@ -150,70 +150,56 @@ pub fn build_geom(fig: &Figure) -> Geom {
                         _ => None,
                     }
                 };
-                if s.kind == SeriesKind::Mesh {
-                    for r in 0..rows {
-                        for c in 0..cols.saturating_sub(1) {
-                            if let (Some(a), Some(bq)) = (vtx(r, c), vtx(r, c + 1)) {
-                                seg(a, bq, fig.cmap.map(((a.2 + bq.2) / 2.0 - cl) / cspan));
-                            }
+                let look = matplot::SurfaceLook::of(s, fig.shading);
+                let cmap = |v: f64| fig.cmap.map((v - cl) / cspan);
+                // Quads as two triangles each, coloured by their mean colour
+                // value; `lighting` Lambert-shades the face. A mesh has
+                // white faces, so lines behind it stay hidden.
+                for r in 0..rows.saturating_sub(1) {
+                    for c in 0..cols.saturating_sub(1) {
+                        let vs = [vtx(r, c), vtx(r + 1, c), vtx(r + 1, c + 1), vtx(r, c + 1)];
+                        if !vs.iter().all(Option::is_some) {
+                            continue;
                         }
-                    }
-                    for c in 0..cols {
-                        for r in 0..rows.saturating_sub(1) {
-                            if let (Some(a), Some(bq)) = (vtx(r, c), vtx(r + 1, c)) {
-                                seg(a, bq, fig.cmap.map(((a.2 + bq.2) / 2.0 - cl) / cspan));
-                            }
-                        }
-                    }
-                } else {
-                    // Surf: quads → two triangles, flat per-face colour by
-                    // mean z; `lighting flat` Lambert-shades the face.
-                    for r in 0..rows.saturating_sub(1) {
-                        for c in 0..cols.saturating_sub(1) {
-                            let vs = [vtx(r, c), vtx(r + 1, c), vtx(r + 1, c + 1), vtx(r, c + 1)];
-                            if !vs.iter().all(Option::is_some) {
-                                continue;
-                            }
-                            let corners: [(f64, f64, f64); 4] = vs.map(|v| v.unwrap_or((0.0, 0.0, 0.0)));
-                            let mz = corners.iter().map(|v| v.2).sum::<f64>() / 4.0;
-                            let mut color = fig.cmap.map((mz - cl) / cspan);
-                            let mut shade = 1.0;
-                            if fig.lighting {
-                                let (a, bq, cq) = (corners[0], corners[1], corners[2]);
-                                let u = (bq.0 - a.0, bq.1 - a.1, bq.2 - a.2);
-                                let v = (cq.0 - a.0, cq.1 - a.1, cq.2 - a.2);
-                                let n = (u.1 * v.2 - u.2 * v.1, u.2 * v.0 - u.0 * v.2, u.0 * v.1 - u.1 * v.0);
-                                let len = (n.0 * n.0 + n.1 * n.1 + n.2 * n.2).sqrt().max(1e-12);
-                                let light = (0.4f64, 0.4f64, 0.8f64);
-                                let ll = (light.0 * light.0 + light.1 * light.1 + light.2 * light.2).sqrt();
-                                let d = ((n.0 * light.0 + n.1 * light.1 + n.2 * light.2) / (len * ll)).abs();
-                                shade = 0.45 + 0.55 * d;
-                                color = color.scale(shade);
-                            }
-                            // One sort key per quad: the pieces of a face keep
-                            // their push order (the sort is stable), so a
-                            // faceted face's inset fill lands on its edge quad.
-                            let pts = corners.map(n3);
-                            let key = [0, 1, 2].map(|a| pts.iter().map(|p| [p.0, p.1, p.2][a]).sum::<f64>() / 4.0);
-                            let corner_col = |k: usize| match fig.shading {
-                                Shading::Interp => fig.cmap.map((corners[k].2 - cl) / cspan).scale(shade),
-                                _ => color,
-                            };
-                            let mut quad = |p: [(f64, f64, f64); 4], col: [matplot::Rgb; 4]| {
-                                for tri in [[0, 1, 2], [0, 2, 3]] {
-                                    tris.push(Tri { v: tri.map(|k| vert(p[k].0, p[k].1, p[k].2, col[k])), c: key });
+                        let corners: [(f64, f64, f64); 4] = vs.map(|v| v.unwrap_or((0.0, 0.0, 0.0)));
+                        let shade = if fig.lighting { matplot::lambert(corners[0], corners[1], corners[2]) } else { 1.0 };
+                        let mapped = cmap(matplot::quad_cval(s, rows, r, c));
+                        let (face, edge) = look.colors(mapped, shade);
+                        let Some(face) = face else {
+                            // 'FaceColor', 'none': the grid lines only.
+                            if let Some(e) = edge {
+                                for k in 0..4 {
+                                    seg(corners[k], corners[(k + 1) % 4], e);
                                 }
-                            };
-                            if fig.shading == Shading::Faceted {
-                                // Dark edge quad, then the face inset by 8%:
-                                // edges that the painter order hides correctly.
-                                quad(pts, [color.scale(0.45); 4]);
-                                let inset =
-                                    pts.map(|p| (key[0] + (p.0 - key[0]) * 0.92, key[1] + (p.1 - key[1]) * 0.92, key[2] + (p.2 - key[2]) * 0.92));
-                                quad(inset, [color; 4]);
-                            } else {
-                                quad(pts, [0, 1, 2, 3].map(corner_col));
                             }
+                            continue;
+                        };
+                        // One sort key per quad: the pieces of a face keep
+                        // their push order (the sort is stable), so a
+                        // faceted face's inset fill lands on its edge quad.
+                        let pts = corners.map(n3);
+                        let key = [0, 1, 2].map(|a| pts.iter().map(|p| [p.0, p.1, p.2][a]).sum::<f64>() / 4.0);
+                        let cidx = [(r, c), (r + 1, c), (r + 1, c + 1), (r, c + 1)];
+                        let corner_col = |k: usize| {
+                            let (rr, cc) = cidx[k];
+                            match s.cval(cc * rows + rr).filter(|v| look.interp && v.is_finite()) {
+                                Some(v) => cmap(v).scale(shade),
+                                None => face,
+                            }
+                        };
+                        let mut quad = |p: [(f64, f64, f64); 4], col: [matplot::Rgb; 4]| {
+                            for tri in [[0, 1, 2], [0, 2, 3]] {
+                                tris.push(Tri { v: tri.map(|k| vert(p[k].0, p[k].1, p[k].2, col[k])), c: key });
+                            }
+                        };
+                        if let Some(e) = edge {
+                            // Edge quad, then the face inset by 8%: edges
+                            // that the painter order hides correctly.
+                            quad(pts, [e; 4]);
+                            let inset = pts.map(|p| (key[0] + (p.0 - key[0]) * 0.92, key[1] + (p.1 - key[1]) * 0.92, key[2] + (p.2 - key[2]) * 0.92));
+                            quad(inset, [face; 4]);
+                        } else {
+                            quad(pts, [0, 1, 2, 3].map(corner_col));
                         }
                     }
                 }

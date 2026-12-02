@@ -39,6 +39,9 @@ pub struct Series {
     /// Per-point marker areas in points² (`scatter`'s size data); empty =
     /// the series marker size.
     pub sizes: Vec<f64>,
+    /// Colour data for a surface given apart from its heights
+    /// (`surf(X, Y, Z, C)`), laid out like `z`; empty = colour by `z`.
+    pub cdata: Vec<f64>,
     pub spec: LineSpec,
 }
 
@@ -73,6 +76,16 @@ pub struct BarLayout {
 }
 
 impl Series {
+    /// Colour value of grid point `i`: the separate colour data when the
+    /// surface has it, else the height.
+    pub fn cval(&self, i: usize) -> Option<f64> {
+        if self.cdata.is_empty() {
+            self.z.get(i).copied()
+        } else {
+            self.cdata.get(i).copied()
+        }
+    }
+
     /// True for kinds drawn by the 3-D projected path.
     pub fn is_3d(&self) -> bool {
         matches!(
@@ -870,6 +883,7 @@ impl Figure {
             bar: BarLayout::default(),
             face: FaceStyle::default(),
             sizes: Vec::new(),
+            cdata: Vec::new(),
             x,
             y,
             z: Vec::new(),
@@ -894,6 +908,7 @@ impl Figure {
             bar: BarLayout::default(),
             face: FaceStyle::default(),
             sizes: Vec::new(),
+            cdata: Vec::new(),
             x,
             y,
             z,
@@ -931,6 +946,7 @@ impl Figure {
             bar: BarLayout::default(),
             face: FaceStyle::default(),
             sizes: Vec::new(),
+            cdata: Vec::new(),
             x,
             y,
             z,
@@ -963,6 +979,7 @@ impl Figure {
             bar: BarLayout::default(),
             face: FaceStyle::default(),
             sizes: Vec::new(),
+            cdata: Vec::new(),
             x,
             y,
             z,
@@ -987,6 +1004,7 @@ impl Figure {
             bar: BarLayout::default(),
             face: FaceStyle::default(),
             sizes: Vec::new(),
+            cdata: Vec::new(),
             x,
             y,
             z,
@@ -1010,6 +1028,7 @@ impl Figure {
             bar: BarLayout::default(),
             face: FaceStyle::default(),
             sizes: Vec::new(),
+            cdata: Vec::new(),
             // Room for the circles and the set names outside them.
             x: vec![-1.45, 1.45],
             y: vec![-1.45, 1.45],
@@ -1035,6 +1054,7 @@ impl Figure {
             bar: BarLayout::default(),
             face: FaceStyle::default(),
             sizes: Vec::new(),
+            cdata: Vec::new(),
             x,
             y,
             z: adjacency,
@@ -1058,6 +1078,7 @@ impl Figure {
             bar: BarLayout::default(),
             face: FaceStyle::default(),
             sizes: Vec::new(),
+            cdata: Vec::new(),
             x: Vec::new(),
             y: values,
             z: Vec::new(),
@@ -1084,6 +1105,7 @@ impl Figure {
             bar: BarLayout::default(),
             face: FaceStyle::default(),
             sizes: Vec::new(),
+            cdata: Vec::new(),
             x: vec![x],
             y: vec![y],
             z: Vec::new(),
@@ -1107,6 +1129,7 @@ impl Figure {
             bar: BarLayout::default(),
             face: FaceStyle::default(),
             sizes: Vec::new(),
+            cdata: Vec::new(),
             x,
             y,
             z: Vec::new(),
@@ -2283,7 +2306,8 @@ pub fn caxis(fig: &Figure) -> (f64, f64) {
             // A `pcolor` grid also counts the colour values its cells do
             // not show (the last row and column), kept in `levels`.
             let extra = if image_has_edges(s) { s.levels.as_slice() } else { &[] };
-            for &v in s.z.iter().chain(extra) {
+            let values = if s.cdata.is_empty() { &s.z } else { &s.cdata };
+            for &v in values.iter().chain(extra) {
                 if v.is_finite() {
                     lo = lo.min(v);
                     hi = hi.max(v);
@@ -2816,82 +2840,52 @@ fn draw_axes3d(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64,
                         _ => None,
                     }
                 };
-                if s.kind == SeriesKind::Mesh {
-                    // Wireframe: polylines along both grid directions, each
-                    // segment tinted by its mean z through the colormap.
-                    for r in 0..rows {
-                        for c in 0..cols.saturating_sub(1) {
-                            if let (Some(a), Some(bq)) = (vtx(r, c), vtx(r, c + 1)) {
-                                let col = fig.cmap.map(((a.2 + bq.2) / 2.0 - cl) / cspan).hex();
-                                let (pa, pb) = (px(prj(a.0, a.1, a.2)), px(prj(bq.0, bq.1, bq.2)));
-                                o.push_str(&format!(
-                                    "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{col}\" stroke-width=\"1\"/>\n",
-                                    pa.0, pa.1, pb.0, pb.1
-                                ));
-                            }
+                let look = SurfaceLook::of(s, fig.shading);
+                // Quads painted far to near (painter's algorithm); a mesh
+                // gets white faces so the lines behind it stay hidden.
+                let mut quads: Vec<(f64, usize, usize)> = Vec::new();
+                for r in 0..rows.saturating_sub(1) {
+                    for c in 0..cols.saturating_sub(1) {
+                        let corners4 = [vtx(r, c), vtx(r + 1, c), vtx(r + 1, c + 1), vtx(r, c + 1)];
+                        if corners4.iter().all(Option::is_some) {
+                            let depth: f64 = corners4.iter().flatten().map(|v| prj(v.0, v.1, v.2).2).sum::<f64>() / 4.0;
+                            quads.push((depth, r, c));
                         }
                     }
-                    for c in 0..cols {
-                        for r in 0..rows.saturating_sub(1) {
-                            if let (Some(a), Some(bq)) = (vtx(r, c), vtx(r + 1, c)) {
-                                let col = fig.cmap.map(((a.2 + bq.2) / 2.0 - cl) / cspan).hex();
-                                let (pa, pb) = (px(prj(a.0, a.1, a.2)), px(prj(bq.0, bq.1, bq.2)));
-                                o.push_str(&format!(
-                                    "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{col}\" stroke-width=\"1\"/>\n",
-                                    pa.0, pa.1, pb.0, pb.1
-                                ));
-                            }
+                }
+                quads.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                for (_, r, c) in quads {
+                    let vs = [vtx(r, c), vtx(r + 1, c), vtx(r + 1, c + 1), vtx(r, c + 1)];
+                    let mut d = String::new();
+                    for (k, v) in vs.iter().enumerate() {
+                        if let Some(v) = v {
+                            let p = px(prj(v.0, v.1, v.2));
+                            d.push_str(&format!("{}{:.2},{:.2}", if k == 0 { "M" } else { "L" }, p.0, p.1));
                         }
                     }
-                } else {
-                    // Surf: quads painted far→near (painter's algorithm).
-                    let mut quads: Vec<(f64, usize, usize)> = Vec::new();
-                    for r in 0..rows.saturating_sub(1) {
-                        for c in 0..cols.saturating_sub(1) {
-                            let corners4 = [vtx(r, c), vtx(r + 1, c), vtx(r + 1, c + 1), vtx(r, c + 1)];
-                            if corners4.iter().all(Option::is_some) {
-                                let depth: f64 = corners4.iter().flatten().map(|v| prj(v.0, v.1, v.2).2).sum::<f64>() / 4.0;
-                                quads.push((depth, r, c));
-                            }
+                    d.push('Z');
+                    let mc = quad_cval(s, rows, r, c);
+                    let mut shade = 1.0;
+                    if fig.lighting {
+                        if let (Some(a), Some(b), Some(c)) = (vs[0], vs[1], vs[2]) {
+                            shade = lambert(a, b, c);
                         }
                     }
-                    quads.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-                    for (_, r, c) in quads {
-                        let vs = [vtx(r, c), vtx(r + 1, c), vtx(r + 1, c + 1), vtx(r, c + 1)];
-                        let mut d = String::new();
-                        let mut mz = 0.0;
-                        for (k, v) in vs.iter().enumerate() {
-                            if let Some(v) = v {
-                                let p = px(prj(v.0, v.1, v.2));
-                                d.push_str(&format!("{}{:.2},{:.2}", if k == 0 { "M" } else { "L" }, p.0, p.1));
-                                mz += v.2;
-                            }
-                        }
-                        d.push('Z');
-                        let mut color = fig.cmap.map((mz / 4.0 - cl) / cspan);
-                        if fig.lighting {
-                            if let (Some(a), Some(b), Some(c)) = (vs[0], vs[1], vs[2]) {
-                                let u = (b.0 - a.0, b.1 - a.1, b.2 - a.2);
-                                let v = (c.0 - a.0, c.1 - a.1, c.2 - a.2);
-                                let n = (u.1 * v.2 - u.2 * v.1, u.2 * v.0 - u.0 * v.2, u.0 * v.1 - u.1 * v.0);
-                                let len = (n.0 * n.0 + n.1 * n.1 + n.2 * n.2).sqrt().max(1e-12);
-                                let light = (0.4f64, 0.4f64, 0.8f64);
-                                let ll = (light.0 * light.0 + light.1 * light.1 + light.2 * light.2).sqrt();
-                                let d = ((n.0 * light.0 + n.1 * light.1 + n.2 * light.2) / (len * ll)).abs();
-                                color = color.scale(0.45 + 0.55 * d);
-                            }
-                        }
-                        let fill = color.hex();
-                        // Faceted faces get dark edges; flat/interp faces are
-                        // stroked in their own colour so no seams show.
-                        if fig.shading == Shading::Faceted {
-                            o.push_str(&format!(
-                                "<path d=\"{d}\" fill=\"{fill}\" stroke=\"#333333\" stroke-width=\"0.4\" stroke-opacity=\"0.5\"/>\n"
-                            ));
-                        } else {
-                            o.push_str(&format!("<path d=\"{d}\" fill=\"{fill}\" stroke=\"{fill}\" stroke-width=\"0.5\"/>\n"));
-                        }
-                    }
+                    let (face, edge) = look.colors(fig.cmap.map((mc - cl) / cspan), shade);
+                    let fill = match face {
+                        Some(f) => format!("fill=\"{}\" fill-opacity=\"{:.2}\"", f.hex(), look.alpha),
+                        None => "fill=\"none\"".to_string(),
+                    };
+                    // Edges show when faceted (or always for a mesh); flat
+                    // and interpolated faces are stroked in their own colour
+                    // so no seams show.
+                    let stroke = match (edge, face) {
+                        (Some(e), _) if look.fixed_edge || s.kind == SeriesKind::Mesh => format!("stroke=\"{}\" stroke-width=\"0.8\"", e.hex()),
+                        (Some(_), _) => "stroke=\"#333333\" stroke-width=\"0.4\" stroke-opacity=\"0.5\"".to_string(),
+                        (None, Some(f)) if look.alpha >= 1.0 => format!("stroke=\"{}\" stroke-width=\"0.5\"", f.hex()),
+                        _ => "stroke=\"none\"".to_string(),
+                    };
+                    o.push_str(&format!("<path d=\"{d}\" {fill} {stroke}/>\n"));
                 }
             }
             _ => {}
@@ -2918,6 +2912,93 @@ fn draw_axes3d(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64,
     }
     draw_title_legend(o, fig, ax, ay, aw, ah, false);
     draw_colorbar(o, fig, ax, ay, aw, ah);
+}
+
+/// How a surface's faces and edges are coloured, from its kind, its
+/// 'FaceColor' / 'EdgeColor' / 'FaceAlpha' settings and the shading.
+#[derive(Debug, Clone, Copy)]
+pub struct SurfaceLook {
+    /// A mesh: white faces under colormapped edges.
+    pub mesh: bool,
+    /// No faces ('FaceColor', 'none'): edges only.
+    pub no_face: bool,
+    /// Edges drawn (faceted shading, a mesh, or a fixed 'EdgeColor').
+    pub edges: bool,
+    /// One face colour for every face.
+    pub face: Option<Rgb>,
+    /// One edge colour for every edge.
+    pub edge: Option<Rgb>,
+    /// The edge colour was given explicitly.
+    pub fixed_edge: bool,
+    /// Face opacity.
+    pub alpha: f64,
+    /// Faces blend their corner colours (`shading interp`).
+    pub interp: bool,
+}
+
+impl SurfaceLook {
+    pub fn of(s: &Series, shading: Shading) -> Self {
+        let mesh = s.kind == SeriesKind::Mesh;
+        SurfaceLook {
+            mesh,
+            no_face: s.face.no_face,
+            edges: !s.face.no_edge && (mesh || shading == Shading::Faceted || s.face.edge.is_some()),
+            face: s.colors.first().copied(),
+            edge: s.face.edge,
+            fixed_edge: s.face.edge.is_some(),
+            alpha: s.face.alpha.filter(|a| a.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0),
+            interp: shading == Shading::Interp && !mesh && s.colors.is_empty(),
+        }
+    }
+
+    /// Face and edge colours for one face whose colormap colour is
+    /// `mapped`, darkened by `shade` (lighting); `None` = not drawn.
+    pub fn colors(&self, mapped: Rgb, shade: f64) -> (Option<Rgb>, Option<Rgb>) {
+        let face = if self.no_face {
+            None
+        } else if self.mesh {
+            Some(self.face.unwrap_or(Rgb(255, 255, 255)).scale(shade))
+        } else {
+            Some(self.face.unwrap_or(mapped).scale(shade))
+        };
+        let edge = if !self.edges {
+            None
+        } else if let Some(e) = self.edge {
+            Some(e)
+        } else if self.mesh {
+            Some(mapped)
+        } else if self.no_face {
+            Some(Rgb(0x33, 0x33, 0x33))
+        } else {
+            Some(face.unwrap_or(mapped).scale(0.45))
+        };
+        (face, edge)
+    }
+}
+
+/// Mean colour value of grid cell `(r, c)` (its four corners, skipping
+/// missing ones).
+pub fn quad_cval(s: &Series, rows: usize, r: usize, c: usize) -> f64 {
+    let vals: Vec<f64> =
+        [(r, c), (r + 1, c), (r + 1, c + 1), (r, c + 1)].iter().filter_map(|&(rr, cc)| s.cval(cc * rows + rr)).filter(|v| v.is_finite()).collect();
+    if vals.is_empty() {
+        f64::NAN
+    } else {
+        vals.iter().sum::<f64>() / vals.len() as f64
+    }
+}
+
+/// Brightness factor for a face through corners `a`, `b`, `c` under the
+/// fixed `lighting` direction.
+pub fn lambert(a: (f64, f64, f64), b: (f64, f64, f64), c: (f64, f64, f64)) -> f64 {
+    let u = (b.0 - a.0, b.1 - a.1, b.2 - a.2);
+    let v = (c.0 - a.0, c.1 - a.1, c.2 - a.2);
+    let n = (u.1 * v.2 - u.2 * v.1, u.2 * v.0 - u.0 * v.2, u.0 * v.1 - u.1 * v.0);
+    let len = (n.0 * n.0 + n.1 * n.1 + n.2 * n.2).sqrt().max(1e-12);
+    let light = (0.4f64, 0.4f64, 0.8f64);
+    let ll = (light.0 * light.0 + light.1 * light.1 + light.2 * light.2).sqrt();
+    let d = ((n.0 * light.0 + n.1 * light.1 + n.2 * light.2) / (len * ll)).abs();
+    0.45 + 0.55 * d
 }
 
 /// Render the figure to PNG bytes (2× device pixels for crispness).

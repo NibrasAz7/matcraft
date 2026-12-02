@@ -1230,10 +1230,10 @@ files or depend on the host platform use a descriptive output.
 | **`pie`** <code>pie(x[,labels])</code> | Pie chart. | <code>clf; pie([1 2 3]); r = gcf;</code> | <code>[1]</code> |
 | **`contour`** <code>contour(Z[,n])</code> | Contour plot. | <code>clf; contour(magic(3)); r = gcf;</code> | <code>[1]</code> |
 | **`plot3`** <code>plot3(x,y,z[,spec])</code> | 3-D line plot. | <code>clf; plot3(1:3,1:3,1:3); r = gcf;</code> | <code>[1]</code> |
-| **`surf`** <code>surf(Z) &#124; surf(X,Y,Z)</code> | 3-D shaded surface. | <code>clf; surf(magic(3)); r = gcf;</code> | <code>[1]</code> |
+| **`surf`** <code>surf([X,Y,]Z[,C],Name,Value)</code> | 3-D shaded surface, coloured by Z or by a separate array C; takes `'FaceColor'` (colour, `'flat'`, `'interp'`, `'none'`), `'EdgeColor'` (colour or `'none'`), `'FaceAlpha'` and `'LineStyle','none'`. | <code>clf; surf(magic(3)); r = gcf;</code> | <code>[1]</code> |
 | **`surfl`** <code>surfl(Z)</code> | Lit 3-D surface. | <code>clf; surfl(magic(3)); r = gcf;</code> | <code>[1]</code> |
 | **`surfc`** <code>surfc(Z)</code> | Surface with base contours. | <code>clf; surfc(magic(3)); r = gcf;</code> | <code>[1]</code> |
-| **`mesh`** <code>mesh(Z)</code> | 3-D wireframe. | <code>clf; mesh(magic(3)); r = gcf;</code> | <code>[1]</code> |
+| **`mesh`** <code>mesh([X,Y,]Z[,C],Name,Value)</code> | 3-D wireframe with white faces, so lines behind the surface stay hidden; same options as `surf`. | <code>clf; mesh(magic(3)); r = gcf;</code> | <code>[1]</code> |
 | **`vline`** <code>vline(x[,spec])</code> | Vertical reference line. | <code>clf; plot(1:3); vline(2); r = 'vline added';</code> | <code>vline added</code> |
 | **`xline`** <code>xline(x[,spec])</code> | Vertical reference line. | <code>clf; plot(1:3); xline(2); r = 'xline added';</code> | <code>xline added</code> |
 | **`saveas`** <code>saveas(h,file)</code> | Save a figure to a file. | <code>saveas(gcf, 'figure.svg')</code> | <code>saveas writes SVG, PNG or PDF by extension.</code> |

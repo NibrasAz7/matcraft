@@ -9808,14 +9808,26 @@ impl Session {
                 Ok(None)
             }
             "surf" | "surfl" | "mesh" | "surfc" => {
-                // surf/surfc/mesh(Z) | (X,Y,Z) — vectors or meshgrid matrices.
+                // surf/surfc/mesh(Z[,C]) | (X,Y,Z[,C]) — vectors or meshgrid
+                // matrices, an optional colour array C the size of Z, then
+                // 'FaceColor', 'EdgeColor', 'FaceAlpha', 'LineStyle' pairs.
                 let kind = if matches!(name, "surf" | "surfl" | "surfc") { SeriesKind::Surf } else { SeriesKind::Mesh };
-                let v = self.eval_args(args)?;
-                let zm = match v.len() {
-                    1 => v[0].to_matrix()?,
-                    3 => v[2].to_matrix()?,
-                    _ => return Err(LangError::new(format!("{name} needs (Z) or (X,Y,Z)"), 0)),
+                let mut v = self.eval_args(args)?;
+                let nnum = v.iter().take_while(|a| matches!(a, Value::Mat(_) | Value::Num(_))).count();
+                let props = v.split_off(nnum);
+                let (zm, cm) = match nnum {
+                    1 => (v[0].to_matrix()?, None),
+                    2 => (v[0].to_matrix()?, Some(v[1].to_matrix()?)),
+                    3 => (v[2].to_matrix()?, None),
+                    4 => (v[2].to_matrix()?, Some(v[3].to_matrix()?)),
+                    _ => return Err(LangError::new(format!("{name} needs (Z), (Z,C), (X,Y,Z) or (X,Y,Z,C)"), 0)),
                 };
+                if let Some(c) = &cm {
+                    if c.numel() != zm.numel() {
+                        return Err(LangError::new(format!("{name}: C must be the same size as Z (true-colour C is not supported)"), 0));
+                    }
+                }
+                let (face, face_color, interp) = surface_props(&props, name)?;
                 let (rows, cols) = zm.shape();
                 check_elems(rows.saturating_mul(cols))?;
                 if rows < 2 || cols < 2 {
@@ -9824,7 +9836,7 @@ impl Session {
                 // Per-vertex x/y, column-major to match z.
                 let mut xf = vec![0.0; rows * cols];
                 let mut yf = vec![0.0; rows * cols];
-                if v.len() == 3 {
+                if nnum >= 3 {
                     let (xm, ym) = (v[0].to_matrix()?, v[1].to_matrix()?);
                     if xm.numel() == rows * cols && ym.numel() == rows * cols {
                         xf = xm.data().to_vec();
@@ -9866,8 +9878,17 @@ impl Session {
                 } else {
                     self.figure_mut().push_grid(kind, xf, yf, zdata, rows, cols, Vec::new(), matplot::LineSpec::new());
                 }
+                let fig = self.figure_mut();
+                if let Some(srf) = fig.series.iter_mut().rev().find(|x| matches!(x.kind, SeriesKind::Surf | SeriesKind::Mesh)) {
+                    srf.cdata = cm.map(|c| c.data().to_vec()).unwrap_or_default();
+                    srf.face = face;
+                    srf.colors = face_color.into_iter().collect();
+                }
+                if interp {
+                    fig.shading = matplot::Shading::Interp;
+                }
                 if name == "surfl" {
-                    self.figure_mut().lighting = true;
+                    fig.lighting = true;
                 }
                 Ok(None)
             }
@@ -18307,6 +18328,41 @@ fn take_face_props(v: &mut Vec<Value>, who: &str) -> Result<(matplot::FaceStyle,
     Ok((face, face_color))
 }
 
+/// `surf`/`mesh` name/value pairs: the face style, a fixed face colour,
+/// and whether 'FaceColor', 'interp' asked for interpolated shading.
+fn surface_props(props: &[Value], who: &str) -> Result<(matplot::FaceStyle, Option<matplot::Rgb>, bool), LangError> {
+    let mut face = matplot::FaceStyle::default();
+    let (mut face_color, mut interp) = (None, false);
+    for pair in props.chunks(2) {
+        let (Some(Value::Str(key)), Some(val)) = (pair.first(), pair.get(1)) else {
+            return Err(LangError::new(format!("{who}: options come in name/value pairs"), 0));
+        };
+        let word = match val {
+            Value::Str(w) => w.trim().to_ascii_lowercase(),
+            _ => String::new(),
+        };
+        match key.trim().to_ascii_lowercase().as_str() {
+            "facecolor" => match word.as_str() {
+                "flat" => {}
+                "interp" => interp = true,
+                "none" => face.no_face = true,
+                _ => face_color = color_value(val, who)?,
+            },
+            "edgecolor" => match word.as_str() {
+                "flat" | "interp" => {}
+                "none" => face.no_edge = true,
+                _ => face.edge = color_value(val, who)?,
+            },
+            "linestyle" if word == "none" => face.no_edge = true,
+            "facealpha" => face.alpha = Some(val.scalar()?.clamp(0.0, 1.0)),
+            "linestyle" | "linewidth" | "edgealpha" | "facelighting" | "edgelighting" | "meshstyle" | "displayname" | "tag" | "ambientstrength"
+            | "diffusestrength" | "specularstrength" => {}
+            other => return Err(LangError::new(format!("{who}: unknown property '{other}'"), 0)),
+        }
+    }
+    Ok((face, face_color, interp))
+}
+
 /// `bar`/`barh` options beyond the data: stacking, `BarWidth` and the
 /// face/edge properties.
 struct BarOptions {
@@ -20905,6 +20961,32 @@ mod tests {
         s.run("figure; histogram([1 2 3 7], [0 1 4 8], 'FaceColor', 'r', 'FaceAlpha', 0.3);").unwrap();
         let hs = &s.figures()[5].series[0];
         assert_eq!((hs.kind, hs.spec.color, hs.face.alpha), (matplot::SeriesKind::Patch, Some(matplot::Rgb(255, 0, 0)), Some(0.3)));
+    }
+
+    #[test]
+    fn surfaces_take_colour_data_and_face_edge_options() {
+        let mut s = Session::new();
+        // surf(X, Y, Z, C) colours by C: the colour axis follows C, not Z.
+        s.run("[X, Y] = meshgrid(1:3, 1:2); Z = [0 1 0; 1 2 1]; surf(X, Y, Z, 10 * X); cl = caxis;").unwrap();
+        assert_eq!(mat_of(&s, "cl"), vec![10.0, 30.0]);
+        assert_eq!(s.figures()[0].series[0].cdata.len(), 6);
+        // Face and edge options.
+        s.run("figure; surf(Z, 'FaceColor', 'r', 'EdgeColor', 'none', 'FaceAlpha', 0.4);").unwrap();
+        let srf = &s.figures()[1].series[0];
+        assert_eq!(srf.colors, vec![matplot::Rgb(255, 0, 0)]);
+        assert!(srf.face.no_edge && srf.face.alpha == Some(0.4));
+        let svg = matplot::to_svg(&s.figures()[1]);
+        assert!(svg.contains("fill=\"#ff0000\" fill-opacity=\"0.40\" stroke=\"none\""), "{svg}");
+        s.run("figure; surf(Z, 'FaceColor', 'interp');").unwrap();
+        assert_eq!(s.figures()[2].shading, matplot::Shading::Interp);
+        assert!(s.run("surf(Z, 'Bogus', 1)").is_err());
+        assert!(s.run("surf(Z, [1 2])").is_err());
+        // A mesh paints white faces (hiding what is behind) under
+        // colormapped edges.
+        s.run("figure; mesh(Z);").unwrap();
+        let look = matplot::SurfaceLook::of(&s.figures()[3].series[0], matplot::Shading::Faceted);
+        let (face, edge) = look.colors(matplot::Rgb(10, 20, 30), 1.0);
+        assert_eq!((face, edge), (Some(matplot::Rgb(255, 255, 255)), Some(matplot::Rgb(10, 20, 30))));
     }
 
     #[test]
