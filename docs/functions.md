@@ -502,11 +502,11 @@ files or depend on the host platform use a descriptive output.
 | **`numedges`** <code>numedges(G)</code> | Number of graph edges. | <code>G = graph([0 1;1 0]); r = numedges(G);</code> | <code>[1]</code> |
 | **`degree`** <code>degree(G)</code> | Node degrees. | <code>G = graph([0 1 1;1 0 0;1 0 0]); r = degree(G);</code> | <code>[2;1;1]</code> |
 | **`conncomp`** <code>conncomp(G)</code> | Connected-component labels. | <code>G = graph([0 1;1 0]); [c,k] = conncomp(G); r = k;</code> | <code>[1]</code> |
-| **`neighbors`** <code>neighbors(G,node)</code> | Adjacent nodes. | <code>G = graph([0 1;1 0]); r = neighbors(G,1);</code> | <code>'2'</code> |
+| **`neighbors`** <code>neighbors(G,node)</code> | Adjacent nodes. | <code>G = graph([0 1;1 0]); r = neighbors(G,1);</code> | <code>[2]</code> |
 | **`shortestpath`** <code>shortestpath(G,s,t)</code> | Shortest path and distance. | <code>G = graph([0 1 1;1 0 0;1 0 0]); [p,d] = shortestpath(G,2,3); r = d;</code> | <code>[2]</code> |
 | **`distances`** <code>distances(G[,s])</code> | All-pairs or single-source shortest distances. | <code>G = graph([0 1 1;1 0 0;1 0 0]); r = distances(G);</code> | <code>[0 1 1;1 0 2;1 2 0]</code> |
-| **`bfsearch`** <code>bfsearch(G,s)</code> | Breadth-first search order. | <code>G = graph([0 1 1;1 0 0;1 0 0]); r = bfsearch(G,1);</code> | <code>[1 2 3]</code> |
-| **`dfsearch`** <code>dfsearch(G,s)</code> | Depth-first search order. | <code>G = graph([0 1 1;1 0 0;1 0 0]); r = dfsearch(G,1);</code> | <code>[1 2 3]</code> |
+| **`bfsearch`** <code>bfsearch(G,s)</code> | Breadth-first search order. | <code>G = graph([0 1 1;1 0 0;1 0 0]); r = bfsearch(G,1);</code> | <code>[1;2;3]</code> |
+| **`dfsearch`** <code>dfsearch(G,s)</code> | Depth-first search order. | <code>G = graph([0 1 1;1 0 0;1 0 0]); r = dfsearch(G,1);</code> | <code>[1;2;3]</code> |
 | **`adjacency`** <code>adjacency(G)</code> | Graph adjacency matrix. | <code>G = graph([0 1;1 0]); r = adjacency(G);</code> | <code>[0 1;1 0]</code> |
 | **`incidence`** <code>incidence(G)</code> | Node-edge incidence matrix. | <code>G = graph([0 1 1;1 0 0;1 0 0]); r = incidence(G);</code> | <code>[1 1;1 0;0 1]</code> |
 | **`isgraph`** <code>isgraph(x)</code> | True for graph objects. | <code>r = isgraph(graph([0 1;1 0]));</code> | <code>[1]</code> |

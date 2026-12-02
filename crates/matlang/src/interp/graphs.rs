@@ -17,6 +17,50 @@ fn vector_arg(v: Option<&Value>, what: &str) -> Result<Vec<f64>, LangError> {
     Ok(m.data().to_vec())
 }
 
+/// A node argument: a 1-based index or a node name. Returns the 0-based
+/// index and whether it was given by name — MATLAB answers in the same
+/// form (node names for names, indices for numbers).
+fn node_arg(v: Option<&Value>, names: &[String], what: &str) -> Result<(usize, bool), LangError> {
+    let v = v.ok_or_else(|| LangError::new(format!("{what} is required"), 0))?;
+    if let Value::Str(s) = v {
+        return names.iter().position(|n| n == s).map(|i| (i, true)).ok_or_else(|| LangError::new(format!("{what}: no node named '{s}'"), 0));
+    }
+    let k = v.scalar()?.round();
+    if k < 1.0 || k > names.len() as f64 {
+        return Err(LangError::new(format!("{what}: node index out of range"), 0));
+    }
+    Ok((k as usize - 1, false))
+}
+
+/// Nodes as MATLAB returns them: names (a cell array) when the query used
+/// names, else 1-based indices.
+fn nodes_out(ids: &[usize], names: &[String], by_name: bool, column: bool) -> Value {
+    if by_name {
+        let items: Vec<Value> = ids.iter().map(|&i| Value::Str(names.get(i).cloned().unwrap_or_else(|| (i + 1).to_string()))).collect();
+        Value::Cell(if column { CellArray::col(items) } else { CellArray::row(items) })
+    } else {
+        let d: Vec<f64> = ids.iter().map(|&i| (i + 1) as f64).collect();
+        Value::Mat(if column { Matrix::col_vector(d) } else { Matrix::row_vector(d) })
+    }
+}
+
+/// Edge end points given by node name (`graph({'a','b'}, {'b','c'})`):
+/// a string or a cell array of strings, else `None`.
+fn name_list(v: Option<&Value>) -> Option<Vec<String>> {
+    match v? {
+        Value::Str(s) => Some(vec![s.clone()]),
+        Value::Cell(c) => c
+            .items
+            .iter()
+            .map(|x| match x {
+                Value::Str(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    }
+}
+
 fn node_names(v: Option<&Value>, n: usize) -> Result<Vec<String>, LangError> {
     let mut out = match v {
         Some(Value::Cell(c)) => {
@@ -41,12 +85,71 @@ fn node_names(v: Option<&Value>, n: usize) -> Result<Vec<String>, LangError> {
     Ok(out)
 }
 
-fn make_graph(a: Matrix, names: Vec<String>, directed: bool) -> Result<Value, LangError> {
+/// How a graph was built: whether its edges carry weights and its nodes
+/// names — both decide which table variables `Edges` and `Nodes` have.
+struct GraphKind {
+    directed: bool,
+    weighted: bool,
+    named: bool,
+}
+
+fn make_graph(a: Matrix, names: Vec<String>, kind: GraphKind) -> Result<Value, LangError> {
+    let (edges, nodes) = graph_tables(&a, &names, &kind)?;
     let mut s = StructArray::new();
+    s.set_field(0, "Edges", edges)?;
+    s.set_field(0, "Nodes", nodes)?;
     s.set_field(0, "Adjacency", Value::Mat(a))?;
     s.set_field(0, "NodeNames", Value::Cell(CellArray::row(names.into_iter().map(Value::Str).collect())))?;
-    s.set_field(0, "Directed", Value::Num(directed as u8 as f64))?;
-    Ok(Value::Object(MObject::owned(if directed { "digraph".into() } else { "graph".into() }, s)))
+    s.set_field(0, "Directed", Value::Num(kind.directed as u8 as f64))?;
+    Ok(Value::Object(MObject::owned(if kind.directed { "digraph".into() } else { "graph".into() }, s)))
+}
+
+/// MATLAB's `G.Edges` and `G.Nodes` tables. Edges are listed by source
+/// node, then target (an undirected edge once, smaller node first), with
+/// `EndNodes` as node indices (names when the nodes are named) and a
+/// `Weight` column for weighted graphs; `Nodes` holds `Name` for named
+/// nodes and no variables otherwise.
+fn graph_tables(a: &Matrix, names: &[String], kind: &GraphKind) -> Result<(Value, Value), LangError> {
+    let n = a.rows();
+    let mut ends: Vec<(usize, usize)> = Vec::new();
+    let mut weights = Vec::new();
+    for i in 0..n {
+        for j in if kind.directed { 0 } else { i }..n {
+            let w = a.get(i, j).unwrap_or(0.0);
+            if w != 0.0 {
+                ends.push((i, j));
+                weights.push(w);
+            }
+        }
+    }
+    let m = ends.len();
+    let end_nodes = if kind.named {
+        let mut items = vec![Value::Str(String::new()); m * 2];
+        for (k, &(i, j)) in ends.iter().enumerate() {
+            items[k] = Value::Str(names.get(i).cloned().unwrap_or_default());
+            items[m + k] = Value::Str(names.get(j).cloned().unwrap_or_default());
+        }
+        Value::Cell(CellArray { rows: m, cols: 2, items })
+    } else {
+        let data: Vec<f64> = ends.iter().map(|e| (e.0 + 1) as f64).chain(ends.iter().map(|e| (e.1 + 1) as f64)).collect();
+        Value::Mat(Matrix::from_col_major(m, 2, data).map_err(|e| LangError::new(e.to_string(), 0))?)
+    };
+    let mut edges = StructArray::new();
+    edges.set_field(0, "EndNodes", end_nodes)?;
+    let mut edge_vars = vec!["EndNodes".to_string()];
+    if kind.weighted {
+        edges.set_field(0, "Weight", Value::Mat(Matrix::from_col_major(m, 1, weights).map_err(|e| LangError::new(e.to_string(), 0))?))?;
+        edge_vars.push("Weight".into());
+    }
+    edges.set_field(0, "Properties", super::xlsx::table_properties(edge_vars, m))?;
+    let mut nodes = StructArray::new();
+    let mut node_vars = Vec::new();
+    if kind.named {
+        nodes.set_field(0, "Name", Value::Cell(CellArray::col(names.iter().cloned().map(Value::Str).collect())))?;
+        node_vars.push("Name".to_string());
+    }
+    nodes.set_field(0, "Properties", super::xlsx::table_properties(node_vars, n))?;
+    Ok((Value::Object(MObject::owned("table".into(), edges)), Value::Object(MObject::owned("table".into(), nodes))))
 }
 
 fn graph_parts(v: &Value) -> Result<(Matrix, Vec<String>, bool), LangError> {
@@ -241,12 +344,30 @@ impl Session {
                 let option_after_adjacency = matches!(argv.get(1), Some(Value::Str(s)) if s.eq_ignore_ascii_case("omitselfloops"));
                 let adjacency_mode = first_matrix.as_ref().is_some_and(|m| m.rows() == m.cols())
                     && (argv.len() == 1 || names_after_adjacency || option_after_adjacency);
+                let mut end_names: Option<Vec<String>> = None;
                 let (mut a, names_at) = if adjacency_mode {
                     let m = first_matrix.ok_or_else(|| LangError::new(format!("{name}: adjacency matrix must be square"), 0))?;
                     (m, if names_after_adjacency { 1 } else { usize::MAX })
                 } else {
-                    let s = vector_arg(argv.first(), "s")?;
-                    let t = vector_arg(argv.get(1), "t")?;
+                    // End points by name: the nodes are the names in order
+                    // of first appearance (sources, then targets).
+                    let (s, t) = match (name_list(argv.first()), name_list(argv.get(1))) {
+                        (Some(sn), Some(tn)) => {
+                            let mut order: Vec<String> = Vec::new();
+                            for nm in sn.iter().chain(&tn) {
+                                if !order.contains(nm) {
+                                    order.push(nm.clone());
+                                }
+                            }
+                            let idx = |v: &[String]| {
+                                v.iter().map(|nm| order.iter().position(|o| o == nm).map_or(0.0, |p| (p + 1) as f64)).collect::<Vec<f64>>()
+                            };
+                            let st = (idx(&sn), idx(&tn));
+                            end_names = Some(order);
+                            st
+                        }
+                        _ => (vector_arg(argv.first(), "s")?, vector_arg(argv.get(1), "t")?),
+                    };
                     let weights = argv.get(2).and_then(|v| v.to_numeric().ok()).map(|m| m.data().to_vec());
                     let (mut a, _) = adjacency_from_edges(&s, &t, weights.as_deref())?;
                     if !directed {
@@ -288,8 +409,15 @@ impl Session {
                         }
                     }
                 }
-                let names = node_names(argv.get(names_at), a.rows())?;
-                Ok(vec![make_graph(a, names, directed)?])
+                // An adjacency matrix and an explicit weight vector both
+                // give weighted edges; bare s/t lists do not.
+                let weighted = adjacency_mode || argv.get(2).is_some_and(|v| matches!(v, Value::Mat(_) | Value::Num(_)));
+                let named = names_at != usize::MAX || end_names.is_some();
+                let names = match end_names {
+                    Some(n) => n,
+                    None => node_names(argv.get(names_at), a.rows())?,
+                };
+                Ok(vec![make_graph(a, names, GraphKind { directed, weighted, named })?])
             }
             "numnodes" | "numedges" | "degree" | "conncomp" | "neighbors" | "shortestpath" | "distances" | "bfsearch" | "dfsearch" | "adjacency"
             | "incidence" => {
@@ -339,47 +467,37 @@ impl Session {
                         Ok(vec![Value::Mat(Matrix::col_vector(labels.into_iter().map(|v| v as f64).collect())), Value::Num(k as f64)])
                     }
                     "neighbors" => {
-                        let node = argv.get(1).ok_or_else(|| LangError::new("neighbors needs a node", 0))?.scalar()?.round();
-                        if node < 1.0 || node > n as f64 {
-                            return Err(LangError::new("neighbors: node index out of range", 0));
-                        }
-                        let u = node as usize - 1;
-                        let mut out = Vec::new();
-                        for v in 0..n {
-                            if a.get(u, v).unwrap_or(0.0) != 0.0 || (!directed && a.get(v, u).unwrap_or(0.0) != 0.0) {
-                                out.push(Value::Str(names.get(v).cloned().unwrap_or_else(|| (v + 1).to_string())));
-                            }
-                        }
-                        Ok(vec![Value::Cell(CellArray::row(out))])
+                        // A column of neighbouring nodes (successors and
+                        // predecessors for a digraph), in node order.
+                        let (u, by_name) = node_arg(argv.get(1), &names, "neighbors")?;
+                        let ids: Vec<usize> = (0..n).filter(|&v| a.get(u, v).unwrap_or(0.0) != 0.0 || a.get(v, u).unwrap_or(0.0) != 0.0).collect();
+                        Ok(vec![nodes_out(&ids, &names, by_name, true)])
                     }
                     "shortestpath" => {
-                        let s = argv.get(1).ok_or_else(|| LangError::new("shortestpath needs source", 0))?.scalar()?.round();
-                        let t = argv.get(2).ok_or_else(|| LangError::new("shortestpath needs target", 0))?.scalar()?.round();
-                        if s < 1.0 || s > n as f64 || t < 1.0 || t > n as f64 {
-                            return Err(LangError::new("shortestpath: node index out of range", 0));
-                        }
-                        let (dist, prev) = dijkstra(&a, s as usize - 1, directed);
-                        let target = t as usize - 1;
+                        let (src, by_name) = node_arg(argv.get(1), &names, "shortestpath")?;
+                        let (target, _) = node_arg(argv.get(2), &names, "shortestpath")?;
+                        let (dist, prev) = dijkstra(&a, src, directed);
                         let d = dist.get(target).copied().unwrap_or(f64::INFINITY);
                         if !d.is_finite() {
-                            return Ok(vec![Value::Cell(CellArray::row(Vec::new())), Value::Num(f64::INFINITY)]);
+                            return Ok(vec![nodes_out(&[], &names, by_name, false), Value::Num(f64::INFINITY)]);
                         }
                         let mut path = Vec::new();
                         let mut cur = target;
                         while cur != usize::MAX {
                             path.push(cur);
-                            if cur == s as usize - 1 {
+                            if cur == src {
                                 break;
                             }
                             cur = prev.get(cur).copied().unwrap_or(usize::MAX);
                         }
                         path.reverse();
-                        let path: Vec<Value> =
-                            path.into_iter().map(|i| Value::Str(names.get(i).cloned().unwrap_or_else(|| (i + 1).to_string()))).collect();
-                        Ok(vec![Value::Cell(CellArray::row(path)), Value::Num(d)])
+                        Ok(vec![nodes_out(&path, &names, by_name, false), Value::Num(d)])
                     }
                     "distances" => {
-                        let s = argv.get(1).and_then(|v| v.scalar().ok()).map(|v| v.round() as usize).unwrap_or(0);
+                        let s = match argv.get(1) {
+                            Some(v) => node_arg(Some(v), &names, "distances")?.0 + 1,
+                            None => 0,
+                        };
                         if s == 0 {
                             let mut out = Matrix::zeros(n, n);
                             for i in 0..n {
@@ -398,9 +516,13 @@ impl Session {
                         }
                     }
                     "bfsearch" | "dfsearch" => {
-                        let s = argv.get(1).and_then(|v| v.scalar().ok()).map(|v| v.round() as usize).unwrap_or(1);
-                        if s < 1 || s > n {
-                            return Err(LangError::new("search: start node out of range", 0));
+                        let (s0, by_name) = match argv.get(1) {
+                            Some(v) => node_arg(Some(v), &names, name)?,
+                            None => (0, false),
+                        };
+                        let s = s0 + 1;
+                        if n == 0 {
+                            return Err(LangError::new("search: the graph has no nodes", 0));
                         }
                         let mut seen = vec![false; n];
                         let mut order = Vec::new();
@@ -430,7 +552,9 @@ impl Session {
                             dfs(s - 1, &a, directed, &mut seen, &mut order);
                         }
                         let _ = nout;
-                        Ok(vec![Value::Mat(Matrix::row_vector(order))])
+                        // A column of the nodes in visit order.
+                        let ids: Vec<usize> = order.iter().map(|&k| k as usize - 1).collect();
+                        Ok(vec![nodes_out(&ids, &names, by_name, true)])
                     }
                     _ => Err(LangError::new(format!("{name}: unsupported graph operation"), 0)),
                 }

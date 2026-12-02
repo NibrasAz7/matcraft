@@ -8489,10 +8489,24 @@ impl Session {
             let cluster = clusters.get(leaf.saturating_sub(1)).copied().unwrap_or(1.0).max(1.0) as usize;
             colors.push(palette[(cluster - 1) % palette.len()]);
         }
+        // Leaves in tree order so no branches cross; each merge row is
+        // stored as [a b h].
+        let order = metrics::linkage_leaf_order(&z)?;
+        let mut leaf_x = vec![0.0; n];
+        for (slot, &leaf) in order.iter().enumerate() {
+            if let Some(x) = leaf_x.get_mut(leaf) {
+                *x = (slot + 1) as f64;
+            }
+        }
+        let rows_z: Vec<f64> = (0..z.rows()).flat_map(|r| (0..3).map(move |c| (r, c))).map(|(r, c)| z.get(r, c).unwrap_or(0.0)).collect();
+        let ordered_labels: Vec<String> = order.iter().map(|&l| labels.get(l).cloned().unwrap_or_default()).collect();
         if !self.figure_mut().hold {
             self.figure_mut().reset_axes();
         }
-        self.figure_mut().push_dendrogram(z.data().to_vec(), z.rows(), labels, colors);
+        let fig = self.figure_mut();
+        fig.push_dendrogram(rows_z, z.rows(), labels, colors, leaf_x);
+        fig.xticks = Some((1..=n).map(|k| k as f64).collect());
+        fig.xticklabels = Some(ordered_labels);
         Ok(Some(Value::Num(self.cur_fig as f64)))
     }
 
@@ -8544,7 +8558,11 @@ impl Session {
         if !self.figure_mut().hold {
             self.figure_mut().reset_axes();
         }
-        self.figure_mut().push_venn(labels, counts, Vec::new());
+        let fig = self.figure_mut();
+        fig.push_venn(labels, counts, Vec::new());
+        // A diagram, not a chart: round circles, no axes.
+        fig.axis_off = true;
+        fig.equal_aspect = true;
         Ok(Some(Value::Num(self.cur_fig as f64)))
     }
 
@@ -10354,9 +10372,35 @@ impl Session {
                 self.quiver_value(&v, true)
             }
             "heatmap" => {
+                // Cells coloured by value with a colorbar and, as MATLAB's
+                // heatmap shows, each value printed in its cell (dark text
+                // on light cells, light on dark).
                 let out = self.fig_command("imagesc", args)?;
-                self.figure_mut().colorbar = true;
-                self.figure_mut().title = Some("heatmap".into());
+                let fig = self.figure_mut();
+                fig.colorbar = true;
+                if let Some(s) = fig.series.last().filter(|s| s.kind == SeriesKind::Image).cloned() {
+                    let (rows, cols) = s.zshape;
+                    if rows * cols <= 900 {
+                        let (lo, hi) = matplot::caxis(fig);
+                        let span = (hi - lo).abs().max(f64::EPSILON);
+                        for c in 0..cols {
+                            for r in 0..rows {
+                                let Some(&v) = s.z.get(c * rows + r) else { continue };
+                                if !v.is_finite() {
+                                    continue;
+                                }
+                                let bg = fig.cmap.map((v - lo) / span);
+                                let luma = 0.299 * f64::from(bg.0) + 0.587 * f64::from(bg.1) + 0.114 * f64::from(bg.2);
+                                let mut spec = matplot::LineSpec::new();
+                                spec.color = Some(if luma > 140.0 { matplot::Rgb(0, 0, 0) } else { matplot::Rgb(255, 255, 255) });
+                                spec.align = Some(matplot::Anchor::Middle);
+                                spec.size = Some(11.0);
+                                let (x, y) = (s.x.get(c).copied().unwrap_or((c + 1) as f64), s.y.get(r).copied().unwrap_or((r + 1) as f64));
+                                fig.push_text(x, y, num_key((v * 1e4).round() / 1e4), spec);
+                            }
+                        }
+                    }
+                }
                 Ok(out)
             }
             "volcano" => {
@@ -17096,6 +17140,17 @@ fn apply_plot_prop(spec: &mut matplot::LineSpec, key: &str, val: &Value) -> Resu
         "fontsize" | "markersize" => {
             spec.size = Some(val.scalar()?.max(1.0));
         }
+        "horizontalalignment" => {
+            let Value::Str(s) = val else {
+                return Err(LangError::new("text: 'HorizontalAlignment' needs 'left', 'center' or 'right'", 0));
+            };
+            spec.align = Some(match s.trim().to_ascii_lowercase().as_str() {
+                "left" => matplot::Anchor::Start,
+                "center" => matplot::Anchor::Middle,
+                "right" => matplot::Anchor::End,
+                other => return Err(LangError::new(format!("text: unknown alignment '{other}'"), 0)),
+            });
+        }
         "markerfacecolor" => {
             spec.marker_face = match val {
                 // 'auto'/'flat' fill with the line's own colour.
@@ -20179,6 +20234,33 @@ mod tests {
         s.run("bar([3 5 2 7]);").unwrap();
         let (x0, x1, _, _) = matplot::view_limits(&s.figures()[0]);
         assert!(x0 < 0.6 && x1 > 4.4, "{x0} {x1}");
+    }
+
+    #[test]
+    fn graph_tables_names_and_node_queries() {
+        let mut s = Session::new();
+        // Edges/Nodes tables: weighted edges in source order, unweighted
+        // edge lists without a Weight variable.
+        s.run("D = digraph([3 1 2], [1 2 3], [5 6 7]); en = D.Edges.EndNodes; w = D.Edges.Weight; G = graph([1 2], [2 3]); vn = G.Edges.Properties.VariableNames;").unwrap();
+        assert_eq!(mat_of(&s, "en"), vec![1.0, 2.0, 3.0, 2.0, 3.0, 1.0]);
+        assert_eq!(mat_of(&s, "w"), vec![6.0, 7.0, 5.0]);
+        assert_eq!(s.get("vn").map(|v| matches!(v, Value::Cell(c) if c.numel() == 1)), Some(true));
+        // Nodes named by the edge list, in order of first appearance.
+        s.run("H = graph({'x','x','y'}, {'y','z','z'}); nm = H.Nodes.Name; p = shortestpath(H, 'x', 'z'); q = shortestpath(H, 1, 3); nb = neighbors(H, 'y'); b = bfsearch(H, 1);").unwrap();
+        let names = |v: &str| match s.get(v) {
+            Some(Value::Cell(c)) => c.items.iter().map(|x| format!("{x:?}")).collect::<Vec<_>>().join(","),
+            other => format!("{other:?}"),
+        };
+        assert!(names("nm").contains("x") && names("nm").ends_with("\"z\")"), "{}", names("nm"));
+        assert_eq!(s.get("p").map(|v| matches!(v, Value::Cell(c) if c.numel() == 2)), Some(true));
+        // Numeric queries answer with node indices; searches return columns.
+        assert_eq!(mat_of(&s, "q"), vec![1.0, 3.0]);
+        assert_eq!(s.get("nb").map(|v| matches!(v, Value::Cell(c) if c.numel() == 2 && c.cols == 1)), Some(true));
+        match s.get("b") {
+            Some(Value::Mat(m)) => assert_eq!(m.shape(), (3, 1)),
+            other => panic!("{other:?}"),
+        }
+        assert!(s.run("shortestpath(H, 'x', 'nope')").is_err());
     }
 
     #[test]
@@ -25183,7 +25265,7 @@ end",
         s.run("clf; venn({'a','b','c'}, {'b','c','d'}, {'c','e'}); vc = venncounts({'a','b','c'}, {'b','c','d'}, {'c','e'});").unwrap();
         assert_eq!(s.figs[0].series[0].kind, SeriesKind::Venn);
         assert_eq!(s.get("vc").map(|v| v.dims()), Some((8, 4)));
-        assert!(matplot::to_svg(&s.figs[0]).contains("<circle"));
+        assert!(matplot::to_svg(&s.figs[0]).contains("<ellipse"));
 
         s.run("clf; quiver(1:3, 1:3, ones(1,3), zeros(1,3));").unwrap();
         assert_eq!(s.figs[0].series[0].kind, SeriesKind::Quiver);
@@ -25202,29 +25284,25 @@ end",
         s.run("clf; heatmap(magic(5));").unwrap();
         assert_eq!(s.figs[0].series[0].kind, SeriesKind::Image);
         assert!(s.figs[0].colorbar);
-        assert_eq!(s.figs[0].title.as_deref(), Some("heatmap"));
+        // No made-up title; each cell's value is printed in it.
+        assert_eq!(s.figs[0].title, None);
+        assert_eq!(s.figs[0].series.iter().filter(|p| p.kind == SeriesKind::Text).count(), 25);
         assert_eq!(s.figs.len(), 1);
 
         s.run("clf; [mx, my] = meshgrid(-1:1); surfl(mx.^2 + my.^2);").unwrap();
         assert_eq!(s.figs[0].series[0].kind, SeriesKind::Surf);
         assert!(s.figs[0].lighting);
 
-        s.run("G = graph([0 1 1 0;1 0 1 0;1 1 0 1;0 0 1 0]); nn = numnodes(G); ne = numedges(G); dg = degree(G); cc = conncomp(G); [p, dist] = shortestpath(G, 1, 4); pstr = strjoin(p, ','); nb = neighbors(G, 1); clf; plot(G); G2 = graph([0 2 0;0 0 3;0 0 0], {'a','b','c'}); G3 = digraph([0 2 0;0 0 3;0 0 0]); dg3 = degree(G3); G4 = graph([1 0;0 1], 'omitselfloops'); ne4 = numedges(G4);").unwrap();
+        s.run("G = graph([0 1 1 0;1 0 1 0;1 1 0 1;0 0 1 0]); nn = numnodes(G); ne = numedges(G); dg = degree(G); cc = conncomp(G); [p, dist] = shortestpath(G, 1, 4); pstr = mat2str(p); nb = neighbors(G, 1); clf; plot(G); G2 = graph([0 2 0;0 0 3;0 0 0], {'a','b','c'}); G3 = digraph([0 2 0;0 0 3;0 0 0]); dg3 = degree(G3); G4 = graph([1 0;0 1], 'omitselfloops'); ne4 = numedges(G4);").unwrap();
         assert_eq!(scalar(&s, "nn"), 4.0);
         assert_eq!(scalar(&s, "ne"), 4.0);
         assert_eq!(vec(&s, "dg"), vec![2.0, 2.0, 3.0, 1.0]);
         assert_eq!(vec(&s, "cc"), vec![1.0, 1.0, 1.0, 1.0]);
-        assert_eq!(s.get("pstr"), Some(&Value::Str("1,3,4".into())));
+        assert_eq!(s.get("pstr"), Some(&Value::Str("[1 3 4]".into())));
         assert_eq!(vec(&s, "dg3"), vec![1.0, 2.0, 1.0]);
         assert_eq!(scalar(&s, "ne4"), 0.0);
         assert_eq!(scalar(&s, "dist"), 2.0);
-        assert_eq!(
-            s.get("nb").and_then(|v| match v {
-                Value::Cell(c) => Some(c.numel()),
-                _ => None,
-            }),
-            Some(2)
-        );
+        assert_eq!(vec(&s, "nb"), vec![2.0, 3.0]);
         assert_eq!(s.figs[0].series[0].kind, SeriesKind::Graph);
         let svg = matplot::to_svg(&s.figs[0]);
         assert!(svg.contains("<circle") && svg.contains("<line"));

@@ -212,6 +212,8 @@ pub struct LineSpec {
     pub size: Option<f64>,
     /// `'MarkerFaceColor'`: fills the markers (MATLAB draws them hollow).
     pub marker_face: Option<Rgb>,
+    /// `text`'s `'HorizontalAlignment'` (default left, i.e. `Start`).
+    pub align: Option<Anchor>,
 }
 
 impl Default for LineSpec {
@@ -222,12 +224,12 @@ impl Default for LineSpec {
 
 impl LineSpec {
     pub fn new() -> Self {
-        LineSpec { color: None, dash: DashStyle::Solid, marker: None, size: None, marker_face: None }
+        LineSpec { color: None, dash: DashStyle::Solid, marker: None, size: None, marker_face: None, align: None }
     }
 
     /// Parse a MATLAB-style spec string. Unknown characters are ignored.
     pub fn parse(s: &str) -> Self {
-        let mut out = LineSpec { color: None, dash: DashStyle::Solid, marker: None, size: None, marker_face: None };
+        let mut out = LineSpec { color: None, dash: DashStyle::Solid, marker: None, size: None, marker_face: None, align: None };
         let mut saw_dash = false;
         let cs: Vec<char> = s.chars().collect();
         let mut i = 0;
@@ -946,11 +948,12 @@ impl Figure {
     /// `dendrogram` — a linkage tree. `z` is the column-major n-1×3
     /// linkage matrix; `labels` are leaf labels and `colors` optionally
     /// colour each merge.
-    pub fn push_dendrogram(&mut self, z: Vec<f64>, rows: usize, labels: Vec<String>, colors: Vec<Rgb>) {
+    /// A dendrogram from a linkage matrix `z` stored row by row (`[a b h]`
+    /// per merge), drawn with leaf `k` (1-based) at x = `leaf_x[k - 1]`.
+    pub fn push_dendrogram(&mut self, z: Vec<f64>, rows: usize, labels: Vec<String>, colors: Vec<Rgb>, leaf_x: Vec<f64>) {
         let mut spec = LineSpec::new();
         spec.color = Some(self.next_color());
-        let n = rows.saturating_add(1);
-        let x: Vec<f64> = (1..=n).map(|i| i as f64).collect();
+        let x = leaf_x;
         let mut y: Vec<f64> = vec![0.0];
         for r in 0..rows {
             y.push(z.get(r.saturating_mul(3).saturating_add(2)).copied().unwrap_or(0.0));
@@ -1007,8 +1010,9 @@ impl Figure {
             bar: BarLayout::default(),
             face: FaceStyle::default(),
             sizes: Vec::new(),
-            x: vec![-1.2, 1.2],
-            y: vec![-1.2, 1.2],
+            // Room for the circles and the set names outside them.
+            x: vec![-1.45, 1.45],
+            y: vec![-1.45, 1.45],
             z: counts,
             zshape: (labels.len(), 0),
             levels: Vec::new(),
@@ -1302,7 +1306,9 @@ fn view2d(fig: &Figure) -> (f64, f64, f64, f64) {
     }
     // Images fit the axes exactly (their edges are the limits, as MATLAB's
     // `image`/`imagesc` set them); anything else gets the padded extent.
-    let images_only = !fig.series.is_empty() && fig.series.iter().all(|s| matches!(s.kind, SeriesKind::Image | SeriesKind::ImageRgb));
+    // (Text labels on an image, such as heatmap values, keep it tight.)
+    let images_only = fig.series.iter().any(|s| matches!(s.kind, SeriesKind::Image | SeriesKind::ImageRgb))
+        && fig.series.iter().all(|s| matches!(s.kind, SeriesKind::Image | SeriesKind::ImageRgb | SeriesKind::Text));
     let fit = |lo: f64, hi: f64, set: Option<(f64, f64)>| match set {
         None if images_only && lo.is_finite() && hi > lo => (lo, hi),
         _ => limits(lo, hi, set),
@@ -1743,8 +1749,13 @@ fill=\"{col}\" fill-opacity=\"0.75\" stroke=\"{col}\" stroke-width=\"1\"/>\n",
                 if let Some((x, y)) = pt(0) {
                     let size = s.spec.size.unwrap_or(12.0).clamp(1.0, 400.0);
                     let label = s.labels.first().map(String::as_str).unwrap_or("");
+                    let anchor = match s.spec.align {
+                        Some(Anchor::Middle) => " text-anchor=\"middle\"",
+                        Some(Anchor::End) => " text-anchor=\"end\"",
+                        _ => "",
+                    };
                     o.push_str(&format!(
-                        "<text x=\"{x:.2}\" y=\"{:.2}\" font-size=\"{size:.1}\" fill=\"{col}\">{}</text>\n",
+                        "<text x=\"{x:.2}\" y=\"{:.2}\" font-size=\"{size:.1}\" fill=\"{col}\"{anchor}>{}</text>\n",
                         y + size * 0.35,
                         esc(label)
                     ));
@@ -1783,20 +1794,20 @@ preserveAspectRatio=\"none\"{render} href=\"data:image/png;base64,{}\"/>\n",
                     continue;
                 }
                 let n = rows + 1;
-                let mut left = vec![0.0f64; 2 * n + 2];
-                let mut right = vec![0.0f64; 2 * n + 2];
+                // Node x: leaves at their display slots, each merge midway
+                // between its two children (MATLAB's layout).
+                let mut xpos = vec![0.0f64; 2 * n + 2];
                 let mut height = vec![0.0f64; 2 * n + 2];
-                for i in 1..=n {
-                    left[i] = i as f64;
-                    right[i] = i as f64;
+                for (i, slot) in xpos.iter_mut().enumerate().take(n + 1).skip(1) {
+                    *slot = s.x.get(i - 1).copied().unwrap_or(i as f64);
                 }
                 for r in 0..rows {
                     let a = s.z.get(r * 3).copied().unwrap_or(0.0).round() as usize;
                     let b = s.z.get(r * 3 + 1).copied().unwrap_or(0.0).round() as usize;
                     let h = s.z.get(r * 3 + 2).copied().unwrap_or(0.0);
                     let new = n + r + 1;
-                    let xa = (left.get(a).copied().unwrap_or(0.0) + right.get(a).copied().unwrap_or(0.0)) / 2.0;
-                    let xb = (left.get(b).copied().unwrap_or(0.0) + right.get(b).copied().unwrap_or(0.0)) / 2.0;
+                    let xa = xpos.get(a).copied().unwrap_or(0.0);
+                    let xb = xpos.get(b).copied().unwrap_or(0.0);
                     let ya = height.get(a).copied().unwrap_or(0.0);
                     let yb = height.get(b).copied().unwrap_or(0.0);
                     let color = s.colors.get(r).copied().or(s.spec.color).unwrap_or(CYCLE[0]).hex();
@@ -1807,30 +1818,14 @@ preserveAspectRatio=\"none\"{render} href=\"data:image/png;base64,{}\"/>\n",
                     if [p1, p2, p3, p4, p5, p6, p7, p8].iter().all(|v| v.is_finite()) {
                         o.push_str(&format!("<path d=\"M{:.2},{:.2}L{:.2},{:.2}M{:.2},{:.2}L{:.2},{:.2}M{:.2},{:.2}L{:.2},{:.2}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"1.4\"/>\n", p1,p2,p3,p4,p5,p6,p7,p8,p3,p4,p7,p8));
                     }
-                    let new_left = left[a].min(left[b]);
-                    if let Some(slot) = left.get_mut(new) {
-                        *slot = new_left;
-                    }
-                    let new_right = right[a].max(right[b]);
-                    if let Some(slot) = right.get_mut(new) {
-                        *slot = new_right;
+                    if let Some(slot) = xpos.get_mut(new) {
+                        *slot = (xa + xb) / 2.0;
                     }
                     if let Some(slot) = height.get_mut(new) {
                         *slot = h;
                     }
                 }
-                for (i, label) in s.labels.iter().enumerate().take(n) {
-                    let p = sx((i + 1) as f64);
-                    let q = sy(0.0);
-                    if p.is_finite() && q.is_finite() {
-                        o.push_str(&format!(
-                            "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"9\" fill=\"#1a1a1a\" text-anchor=\"middle\">{}</text>\n",
-                            p,
-                            q + 11.0,
-                            esc(label)
-                        ));
-                    }
-                }
+                // Leaf labels are the x tick labels (set by `dendrogram`).
             }
             SeriesKind::Quiver => {
                 let color = s.spec.color.unwrap_or(CYCLE[0]).hex();
@@ -1876,23 +1871,28 @@ preserveAspectRatio=\"none\"{render} href=\"data:image/png;base64,{}\"/>\n",
                     _ => vec![(-0.45, -0.45), (0.45, -0.45), (-0.45, 0.45), (0.45, 0.45)],
                 };
                 let radius = if n == 4 { 0.62 } else { 0.72 };
+                // The radius is in data units like the centres, so the
+                // overlaps hold at any figure size.
                 for (i, (cx, cy)) in centers.iter().enumerate() {
                     let color = s.colors.get(i).copied().unwrap_or(CYCLE[i % CYCLE.len()]).hex();
+                    let (rx, ry) = ((sx(cx + radius) - sx(*cx)).abs(), (sy(cy + radius) - sy(*cy)).abs());
                     o.push_str(&format!(
-                        "<circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"{:.2}\" fill=\"{}\" fill-opacity=\"0.20\" stroke=\"{}\" stroke-width=\"1.5\"/>\n",
+                        "<ellipse cx=\"{:.2}\" cy=\"{:.2}\" rx=\"{rx:.2}\" ry=\"{ry:.2}\" fill=\"{}\" fill-opacity=\"0.20\" stroke=\"{}\" stroke-width=\"1.5\"/>\n",
                         sx(*cx),
                         sy(*cy),
-                        radius * 70.0,
                         color,
                         color
                     ));
                 }
+                // Set names just outside their circle: above for the upper
+                // circles, below for the lower ones.
                 for (i, label) in s.labels.iter().enumerate().take(n) {
                     let (cx, cy) = centers[i];
+                    let ly = if cy >= 0.0 { cy + radius + 0.1 } else { cy - radius - 0.16 };
                     o.push_str(&format!(
-                        "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"10\" fill=\"#1a1a1a\" text-anchor=\"middle\">{}</text>\n",
+                        "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"12\" font-weight=\"bold\" fill=\"#1a1a1a\" text-anchor=\"middle\">{}</text>\n",
                         sx(cx),
-                        sy(cy),
+                        sy(ly),
                         esc(label)
                     ));
                 }
@@ -1908,6 +1908,14 @@ preserveAspectRatio=\"none\"{render} href=\"data:image/png;base64,{}\"/>\n",
                     }
                     px /= inc.len() as f64;
                     py /= inc.len() as f64;
+                    // A set's own region: pushed out from the overlaps.
+                    if inc.len() == 1 {
+                        let d = (px * px + py * py).sqrt();
+                        if d > 0.0 {
+                            px += px / d * 0.3 * radius;
+                            py += py / d * 0.3 * radius;
+                        }
+                    }
                     let count = s.z.get(mask).copied().unwrap_or(0.0);
                     if count > 0.0 {
                         o.push_str(&format!(
