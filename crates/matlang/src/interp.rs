@@ -3120,6 +3120,24 @@ impl Session {
         }
     }
 
+    /// Run an `eval` string. A single expression yields its value — or
+    /// none for a call without outputs, like `disp(1)`, which is not an
+    /// error when the caller asks for nothing; anything else runs as
+    /// statements, echoing like the command line.
+    fn eval_code(&mut self, code: &str) -> Result<Option<Value>, LangError> {
+        match crate::parser::parse_lines(code)?.as_slice() {
+            [(_, Stmt::Expr(e, _))] => {
+                let e = e.clone();
+                Ok(self.eval_multi(&e)?.into_iter().next())
+            }
+            _ => {
+                let out = self.run(code)?;
+                self.print_buf.push_str(&out);
+                Ok(None)
+            }
+        }
+    }
+
     /// Evaluate an expression that may produce a comma-separated list:
     /// `c{1:3}` / `s.c{:}` yield one value per selected cell; any other
     /// expression yields exactly one. Used in argument lists, `[…]`/`{…}`
@@ -7611,23 +7629,23 @@ impl Session {
             // --- environment / errors --------------------------------------
             "eval" => {
                 let v = self.eval_args(args)?;
-                match v.first() {
-                    Some(Value::Str(code)) => {
-                        // `v = eval('expr')` yields the expression's value;
-                        // statement strings run for their side effects.
-                        match crate::parser::parse_lines(code)?.as_slice() {
-                            [(_, Stmt::Expr(e, _))] => {
-                                let e = e.clone();
-                                Ok(Some(self.eval(&e)?))
-                            }
-                            _ => {
-                                let out = self.run(code.clone().as_str())?;
-                                self.print_buf.push_str(&out);
-                                Ok(None)
-                            }
-                        }
+                let code = match v.first() {
+                    Some(Value::Str(code)) => code.clone(),
+                    _ => return Err(LangError::new("eval needs a string", 0)),
+                };
+                let catch_code = match v.get(1) {
+                    Some(Value::Str(c)) => Some(c.clone()),
+                    Some(_) => return Err(LangError::new("eval: the catch expression must be a string", 0)),
+                    None => None,
+                };
+                match self.eval_code(&code) {
+                    // `eval(try, catch)` runs the second string when the
+                    // first one errors; `lasterr` sees the failure.
+                    Err(e) if catch_code.is_some() && e.id != DEBUG_PAUSE_ID => {
+                        self.last_err = Some(e);
+                        self.eval_code(catch_code.as_deref().unwrap_or_default())
                     }
-                    _ => Err(LangError::new("eval needs a string", 0)),
+                    r => r,
                 }
             }
             "run" => {
@@ -19594,6 +19612,50 @@ mod tests {
             Some(Value::Mat(m)) => assert_eq!(m.get(0, 1), Some(-4.0)),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    fn mat_of(s: &Session, name: &str) -> Vec<f64> {
+        match s.get(name) {
+            Some(Value::Mat(m)) => m.data().to_vec(),
+            Some(Value::Num(v)) => vec![*v],
+            other => panic!("{name}: unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gradient_vectors_matrices_and_spacing() {
+        let mut s = Session::new();
+        s.run("g1 = gradient([1 4 9 16 25]); g2 = gradient([1;4;9;16;25]); g3 = gradient([1 4 9], 0.5); g4 = gradient([0 1 4], [0 1 3]);").unwrap();
+        assert_eq!(mat_of(&s, "g1"), vec![3.0, 4.0, 6.0, 8.0, 9.0]);
+        // A column vector is differentiated along its length (was all zeros).
+        assert_eq!(mat_of(&s, "g2"), vec![3.0, 4.0, 6.0, 8.0, 9.0]);
+        assert_eq!(mat_of(&s, "g3"), vec![6.0, 8.0, 10.0]);
+        let g4 = mat_of(&s, "g4");
+        assert!((g4[1] - 4.0 / 3.0).abs() < 1e-12 && g4[0] == 1.0 && g4[2] == 1.5);
+        // Two outputs: FX along rows, FY down columns, per-direction spacing.
+        s.run("F = [1 2 3; 4 6 8; 9 12 15]; [FX, FY] = gradient(F); [GX, GY] = gradient(F, 2, 0.5);").unwrap();
+        // Column-major data.
+        assert_eq!(mat_of(&s, "FX"), vec![1.0, 2.0, 3.0, 1.0, 2.0, 3.0, 1.0, 2.0, 3.0]);
+        assert_eq!(mat_of(&s, "FY"), vec![3.0, 4.0, 5.0, 4.0, 5.0, 6.0, 5.0, 6.0, 7.0]);
+        assert_eq!(mat_of(&s, "GX"), vec![0.5, 1.0, 1.5, 0.5, 1.0, 1.5, 0.5, 1.0, 1.5]);
+        assert_eq!(mat_of(&s, "GY"), vec![6.0, 8.0, 10.0, 8.0, 10.0, 12.0, 10.0, 12.0, 14.0]);
+        assert!(s.run("gradient([1 2 3], [0 1])").is_err());
+    }
+
+    #[test]
+    fn eval_statement_strings_and_catch_form() {
+        let mut s = Session::new();
+        // A call with no outputs is fine when eval is a statement.
+        let out = s.run("eval('disp(42)')").unwrap();
+        assert!(out.contains("42"), "{out}");
+        s.run("v = eval('2+3'); eval('w = 4;');").unwrap();
+        assert_eq!(s.get("v"), Some(&Value::Num(5.0)));
+        assert_eq!(s.get("w"), Some(&Value::Num(4.0)));
+        // eval(try, catch) runs the second string on error.
+        s.run("eval('error(''boom'')', 'caught = 1;');").unwrap();
+        assert_eq!(s.get("caught"), Some(&Value::Num(1.0)));
+        // Asking for a value from a call that has none still errors.
+        assert!(s.run("z = eval('disp(1)');").is_err());
     }
 
     #[test]
