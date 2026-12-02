@@ -1680,31 +1680,39 @@ preserveAspectRatio=\"none\" href=\"data:image/png;base64,{}\"/>\n",
                 }
             }
             SeriesKind::ContourF => {
+                // Filled bands between consecutive levels, each one flat
+                // colour, then the level lines on top (MATLAB's black edges).
                 let (cl, ch) = caxis(fig);
                 let span = (ch - cl).abs().max(f64::EPSILON);
-                let rows = s.zshape.0;
-                let cols = s.zshape.1;
-                for r in 0..rows.saturating_sub(1) {
-                    for c in 0..cols.saturating_sub(1) {
-                        let z00 = s.z.get(r.saturating_mul(cols).saturating_add(c)).copied().unwrap_or(f64::NAN);
-                        let z10 = s.z.get((r + 1).saturating_mul(cols).saturating_add(c)).copied().unwrap_or(f64::NAN);
-                        let z01 = s.z.get(r.saturating_mul(cols).saturating_add(c + 1)).copied().unwrap_or(f64::NAN);
-                        let z11 = s.z.get((r + 1).saturating_mul(cols).saturating_add(c + 1)).copied().unwrap_or(f64::NAN);
-                        if !(z00.is_finite() && z10.is_finite() && z01.is_finite() && z11.is_finite()) {
-                            continue;
+                let levels = contour_levels(s, cl, ch);
+                for (poly, v) in contour_fill_polys(s, &levels) {
+                    let col = fig.cmap.map(((v - cl) / span).clamp(0.0, 1.0)).hex();
+                    let mut d = String::new();
+                    for (k, p) in poly.iter().enumerate() {
+                        let (px_, py_) = (sx(p.0), sy(p.1));
+                        if !(px_.is_finite() && py_.is_finite()) {
+                            d.clear();
+                            break;
                         }
-                        let avg = 0.25 * (z00 + z10 + z01 + z11);
-                        let col = fig.cmap.map(((avg - cl) / span).clamp(0.0, 1.0)).hex();
-                        let (x0, x1) = (s.x.get(c).copied().unwrap_or(0.0), s.x.get(c + 1).copied().unwrap_or(0.0));
-                        let (y0, y1) = (s.y.get(r).copied().unwrap_or(0.0), s.y.get(r + 1).copied().unwrap_or(0.0));
-                        let pts = [(sx(x0), sy(y0)), (sx(x1), sy(y0)), (sx(x1), sy(y1)), (sx(x0), sy(y1))];
-                        if pts.iter().all(|p| p.0.is_finite() && p.1.is_finite()) {
-                            o.push_str(&format!(
-                                "<path d=\"M{:.2},{:.2}L{:.2},{:.2}L{:.2},{:.2}L{:.2},{:.2}Z\" fill=\"{}\" stroke=\"{}\" stroke-width=\"0.4\"/>\n",
-                                pts[0].0, pts[0].1, pts[1].0, pts[1].1, pts[2].0, pts[2].1, pts[3].0, pts[3].1, col, col
-                            ));
+                        d.push_str(&format!("{}{px_:.2},{py_:.2}", if k == 0 { "M" } else { "L" }));
+                    }
+                    if !d.is_empty() {
+                        // A same-colour hairline stroke hides anti-aliasing
+                        // seams between neighbouring pieces.
+                        o.push_str(&format!("<path d=\"{d}Z\" fill=\"{col}\" stroke=\"{col}\" stroke-width=\"0.5\"/>\n"));
+                    }
+                }
+                let mut d = String::new();
+                for lv in &levels {
+                    for (a, b) in contour_segments(s, *lv) {
+                        let (pa, pb) = ((sx(a.0), sy(a.1)), (sx(b.0), sy(b.1)));
+                        if pa.0.is_finite() && pa.1.is_finite() && pb.0.is_finite() && pb.1.is_finite() {
+                            d.push_str(&format!("M{:.2},{:.2}L{:.2},{:.2}", pa.0, pa.1, pb.0, pb.1));
                         }
                     }
+                }
+                if !d.is_empty() {
+                    o.push_str(&format!("<path d=\"{d}\" fill=\"none\" stroke=\"#1a1a1a\" stroke-width=\"0.6\"/>\n"));
                 }
             }
             SeriesKind::Contour => {
@@ -1955,6 +1963,91 @@ pub fn contour_segments(s: &Series, lv: f64) -> Vec<((f64, f64), (f64, f64))> {
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Filled-contour pieces: every grid cell is split into two triangles and
+/// each triangle is clipped to the bands between consecutive `levels`
+/// (z interpolated linearly), so band edges follow the same iso-lines as
+/// [`contour_segments`]. Returns each polygon (data coordinates) with the
+/// value its band is coloured by: the middle of the band, clamped to the
+/// data range for the open bands below the first and above the last level.
+pub fn contour_fill_polys(s: &Series, levels: &[f64]) -> Vec<(Vec<(f64, f64)>, f64)> {
+    type P = (f64, f64, f64);
+    let (rows, cols) = s.zshape;
+    let z = |r: usize, c: usize| s.z.get(c.saturating_mul(rows).saturating_add(r)).copied().unwrap_or(f64::NAN);
+    let (mut zmin, mut zmax) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &v in &s.z {
+        if v.is_finite() {
+            zmin = zmin.min(v);
+            zmax = zmax.max(v);
+        }
+    }
+    if !(zmin.is_finite() && zmax.is_finite()) {
+        return Vec::new();
+    }
+    let mut lv: Vec<f64> = levels.iter().copied().filter(|v| v.is_finite()).collect();
+    lv.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    lv.dedup();
+    // Band k spans [edges[k], edges[k+1]).
+    let mut edges = vec![f64::NEG_INFINITY];
+    edges.extend(lv.iter().copied());
+    edges.push(f64::INFINITY);
+    let band_value = |k: usize| {
+        let lo = edges.get(k).copied().unwrap_or(zmin).max(zmin);
+        let hi = edges.get(k + 1).copied().unwrap_or(zmax).min(zmax);
+        (lo + hi) / 2.0
+    };
+    let band_of = |v: f64| edges.windows(2).position(|w| v >= w[0] && v < w[1]).unwrap_or(edges.len().saturating_sub(2));
+    // Sutherland–Hodgman against `keep(z)`, cutting edges where z = t.
+    let clip = |poly: &[P], t: f64, above: bool| -> Vec<P> {
+        let inside = |p: &P| if above { p.2 >= t } else { p.2 <= t };
+        let mut out = Vec::with_capacity(poly.len() + 2);
+        for i in 0..poly.len() {
+            let (Some(a), Some(b)) = (poly.get(i), poly.get((i + 1) % poly.len())) else { continue };
+            let (ia, ib) = (inside(a), inside(b));
+            if ia {
+                out.push(*a);
+            }
+            if ia != ib {
+                let f = if (b.2 - a.2).abs() < f64::EPSILON { 0.5 } else { (t - a.2) / (b.2 - a.2) };
+                out.push((a.0 + f * (b.0 - a.0), a.1 + f * (b.1 - a.1), t));
+            }
+        }
+        out
+    };
+    let mut out = Vec::new();
+    for r in 0..rows.saturating_sub(1) {
+        for c in 0..cols.saturating_sub(1) {
+            let (Some(&x0), Some(&x1), Some(&y0), Some(&y1)) = (s.x.get(c), s.x.get(c + 1), s.y.get(r), s.y.get(r + 1)) else { continue };
+            let (bl, br, tl, tr) = ((x0, y0, z(r, c)), (x1, y0, z(r, c + 1)), (x0, y1, z(r + 1, c)), (x1, y1, z(r + 1, c + 1)));
+            for tri in [[bl, br, tr], [bl, tr, tl]] {
+                if !tri.iter().all(|p| p.2.is_finite()) {
+                    continue;
+                }
+                let tlo = tri.iter().map(|p| p.2).fold(f64::INFINITY, f64::min);
+                let thi = tri.iter().map(|p| p.2).fold(f64::NEG_INFINITY, f64::max);
+                let (k0, k1) = (band_of(tlo), band_of(thi));
+                for k in k0..=k1 {
+                    let poly = if k0 == k1 {
+                        tri.to_vec()
+                    } else {
+                        let lo = edges.get(k).copied().unwrap_or(f64::NEG_INFINITY);
+                        let hi = edges.get(k + 1).copied().unwrap_or(f64::INFINITY);
+                        let p = if lo.is_finite() { clip(&tri, lo, true) } else { tri.to_vec() };
+                        if hi.is_finite() {
+                            clip(&p, hi, false)
+                        } else {
+                            p
+                        }
+                    };
+                    if poly.len() >= 3 {
+                        out.push((poly.iter().map(|p| (p.0, p.1)).collect(), band_value(k)));
+                    }
+                }
             }
         }
     }
@@ -2452,6 +2545,39 @@ fn draw_marker(o: &mut String, mk: Marker, x: f64, y: f64, col: &str) {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    fn poly_area(p: &[(f64, f64)]) -> f64 {
+        let n = p.len();
+        (0..n).map(|i| p[i].0 * p[(i + 1) % n].1 - p[(i + 1) % n].0 * p[i].1).sum::<f64>().abs() / 2.0
+    }
+
+    #[test]
+    fn contour_fill_tiles_the_grid_by_band() {
+        // z = x on a 3x3 grid over [0,2]^2 (column-major: z(r,c) = c).
+        let mut f = Figure::new();
+        let z: Vec<f64> = (0..3).flat_map(|c| std::iter::repeat_n(c as f64, 3)).collect();
+        f.push_grid(SeriesKind::ContourF, vec![0.0, 1.0, 2.0], vec![0.0, 1.0, 2.0], z, 3, 3, vec![0.5, 1.5], LineSpec::new());
+        let s = &f.series[0];
+        let polys = contour_fill_polys(s, &s.levels);
+        let total: f64 = polys.iter().map(|(p, _)| poly_area(p)).sum();
+        assert!((total - 4.0).abs() < 1e-9, "pieces must tile the 2x2 domain, got {total}");
+        // Band x<0.5 has area 0.5*2, 0.5<=x<1.5 has 2, x>=1.5 has 1.
+        let area_of = |v: f64| polys.iter().filter(|(_, b)| (b - v).abs() < 1e-9).map(|(p, _)| poly_area(p)).sum::<f64>();
+        assert!((area_of(0.25) - 1.0).abs() < 1e-9);
+        assert!((area_of(1.0) - 2.0).abs() < 1e-9);
+        assert!((area_of(1.75) - 1.0).abs() < 1e-9);
+        // Every vertex of a band piece lies within that band (by x here).
+        for (p, b) in &polys {
+            let (lo, hi) = if *b < 0.5 {
+                (0.0, 0.5)
+            } else if *b < 1.5 {
+                (0.5, 1.5)
+            } else {
+                (1.5, 2.0)
+            };
+            assert!(p.iter().all(|q| q.0 >= lo - 1e-9 && q.0 <= hi + 1e-9), "{p:?} outside band {b}");
+        }
+    }
 
     #[test]
     fn linespec_parses() {
