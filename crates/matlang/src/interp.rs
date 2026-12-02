@@ -8096,7 +8096,7 @@ impl Session {
             "pause" => Ok(None),
             // Multi-output-only builtins called with one target return the
             // first output (meshgrid → X, histcounts → counts).
-            "meshgrid" | "histcounts" => match self.builtin_multi(name, args, 1)? {
+            "meshgrid" | "histcounts" | "histcounts2" => match self.builtin_multi(name, args, 1)? {
                 Some(mut outs) => Ok(outs.drain(..1).next()),
                 None => Err(LangError::new(format!("'{name}' needs output targets"), 0)),
             },
@@ -9073,6 +9073,205 @@ impl Session {
                     n += 1.0;
                 }
                 Ok(Some(Value::Num(n)))
+            }
+            "bar3" => {
+                // bar3(Z[, width]): one solid bar per element, columns of Z
+                // along x, rows along y, each column in its own colour.
+                let v = self.eval_args(args)?;
+                let z = v.first().ok_or_else(|| LangError::new("bar3 needs data", 0))?.to_matrix()?;
+                let z = if z.rows() == 1 { z.transpose() } else { z };
+                let w = match v.get(1) {
+                    Some(Value::Num(x)) => *x,
+                    _ => 0.8,
+                };
+                if !(w > 0.0 && w.is_finite()) {
+                    return Err(LangError::new("bar3: the width must be positive", 0));
+                }
+                check_elems(z.numel().saturating_mul(12))?;
+                if !self.figure_mut().hold {
+                    self.figure_mut().reset_axes();
+                }
+                let fig = self.figure_mut();
+                let face = matplot::FaceStyle::default();
+                for c in 0..z.cols() {
+                    let col = matplot::CYCLE[c % matplot::CYCLE.len()];
+                    for r in 0..z.rows() {
+                        let h = z.get(r, c).unwrap_or(0.0);
+                        if h.is_finite() && h != 0.0 {
+                            let (xc, yc) = ((c + 1) as f64, (r + 1) as f64);
+                            push_box(fig, (xc - w / 2.0, xc + w / 2.0), (yc - w / 2.0, yc + w / 2.0), (h.min(0.0), h.max(0.0)), col, &face);
+                        }
+                    }
+                }
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
+            "histogram2" => {
+                // histogram2(x, y[, nbins | xedges, yedges], Name, Value):
+                // bivariate counts drawn as solid bars over the bins.
+                let v = self.eval_args(args)?;
+                let (n, xe, ye) = hist2_counts(&v, "histogram2")?;
+                if !self.figure_mut().hold {
+                    self.figure_mut().reset_axes();
+                }
+                let fig = self.figure_mut();
+                let col = fig.next_color();
+                let face = matplot::FaceStyle::default();
+                for i in 0..xe.len() - 1 {
+                    for j in 0..ye.len() - 1 {
+                        let h = n.get(i, j).unwrap_or(0.0);
+                        if h > 0.0 {
+                            push_box(fig, (xe[i], xe[i + 1]), (ye[j], ye[j + 1]), (0.0, h), col, &face);
+                        }
+                    }
+                }
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
+            "ribbon" => {
+                // ribbon(Y) | ribbon(x, Y[, width]): each column of Y as a
+                // strip of width 0.75 at x = column number, coloured through
+                // the colormap by column.
+                let v = self.eval_args(args)?;
+                let (xs, y, w) = match v.as_slice() {
+                    [y] => {
+                        let y = y.to_matrix()?;
+                        let y = if y.rows() == 1 { y.transpose() } else { y };
+                        ((1..=y.rows()).map(|k| k as f64).collect::<Vec<f64>>(), y, 0.75)
+                    }
+                    [x, y, rest @ ..] => {
+                        let y = y.to_matrix()?;
+                        let y = if y.rows() == 1 { y.transpose() } else { y };
+                        let w = rest.first().map(|r| r.scalar()).transpose()?.unwrap_or(0.75);
+                        (x.to_matrix()?.data().to_vec(), y, w)
+                    }
+                    [] => return Err(LangError::new("ribbon needs data", 0)),
+                };
+                let m = y.rows();
+                if xs.len() != m || m < 2 {
+                    return Err(LangError::new("ribbon: x must have one value per row of Y (at least two)", 0));
+                }
+                if !self.figure_mut().hold {
+                    self.figure_mut().reset_axes();
+                }
+                let fig = self.figure_mut();
+                for c in 0..y.cols() {
+                    let xc = (c + 1) as f64;
+                    let (mut gx, mut gy, mut gz) = (Vec::with_capacity(2 * m), Vec::with_capacity(2 * m), Vec::with_capacity(2 * m));
+                    for side in [xc - w / 2.0, xc + w / 2.0] {
+                        for (r, &xr) in xs.iter().enumerate() {
+                            gx.push(side);
+                            gy.push(xr);
+                            gz.push(y.get(r, c).unwrap_or(f64::NAN));
+                        }
+                    }
+                    let mut spec = matplot::LineSpec::new();
+                    spec.color = Some(matplot::CYCLE[0]);
+                    fig.push_grid(SeriesKind::Surf, gx, gy, gz, m, 2, Vec::new(), spec);
+                    if let Some(srf) = fig.series.last_mut() {
+                        srf.cdata = vec![xc; 2 * m];
+                    }
+                }
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
+            "slice" => {
+                // slice(V, xs, ys, zs) | slice(X, Y, Z, V, xs, ys, zs): planes
+                // through a volume at the given x, y and z values, coloured
+                // by V interpolated onto them.
+                let v = self.eval_args(args)?;
+                let (vol, coords, at) = match v.len() {
+                    4 => (v[0].to_matrix()?, None, &v[1..4]),
+                    7 => (v[3].to_matrix()?, Some((v[0].to_matrix()?, v[1].to_matrix()?, v[2].to_matrix()?)), &v[4..7]),
+                    _ => return Err(LangError::new("slice needs (V, xs, ys, zs) or (X, Y, Z, V, xs, ys, zs)", 0)),
+                };
+                let d = vol.dims().to_vec();
+                let (ny, nx, nz) = (d[0], d.get(1).copied().unwrap_or(1), d.get(2).copied().unwrap_or(1));
+                if nx < 2 || ny < 2 || nz < 2 {
+                    return Err(LangError::new("slice needs a 3-D volume at least 2 in each direction", 0));
+                }
+                let axis = |m: Option<&Matrix>, n: usize, stride: usize| -> Vec<f64> {
+                    match m {
+                        Some(m) if m.numel() == n => m.data().to_vec(),
+                        Some(m) if m.numel() >= n * stride => (0..n).map(|k| m.data()[k * stride]).collect(),
+                        _ => (1..=n).map(|k| k as f64).collect(),
+                    }
+                };
+                let (xv, yv, zv) = match &coords {
+                    Some((x, y, z)) => (axis(Some(x), nx, ny), axis(Some(y), ny, 1), axis(Some(z), nz, nx * ny)),
+                    None => (axis(None, nx, 1), axis(None, ny, 1), axis(None, nz, 1)),
+                };
+                let at_vals = |k: usize| -> Result<Vec<f64>, LangError> { Ok(at[k].to_matrix()?.data().to_vec()) };
+                let val = |r: usize, c: usize, p: usize| vol.get_nd(&[r, c, p]).unwrap_or(f64::NAN);
+                // Fractional index of `s` along `axis`, if inside it.
+                let locate = |axis: &[f64], s: f64| -> Option<(usize, f64)> {
+                    (0..axis.len() - 1).find_map(|k| {
+                        let (a, b) = (axis[k], axis[k + 1]);
+                        let (lo, hi) = (a.min(b), a.max(b));
+                        (s >= lo && s <= hi && b != a).then(|| (k, (s - a) / (b - a)))
+                    })
+                };
+                if !self.figure_mut().hold {
+                    self.figure_mut().reset_axes();
+                }
+                // Each cut is a grid: rows along its first free axis, columns
+                // along its second, with V interpolated between the two
+                // neighbouring volume planes.
+                struct Plane {
+                    x: Vec<f64>,
+                    y: Vec<f64>,
+                    z: Vec<f64>,
+                    c: Vec<f64>,
+                    rows: usize,
+                    cols: usize,
+                }
+                let mut planes: Vec<Plane> = Vec::new();
+                for s in at_vals(0)? {
+                    let Some((i, t)) = locate(&xv, s) else { continue };
+                    let mut pl = Plane { x: vec![], y: vec![], z: vec![], c: vec![], rows: ny, cols: nz };
+                    for (p, &zp) in zv.iter().enumerate() {
+                        for (r, &yr) in yv.iter().enumerate() {
+                            pl.x.push(s);
+                            pl.y.push(yr);
+                            pl.z.push(zp);
+                            pl.c.push((1.0 - t) * val(r, i, p) + t * val(r, i + 1, p));
+                        }
+                    }
+                    planes.push(pl);
+                }
+                for s in at_vals(1)? {
+                    let Some((j, t)) = locate(&yv, s) else { continue };
+                    let mut pl = Plane { x: vec![], y: vec![], z: vec![], c: vec![], rows: nx, cols: nz };
+                    for (p, &zp) in zv.iter().enumerate() {
+                        for (c, &xc) in xv.iter().enumerate() {
+                            pl.x.push(xc);
+                            pl.y.push(s);
+                            pl.z.push(zp);
+                            pl.c.push((1.0 - t) * val(j, c, p) + t * val(j + 1, c, p));
+                        }
+                    }
+                    planes.push(pl);
+                }
+                for s in at_vals(2)? {
+                    let Some((k, t)) = locate(&zv, s) else { continue };
+                    let mut pl = Plane { x: vec![], y: vec![], z: vec![], c: vec![], rows: ny, cols: nx };
+                    for (c, &xc) in xv.iter().enumerate() {
+                        for (r, &yr) in yv.iter().enumerate() {
+                            pl.x.push(xc);
+                            pl.y.push(yr);
+                            pl.z.push(s);
+                            pl.c.push((1.0 - t) * val(r, c, k) + t * val(r, c, k + 1));
+                        }
+                    }
+                    planes.push(pl);
+                }
+                let fig = self.figure_mut();
+                for pl in planes {
+                    let mut spec = matplot::LineSpec::new();
+                    spec.color = Some(matplot::CYCLE[0]);
+                    fig.push_grid(SeriesKind::Surf, pl.x, pl.y, pl.z, pl.rows, pl.cols, Vec::new(), spec);
+                    if let Some(srf) = fig.series.last_mut() {
+                        srf.cdata = pl.c;
+                    }
+                }
+                Ok(Some(Value::Num(self.cur_fig as f64)))
             }
             "polarplot" | "compass" => {
                 // polarplot(theta, rho[, spec]) | polarplot(rho): angles in
@@ -12166,6 +12365,27 @@ impl Session {
                 let x = v.first().ok_or_else(|| LangError::new("meshgrid needs x", 0))?.to_matrix()?;
                 let y = v.get(1).map(|t| t.to_matrix()).transpose()?.unwrap_or_else(|| x.clone());
                 let (nx, ny) = (x.numel(), y.numel());
+                // [X, Y, Z] = meshgrid(x, y, z) | meshgrid(x) with three
+                // outputs: ny-by-nx-by-nz grids.
+                if v.len() >= 3 || nout >= 3 {
+                    let z = v.get(2).map(|t| t.to_matrix()).transpose()?.unwrap_or_else(|| x.clone());
+                    let nz = z.numel();
+                    check_elems(nx.saturating_mul(ny).saturating_mul(nz))?;
+                    let n = nx * ny * nz;
+                    let (mut gx, mut gy, mut gz) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+                    for p in 0..nz {
+                        for c in 0..nx {
+                            for r in 0..ny {
+                                gx.push(x.get_linear(c).unwrap_or(0.0));
+                                gy.push(y.get_linear(r).unwrap_or(0.0));
+                                gz.push(z.get_linear(p).unwrap_or(0.0));
+                            }
+                        }
+                    }
+                    let dims = [ny, nx, nz];
+                    let grid = |d: Vec<f64>| Matrix::from_col_major_nd(&dims, d).map(Value::Mat).map_err(lang);
+                    return Ok(Some(vec![grid(gx)?, grid(gy)?, grid(gz)?]));
+                }
                 check_elems(nx.saturating_mul(ny))?;
                 let mut gx = Matrix::zeros(ny, nx);
                 let mut gy = Matrix::zeros(ny, nx);
@@ -12220,6 +12440,12 @@ impl Session {
                 need_2d(&m, name)?;
                 let (l, u, p) = matcore::lu(&m).map_err(lang)?;
                 vec![Value::Mat(l), Value::Mat(u), Value::Mat(p)]
+            }
+            "histcounts2" => {
+                // [N, Xedges, Yedges] = histcounts2(x, y[, nbins | Xedges, Yedges], Name, Value)
+                let v = self.eval_args(args)?;
+                let (n, xe, ye) = hist2_counts(&v, "histcounts2")?;
+                vec![Value::Mat(n), Value::Mat(Matrix::row_vector(xe)), Value::Mat(Matrix::row_vector(ye))]
             }
             "histcounts" => {
                 // [N, edges, bin] = histcounts(X[, nbins | edges], Name, Value)
@@ -18488,6 +18714,97 @@ fn hist_normalize(counts: &[f64], edges: &[f64], total: usize, norm: &str) -> Re
     })
 }
 
+/// One solid bar for `bar3`/`histogram2`: four sides and a top as surface
+/// patches in `color`.
+fn push_box(fig: &mut matplot::Figure, x: (f64, f64), y: (f64, f64), z: (f64, f64), color: matplot::Rgb, face: &matplot::FaceStyle) {
+    let ring = [(x.0, y.0), (x.1, y.0), (x.1, y.1), (x.0, y.1), (x.0, y.0)];
+    let (mut gx, mut gy, mut gz) = (Vec::with_capacity(10), Vec::with_capacity(10), Vec::with_capacity(10));
+    for &(px, py) in &ring {
+        for zz in [z.0, z.1] {
+            gx.push(px);
+            gy.push(py);
+            gz.push(zz);
+        }
+    }
+    let mut spec = matplot::LineSpec::new();
+    spec.color = Some(color);
+    fig.push_grid(matplot::SeriesKind::Surf, gx, gy, gz, 2, 5, Vec::new(), spec.clone());
+    let top_x = vec![x.0, x.0, x.1, x.1];
+    let top_y = vec![y.0, y.1, y.0, y.1];
+    fig.push_grid(matplot::SeriesKind::Surf, top_x, top_y, vec![z.1; 4], 2, 2, Vec::new(), spec);
+    let n = fig.series.len();
+    for srf in fig.series.iter_mut().skip(n - 2) {
+        srf.colors = vec![color];
+        srf.face = face.clone();
+    }
+}
+
+/// Bivariate bin counts for `histogram2`/`histcounts2`: counts (x bins by
+/// y bins) and the x and y edges. Takes a bin count (scalar or [nx ny]),
+/// edge vectors, or 'NumBins', 'XBinEdges', 'YBinEdges', 'BinWidth' pairs;
+/// otherwise each axis bins automatically.
+fn hist2_counts(v: &[Value], who: &str) -> Result<(Matrix, Vec<f64>, Vec<f64>), LangError> {
+    if v.len() < 2 {
+        return Err(LangError::new(format!("{who} needs x and y"), 0));
+    }
+    let (x, y) = (v[0].to_matrix()?, v[1].to_matrix()?);
+    if x.numel() != y.numel() {
+        return Err(LangError::new(format!("{who}: x and y must have the same number of elements"), 0));
+    }
+    let mut xo = HistOptions { method: "auto".into(), norm: "count".into(), ..HistOptions::default() };
+    let mut yo = HistOptions { method: "auto".into(), norm: "count".into(), ..HistOptions::default() };
+    let mut rest: Vec<Value> = v[2..].to_vec();
+    let numeric = |a: &Value| matches!(a, Value::Mat(_) | Value::Num(_));
+    if rest.len() >= 2 && numeric(&rest[0]) && numeric(&rest[1]) {
+        xo.edges = Some(rest[0].to_matrix()?.data().to_vec());
+        yo.edges = Some(rest[1].to_matrix()?.data().to_vec());
+        rest.drain(..2);
+    } else if rest.first().is_some_and(numeric) {
+        let nb = rest.remove(0).to_matrix()?;
+        let (a, b) = (nb.get_linear(0).unwrap_or(10.0), nb.get_linear(1).or(nb.get_linear(0)).unwrap_or(10.0));
+        xo.nbins = Some(a.max(1.0) as usize);
+        yo.nbins = Some(b.max(1.0) as usize);
+    }
+    for pair in rest.chunks(2) {
+        let (Some(Value::Str(k)), Some(val)) = (pair.first(), pair.get(1)) else {
+            return Err(LangError::new(format!("{who}: options come in name/value pairs"), 0));
+        };
+        let m = val.to_matrix()?;
+        let two = |m: &Matrix| (m.get_linear(0).unwrap_or(1.0), m.get_linear(1).or(m.get_linear(0)).unwrap_or(1.0));
+        match k.to_ascii_lowercase().as_str() {
+            "numbins" => {
+                let (a, b) = two(&m);
+                xo.nbins = Some(a.max(1.0) as usize);
+                yo.nbins = Some(b.max(1.0) as usize);
+            }
+            "binwidth" => {
+                let (a, b) = two(&m);
+                xo.width = Some(a);
+                yo.width = Some(b);
+            }
+            "xbinedges" => xo.edges = Some(m.data().to_vec()),
+            "ybinedges" => yo.edges = Some(m.data().to_vec()),
+            other => return Err(LangError::new(format!("{who}: unknown option '{other}'"), 0)),
+        }
+    }
+    for n in [xo.nbins, yo.nbins].into_iter().flatten() {
+        check_elems(n)?;
+    }
+    let (_, xe, xb) = hist_bins(x.data(), &xo)?;
+    let (_, ye, yb) = hist_bins(y.data(), &yo)?;
+    let (nx, ny) = (xe.len() - 1, ye.len() - 1);
+    check_elems(nx.saturating_mul(ny))?;
+    let mut n = Matrix::zeros(nx, ny);
+    for (bx, by) in xb.iter().zip(&yb) {
+        if *bx >= 1.0 && *by >= 1.0 {
+            let (i, j) = (*bx as usize - 1, *by as usize - 1);
+            let cur = n.get(i, j).unwrap_or(0.0);
+            let _ = n.set(i, j, cur + 1.0);
+        }
+    }
+    Ok((n, xe, ye))
+}
+
 /// The two components for `compass`/`feather`: `(u, v)`, or the real and
 /// imaginary parts of one complex array.
 fn complex_pair(v: &[Value], who: &str) -> Result<(Matrix, Matrix), LangError> {
@@ -18637,6 +18954,10 @@ const QUIET_AS_STATEMENT: &[&str] = &[
     "bubblechart",
     "gscatter",
     "camlight",
+    "bar3",
+    "histogram2",
+    "ribbon",
+    "slice",
 ];
 
 pub const BUILTIN_NAMES: &[&str] = &[
@@ -19285,6 +19606,11 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "meshgrid",
     "errorbar",
     "histogram",
+    "histcounts2",
+    "bar3",
+    "histogram2",
+    "ribbon",
+    "slice",
     "polarplot",
     "compass",
     "feather",
@@ -21239,6 +21565,44 @@ mod tests {
         let look = matplot::SurfaceLook::of(&s.figures()[3].series[0], matplot::Shading::Faceted);
         let (face, edge) = look.colors(matplot::Rgb(10, 20, 30), 1.0);
         assert_eq!((face, edge), (Some(matplot::Rgb(255, 255, 255)), Some(matplot::Rgb(10, 20, 30))));
+    }
+
+    #[test]
+    fn three_d_bars_bivariate_histograms_ribbons_and_slices() {
+        let mut s = Session::new();
+        // 3-D meshgrid: ny-by-nx-by-nz grids.
+        s.run("[X, Y, Z] = meshgrid(1:3, 1:2, 1:4); a = size(X); z = squeeze(Z(1, 1, :))'; x = X(2, :, 3); [P, Q, R] = meshgrid(1:2); b = size(R);")
+            .unwrap();
+        assert_eq!(mat_of(&s, "a"), vec![2.0, 3.0, 4.0]);
+        assert_eq!(mat_of(&s, "z"), vec![1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(mat_of(&s, "x"), vec![1.0, 2.0, 3.0]);
+        assert_eq!(mat_of(&s, "b"), vec![2.0, 2.0, 2.0]);
+        // histcounts2: x bins down, y bins across.
+        s.run("[N, xe, ye] = histcounts2([1 2 2 3], [1 1 2 2], [0.5 1.5 2.5 3.5], [0.5 1.5 2.5]);").unwrap();
+        assert_eq!(mat_of(&s, "N"), vec![1.0, 1.0, 0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(mat_of(&s, "ye"), vec![0.5, 1.5, 2.5]);
+        s.run("N2 = histcounts2([1 2 3], [1 2 3], 'NumBins', [3 1]);").unwrap();
+        assert_eq!(mat_of(&s, "N2"), vec![1.0, 1.0, 1.0]);
+        // bar3: a solid bar (sides + top) per non-zero element, one colour
+        // per column of Z.
+        s.run("bar3([1 0; 3 4]);").unwrap();
+        let f = &s.figures()[0];
+        assert_eq!(f.series.len(), 3 * 2);
+        assert!(f.series.iter().all(|x| x.kind == matplot::SeriesKind::Surf));
+        assert_ne!(f.series[0].colors, f.series[5].colors);
+        // histogram2: a bar per non-empty bin, as tall as its count.
+        s.run("figure; histogram2([1 2 2], [1 1 1], [0.5 1.5 2.5], [0.5 1.5]);").unwrap();
+        let f = &s.figures()[1];
+        assert_eq!(f.series.len(), 4);
+        assert_eq!(f.series[3].z.iter().cloned().fold(0.0, f64::max), 2.0);
+        // ribbon: one strip per column; slice: one plane per cut.
+        s.run("figure; ribbon(magic(4)); figure; slice(rand(3, 4, 5), [1.5 4], 2, []);").unwrap();
+        assert_eq!(s.figures()[2].series.len(), 4);
+        let sl = &s.figures()[3];
+        assert_eq!(sl.series.len(), 3);
+        assert_eq!(sl.series[0].zshape, (3, 5));
+        assert!(sl.series[0].x.iter().all(|&x| x == 1.5));
+        assert!(s.run("slice(ones(2,2), 1, 1, 1)").is_err());
     }
 
     #[test]

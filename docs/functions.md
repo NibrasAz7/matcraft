@@ -57,7 +57,7 @@ files or depend on the host platform use a descriptive output.
 - [image io](#image-io) — 4 functions
 - [workspace/env](#workspace-env) — 38 functions
 - [files/path](#files-path) — 21 functions
-- [plotting](#plotting) — 123 functions
+- [plotting](#plotting) — 127 functions
 
 ## construction
 
@@ -128,7 +128,7 @@ files or depend on the host platform use a descriptive output.
 | **`vertcat`** <code>vertcat(A,B,...) &#124; [A; B]</code> | Vertical concatenation. | <code>r = vertcat([1 2],[3 4]);</code> | <code>[1 2;3 4]</code> |
 | **`circshift`** <code>circshift(A,k)</code> | Circular shift. | <code>r = circshift([1 2 3],1);</code> | <code>[3 1 2]</code> |
 | **`rot90`** <code>rot90(A[,k])</code> | Rotate a matrix by 90 degrees. | <code>r = rot90([1 2;3 4]);</code> | <code>[2 4;1 3]</code> |
-| **`meshgrid`** <code>meshgrid(x,y)</code> | 2-D grid arrays. | <code>r = size(meshgrid(1:2,1:3));</code> | <code>[3 2]</code> |
+| **`meshgrid`** <code>[X,Y] = meshgrid(x,y) &#124; [X,Y,Z] = meshgrid(x,y,z)</code> | 2-D grid arrays, or 3-D grids (rows along y, columns along x, pages along z). | <code>[X,Y,Z] = meshgrid(1:2,1:3,1:4); r = size(Z);</code> | <code>[3 2 4]</code> |
 
 ## indexing
 
@@ -399,6 +399,7 @@ files or depend on the host platform use a descriptive output.
 | **`interp1`** <code>interp1(x,y,xi)</code> | One-dimensional interpolation. | <code>r = interp1([1 2],[10 20],1.5);</code> | <code>[15]</code> |
 | **`trapz`** <code>trapz(x,y)</code> | Trapezoidal integration. | <code>r = trapz([1 2 3],[1 4 9]);</code> | <code>[9]</code> |
 | **`histcounts`** <code>[N,edges,bin] = histcounts(x[,n&#124;edges],Name,Value)</code> | Histogram bin counts; takes `'NumBins'`, `'BinWidth'`, `'BinEdges'`, `'BinLimits'`, `'BinMethod'` and `'Normalization'`. Each bin holds its left edge, the last also its right edge. | <code>[n,e] = histcounts([1 2 2 3],2); r = n;</code> | <code>[1 3]</code> |
+| **`histcounts2`** <code>[N,Xedges,Yedges] = histcounts2(x,y[,nbins&#124;Xedges,Yedges],Name,Value)</code> | Bivariate bin counts (x bins by y bins); takes `'NumBins'`, `'BinWidth'`, `'XBinEdges'` and `'YBinEdges'`. | <code>N = histcounts2([1 2 2],[1 1 2],[0.5 1.5 2.5],[0.5 1.5 2.5]); r = N;</code> | <code>[1 0;1 1]</code> |
 
 ## dsp
 
@@ -1137,6 +1138,10 @@ files or depend on the host platform use a descriptive output.
 | **`pcolor`** <code>pcolor(C) &#124; pcolor(X,Y,C)</code> | Pseudocolor grid: each cell between grid points coloured by C at its lower-left corner, with black grid lines until `shading flat`. | <code>clf; pcolor(magic(3)); r = caxis;</code> | <code>[1 9]</code> |
 | **`line`** <code>line(x,y[,z],Name,Value)</code> | Add lines to the current axes without clearing them, in the first default colour unless `'Color'` is given. | <code>clf; plot(1:3); line([1 3],[3 1]); r = ishold;</code> | <code>[0]</code> |
 | **`fplot`** <code>fplot(f[,[a b]],spec) &#124; fplot(xt,yt[,[a b]])</code> | Plot a function handle over an interval (default [-5 5]), or a parametric curve. | <code>clf; fplot(@sin,[0 pi]); r = xlim;</code> | <code>[0 3.1416]</code> |
+| **`bar3`** <code>bar3(Z[,width])</code> | 3-D bar chart: one solid bar per element, columns along x, rows along y, a colour per column. | <code>clf; bar3([1 2;3 4]); r = gcf;</code> | <code>[1]</code> |
+| **`histogram2`** <code>histogram2(x,y[,nbins&#124;Xedges,Yedges],Name,Value)</code> | Bivariate histogram drawn as solid bars over the bins (bins as for `histcounts2`). | <code>clf; histogram2([1 2 2],[1 1 2]); r = gcf;</code> | <code>[1]</code> |
+| **`ribbon`** <code>ribbon(Y) &#124; ribbon(x,Y[,width])</code> | Each column of Y as a 3-D strip, coloured by column. | <code>clf; ribbon(magic(3)); r = gcf;</code> | <code>[1]</code> |
+| **`slice`** <code>slice(V,xs,ys,zs) &#124; slice(X,Y,Z,V,xs,ys,zs)</code> | Planes through a volume at given x, y and z values, coloured by the interpolated data. | <code>clf; slice(rand(3,3,3),2,[],[]); r = gcf;</code> | <code>[1]</code> |
 | **`polarplot`** <code>polarplot(theta,rho[,spec]) &#124; polarplot(rho)</code> | Plot on polar axes (angles in radians): rings on round radii, spokes every 30 degrees. | <code>clf; polarplot([0 pi/2 pi],[1 2 1]); r = xlim;</code> | <code>[-2.4 2.4]</code> |
 | **`compass`** <code>compass(u,v) &#124; compass(z)</code> | Arrows from the origin on polar axes. | <code>clf; compass([1 0],[0 2]); r = ylim;</code> | <code>[-2.4 2.4]</code> |
 | **`feather`** <code>feather(u,v) &#124; feather(z)</code> | Arrows from equally spaced points along the x axis. | <code>clf; feather([1 -1],[1 1]); r = gcf;</code> | <code>[1]</code> |
