@@ -5906,15 +5906,13 @@ impl Session {
                 }
                 let n = h.max(0.0) as usize;
                 let fig = self.figs.get(n.wrapping_sub(1)).ok_or_else(|| LangError::new(format!("get: no figure {n}"), 0))?;
-                let lim = |l: Option<(f64, f64)>| match l {
-                    Some((a, b)) => Value::Mat(Matrix::row_vector(vec![a, b])),
-                    None => Value::Mat(Matrix::zeros(0, 0)),
-                };
+                let lim = |(a, b): (f64, f64)| Value::Mat(Matrix::row_vector(vec![a, b]));
                 let fig_prop = |p: &str, fig: &matplot::Figure| -> Result<Value, LangError> {
+                    let [x, y, z] = matplot::axis_limits(fig);
                     Ok(match p {
-                        "xlim" => lim(fig.xlim),
-                        "ylim" => lim(fig.ylim),
-                        "zlim" => lim(fig.zlim),
+                        "xlim" => lim(x),
+                        "ylim" => lim(y),
+                        "zlim" => lim(z),
                         "title" => Value::Str(fig.title.clone().unwrap_or_default()),
                         "xlabel" => Value::Str(fig.xlabel.clone().unwrap_or_default()),
                         "ylabel" => Value::Str(fig.ylabel.clone().unwrap_or_default()),
@@ -9068,15 +9066,15 @@ impl Session {
             "xlim" | "ylim" | "zlim" => {
                 let v = self.eval_args(args)?;
                 if v.is_empty() {
-                    // Report the limits in display order — a reversed axis
-                    // reports `[hi lo]` like it was set.
+                    // The limits shown, set or automatic, in display order —
+                    // a reversed axis reports `[hi lo]` like it was set.
                     let fig = self.figure_mut();
-                    let (lim, rev) = match name {
-                        "xlim" => (fig.xlim, fig.xrev),
-                        "ylim" => (fig.ylim, fig.yrev),
-                        _ => (fig.zlim, false),
+                    let [x, y, z] = matplot::axis_limits(fig);
+                    let ((a, b), rev) = match name {
+                        "xlim" => (x, fig.xrev),
+                        "ylim" => (y, fig.yrev),
+                        _ => (z, false),
                     };
-                    let (a, b) = lim.unwrap_or((f64::NAN, f64::NAN));
                     let (a, b) = if rev { (b, a) } else { (a, b) };
                     return Ok(Some(Value::Mat(Matrix::row_vector(vec![a, b]))));
                 }
@@ -9107,22 +9105,26 @@ impl Session {
                 let v = self.eval_args(args)?;
                 match v.first() {
                     None => {
+                        // [xmin xmax ymin ymax], plus [zmin zmax] in 3-D.
                         let fig = self.figure_mut();
-                        let (x0, x1) = fig.xlim.unwrap_or((f64::NAN, f64::NAN));
-                        let (y0, y1) = fig.ylim.unwrap_or((f64::NAN, f64::NAN));
-                        Ok(Some(Value::Mat(Matrix::row_vector(vec![x0, x1, y0, y1]))))
+                        let [(x0, x1), (y0, y1), (z0, z1)] = matplot::axis_limits(fig);
+                        let mut out = vec![x0, x1, y0, y1];
+                        if matplot::is_3d_view(fig) {
+                            out.extend([z0, z1]);
+                        }
+                        Ok(Some(Value::Mat(Matrix::row_vector(out))))
                     }
                     Some(Value::Str(s)) => {
                         let fig = self.figure_mut();
                         match s.as_str() {
                             "ij" => fig.yrev = true,
                             "xy" => fig.yrev = false,
+                            // Automatic limits; the axis directions (`axis ij`,
+                            // reversed limits) stay as they are.
                             "auto" | "normal" | "tight" => {
                                 fig.xlim = None;
                                 fig.ylim = None;
                                 fig.zlim = None;
-                                fig.xrev = false;
-                                fig.yrev = false;
                             }
                             // equal/square/off/on/fill/image/vis3d/manual:
                             // accepted; no visible effect (documented gap).
@@ -20150,6 +20152,28 @@ mod tests {
     }
 
     #[test]
+    fn limit_getters_report_automatic_limits() {
+        let mut s = Session::new();
+        // Automatic limits are reported, not NaN: data 0..10 padded by 4%.
+        s.run("clf; plot(0:10, (0:10).^2); xl = xlim; yl = ylim; zl = zlim; a = axis;").unwrap();
+        let xl = mat_of(&s, "xl");
+        assert!((xl[0] + 0.4).abs() < 1e-9 && (xl[1] - 10.4).abs() < 1e-9, "{xl:?}");
+        assert_eq!(mat_of(&s, "zl"), vec![-1.0, 1.0]);
+        assert_eq!(mat_of(&s, "a").len(), 4);
+        // Log axes report data units; set limits come back as set.
+        s.run("clf; semilogy(1:3, [1 10 100]); ylim([1 1000]); yl = ylim;").unwrap();
+        assert_eq!(mat_of(&s, "yl"), vec![1.0, 1000.0]);
+        // 3-D axes report all three, and `axis` gives six values.
+        s.run("clf; surf(peaks(5)); a = axis;").unwrap();
+        assert_eq!(mat_of(&s, "a").len(), 6);
+        // `axis auto` restores automatic limits but keeps the y direction.
+        s.run("clf; imagesc(magic(3)); xlim([0 2]); axis auto; xl = xlim; yl = ylim;").unwrap();
+        assert!(s.figures()[0].yrev);
+        assert_eq!(mat_of(&s, "xl"), vec![0.5, 3.5]);
+        assert_eq!(mat_of(&s, "yl"), vec![3.5, 0.5]);
+    }
+
+    #[test]
     fn scatter_sizes_colours_and_filled_markers() {
         let mut s = Session::new();
         // Size and colour arguments style the points instead of adding series.
@@ -21060,10 +21084,11 @@ legend('sig'); grid on; saveas('{f}')"
         assert_eq!(fig.zlabel.as_deref(), Some("h"));
         assert_eq!(fig.clim, Some((0.0, 2.0)));
 
-        // axis([..]) set + query, axis ij/xy, box off.
+        // axis([..]) set + query, axis ij/xy, box off. These axes are 3-D
+        // (surfc), so the query also reports the z limits set above.
         s.run("axis([0 10 -1 1]); v = axis; axis ij; box off").unwrap();
         if let Some(Value::Mat(m)) = s.get("v") {
-            assert_eq!(m.data(), &[0.0, 10.0, -1.0, 1.0]);
+            assert_eq!(m.data(), &[0.0, 10.0, -1.0, 1.0, 0.0, 5.0]);
         } else {
             panic!("axis query failed");
         }

@@ -1068,7 +1068,11 @@ impl MatApp {
         } else if box_drag {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ZoomIn);
             if let Some(hp) = resp.interact_pointer_pos() {
-                let from = self.fig_box_from.get_or_insert(hp);
+                // Anchor the band where the button went down: egui only
+                // reports a drag once the pointer has moved past a
+                // threshold, so the first dragged position is already off.
+                let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(hp);
+                let from = self.fig_box_from.get_or_insert(origin);
                 let r = egui::Rect::from_two_pos(*from, hp).intersect(axr);
                 ui.painter().rect_stroke(r, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0x00, 0x72, 0xBD)), egui::StrokeKind::Outside);
             }
@@ -2192,6 +2196,68 @@ mod tests {
         fn press(&mut self, app: &mut MatApp, button: egui::PointerButton, pressed: bool, p: egui::Pos2) {
             self.frame(app, vec![egui::Event::PointerButton { pos: p, button, pressed, modifiers: egui::Modifiers::NONE }]);
         }
+    }
+
+    /// Right-drag a box zoom over `plot(0:10, (0:10).^2)` from (300, 250)
+    /// through `path` and release; returns the new `[xlim ylim]`.
+    fn box_zoom(path: &[egui::Pos2]) -> Vec<f64> {
+        let mut app = MatApp::with_options(MatAppOptions::default());
+        let _ = app.exec_command("eval.line", json!({"code": "plot(0:10, (0:10).^2)"}));
+        let ctx = egui::Context::default();
+        let mut t = 0.0;
+        let mut frame = |app: &mut MatApp, events: Vec<egui::Event>| {
+            t += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                time: Some(t),
+                predicted_dt: 1.0 / 60.0,
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let view = app.session.lang().figures().first().map(|f| XyView {
+                    xlog: f.xlog,
+                    ylog: f.ylog,
+                    xrev: f.xrev,
+                    yrev: f.yrev,
+                    lim: matplot::view_limits(f),
+                });
+                if let Some(v) = view {
+                    app.figure_xy(ui, 0, egui::TextureId::default(), v, 0.0, false);
+                }
+            });
+            out.textures_delta.clear();
+        };
+        let button = |p: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let p0 = egui::pos2(300.0, 250.0);
+        frame(&mut app, vec![egui::Event::PointerMoved(p0)]);
+        frame(&mut app, vec![button(p0, true)]);
+        for &p in path {
+            frame(&mut app, vec![egui::Event::PointerMoved(p)]);
+        }
+        let end = path.last().copied().unwrap_or(p0);
+        frame(&mut app, vec![button(end, false)]);
+        frame(&mut app, Vec::new());
+        let fig = &app.session.lang().figures()[0];
+        let [x, y, _] = matplot::axis_limits(fig);
+        vec![x.0, x.1, y.0, y.1]
+    }
+
+    #[test]
+    fn box_zoom_starts_where_the_button_went_down() {
+        let end = egui::pos2(500.0, 400.0);
+        // The band must not depend on how far the pointer had moved when
+        // egui first reported the drag.
+        let fine = box_zoom(&[egui::pos2(303.0, 252.0), egui::pos2(310.0, 258.0), egui::pos2(400.0, 320.0), end]);
+        let coarse = box_zoom(&[egui::pos2(360.0, 290.0), egui::pos2(430.0, 350.0), end]);
+        assert!(fine.iter().zip(&coarse).all(|(a, b)| (a - b).abs() < 1e-9), "{fine:?} vs {coarse:?}");
+        // And it did zoom in.
+        assert!(fine[1] - fine[0] < 10.0 && fine[3] - fine[2] < 100.0, "{fine:?}");
     }
 
     fn view_of(app: &MatApp) -> (f64, f64) {

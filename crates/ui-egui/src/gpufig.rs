@@ -63,21 +63,7 @@ fn vert(x: f64, y: f64, z: f64, c: matplot::Rgb) -> Vert {
 /// Flatten a figure's 3-D series into normalized-space GPU vertex lists —
 /// the same vertex order and colouring rules as `to_svg`'s 3-D path.
 pub fn build_geom(fig: &Figure) -> Geom {
-    let mut b = [f64::INFINITY; 3];
-    let mut t = [f64::NEG_INFINITY; 3];
-    for s in fig.series.iter().filter(|s| s.is_3d()) {
-        for (i, src) in [&s.x, &s.y, &s.z].iter().enumerate() {
-            for &v in src.iter() {
-                if v.is_finite() {
-                    b[i] = b[i].min(v);
-                    t[i] = t[i].max(v);
-                }
-            }
-        }
-    }
-    let (x0, x1) = matplot::limits(b[0], t[0], fig.xlim);
-    let (y0, y1) = matplot::limits(b[1], t[1], fig.ylim);
-    let (z0, z1) = matplot::limits(b[2], t[2], fig.zlim);
+    let [(x0, x1), (y0, y1), (z0, z1)] = matplot::limits3d(fig);
     let (cl, ch) = matplot::caxis(fig);
     let cspan = (ch - cl).abs().max(f64::EPSILON);
     let norm = |v: f64, lo: f64, hi: f64| (v - (lo + hi) / 2.0) / (hi - lo).abs().max(f64::EPSILON) * 2.0;

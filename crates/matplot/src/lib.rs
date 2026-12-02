@@ -1162,6 +1162,34 @@ pub fn is_3d_view(fig: &Figure) -> bool {
     fig.sub.is_none() && fig.series.iter().any(Series::is_3d)
 }
 
+/// The x/y/z limits of a 3-D axes: explicit limits, else the padded
+/// extent of every 3-D series (grid kinds store per-vertex x/y/z).
+pub fn limits3d(fig: &Figure) -> [(f64, f64); 3] {
+    let mut b = [f64::INFINITY; 3];
+    let mut t = [f64::NEG_INFINITY; 3];
+    for s in fig.series.iter().filter(|s| s.is_3d()) {
+        for (i, src) in [&s.x, &s.y, &s.z].iter().enumerate() {
+            for &v in src.iter().filter(|v| v.is_finite()) {
+                b[i] = b[i].min(v);
+                t[i] = t[i].max(v);
+            }
+        }
+    }
+    [limits(b[0], t[0], fig.xlim), limits(b[1], t[1], fig.ylim), limits(b[2], t[2], fig.zlim)]
+}
+
+/// The limits the axes currently show, in data units, as `xlim`, `ylim`
+/// and `zlim` report them: explicit or automatic. A 2-D axes reports
+/// `zlim` `[-1 1]` unless set, as MATLAB does.
+pub fn axis_limits(fig: &Figure) -> [(f64, f64); 3] {
+    if is_3d_view(fig) {
+        return limits3d(fig);
+    }
+    let (x0, x1, y0, y1) = view2d(fig);
+    let un = |v: f64, log: bool| if log { 10f64.powf(v) } else { v };
+    [(un(x0, fig.xlog), un(x1, fig.xlog)), (un(y0, fig.ylog), un(y1, fig.ylog)), fig.zlim.unwrap_or((-1.0, 1.0))]
+}
+
 /// Resolved 2-D view limits `(x0, x1, y0, y1)` in *drawn* (axis) space —
 /// log axes are already log10-transformed; explicit `xlim`/`ylim` win over
 /// the padded data extent. This is exactly what `draw_axes` maps through.
@@ -1237,8 +1265,15 @@ fn view2d(fig: &Figure) -> (f64, f64, f64, f64) {
             ymax = ymax.max(hi + h);
         }
     }
-    let (x0, x1) = limits(xmin, xmax, fig.xlim.map(|(a, b)| (tx(a), tx(b))));
-    let (y0, y1) = limits(ymin, ymax, fig.ylim.map(|(a, b)| (ty(a), ty(b))));
+    // Images fit the axes exactly (their edges are the limits, as MATLAB's
+    // `image`/`imagesc` set them); anything else gets the padded extent.
+    let images_only = !fig.series.is_empty() && fig.series.iter().all(|s| matches!(s.kind, SeriesKind::Image | SeriesKind::ImageRgb));
+    let fit = |lo: f64, hi: f64, set: Option<(f64, f64)>| match set {
+        None if images_only && lo.is_finite() && hi > lo => (lo, hi),
+        _ => limits(lo, hi, set),
+    };
+    let (x0, x1) = fit(xmin, xmax, fig.xlim.map(|(a, b)| (tx(a), tx(b))));
+    let (y0, y1) = fit(ymin, ymax, fig.ylim.map(|(a, b)| (ty(a), ty(b))));
     (x0, x1, y0, y1)
 }
 
@@ -2545,26 +2580,7 @@ pub fn box_corners(x0: f64, x1: f64, y0: f64, y1: f64, z0: f64, z1: f64) -> Vec<
 /// the camera, and `plot3`/`mesh`/`surf` content projected orthographically
 /// by `fig.view` (azimuth/elevation degrees).
 fn draw_axes3d(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64, clip_id: &str) {
-    // Data bounds across all 3-D series (grid kinds store per-vertex x/y/z
-    // flattened — see push_grid_from_mesh in the caller).
-    let mut b = [f64::INFINITY; 3];
-    let mut t = [f64::NEG_INFINITY; 3];
-    for s in &fig.series {
-        if !s.is_3d() {
-            continue;
-        }
-        for (i, src) in [&s.x, &s.y, &s.z].iter().enumerate() {
-            for &v in src.iter() {
-                if v.is_finite() {
-                    b[i] = b[i].min(v);
-                    t[i] = t[i].max(v);
-                }
-            }
-        }
-    }
-    let (x0, x1) = limits(b[0], t[0], fig.xlim);
-    let (y0, y1) = limits(b[1], t[1], fig.ylim);
-    let (z0, z1) = limits(b[2], t[2], fig.zlim);
+    let [(x0, x1), (y0, y1), (z0, z1)] = limits3d(fig);
 
     // Orthographic view: camera dir from (az, el), screen basis r/s.
     let (az, el) = (fig.view.0.to_radians(), fig.view.1.to_radians());
