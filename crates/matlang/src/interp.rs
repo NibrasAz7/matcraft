@@ -10784,7 +10784,6 @@ impl Session {
                 let fig = self.figure_mut();
                 let bytes = export_figure(fig, &file, None)?;
                 crate::write_file(std::path::Path::new(&file), &bytes).map_err(|e| LangError::new(format!("cannot write {file}: {e}"), 0))?;
-                self.print_buf.push_str(&format!("wrote {file} ({} bytes)\n", bytes.len()));
                 Ok(None)
             }
             "print" => {
@@ -10805,7 +10804,6 @@ impl Session {
                 let file = file.ok_or_else(|| LangError::new("print needs a filename", 0))?;
                 let bytes = export_figure(self.figure_mut(), &file, fmt.as_deref())?;
                 crate::write_file(std::path::Path::new(&file), &bytes).map_err(|e| LangError::new(format!("cannot write {file}: {e}"), 0))?;
-                self.print_buf.push_str(&format!("wrote {file} ({} bytes)\n", bytes.len()));
                 Ok(None)
             }
             "boxplot" => {
@@ -11252,7 +11250,6 @@ impl Session {
                 let fmt = if ext == "fig" { "svg".to_string() } else { ext };
                 let bytes = export_figure(self.figure_mut(), &file, Some(&fmt))?;
                 crate::write_file(std::path::Path::new(&file), &bytes).map_err(|e| LangError::new(format!("cannot write {file}: {e}"), 0))?;
-                self.print_buf.push_str(&format!("wrote {file} ({} bytes)\n", bytes.len()));
                 Ok(None)
             }
             "hsv" | "parula" | "cool" | "jet" | "hot" | "gray" | "bone" | "copper" | "pink" | "spring" | "summer" | "autumn" | "winter" | "white" => {
@@ -22564,7 +22561,7 @@ mod tests {
 legend('sig'); grid on; saveas('{f}')"
             ))
             .unwrap();
-        assert!(out.contains("wrote"));
+        assert!(out.trim().is_empty(), "exports print nothing: {out}");
         let svg = std::fs::read_to_string(&f).unwrap();
         assert!(svg.contains("<svg") && svg.contains("demo") && svg.contains("sig"));
         let _ = std::fs::remove_file(&f);
@@ -23103,7 +23100,7 @@ legend('sig'); grid on; saveas('{f}')"
         let mut s = Session::new();
         s.run("plot(0:3, [0 1 0 1])").unwrap();
         let out = s.run(&format!("print('-dpng', '{png}'); print('-dpdf', '{pdf}')")).unwrap();
-        assert!(out.contains("wrote"));
+        assert!(out.trim().is_empty(), "exports print nothing: {out}");
         let png_b = std::fs::read(&png).unwrap();
         assert_eq!(&png_b[..4], &[0x89, 0x50, 0x4e, 0x47]);
         let pdf_b = std::fs::read(&pdf).unwrap();

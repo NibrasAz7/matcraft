@@ -57,7 +57,13 @@ pub struct Geom {
 static GEOM_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
 fn vert(x: f64, y: f64, z: f64, c: matplot::Rgb) -> Vert {
-    Vert { pos: [x as f32, y as f32, z as f32], col: [c.0 as f32 / 255.0, c.1 as f32 / 255.0, c.2 as f32 / 255.0, 1.0] }
+    vert_a(x, y, z, c, 1.0)
+}
+
+/// A vertex with opacity `a` (`FaceAlpha`); faces blend over what is
+/// already drawn, which the far-to-near order makes correct.
+fn vert_a(x: f64, y: f64, z: f64, c: matplot::Rgb, a: f64) -> Vert {
+    Vert { pos: [x as f32, y as f32, z as f32], col: [c.0 as f32 / 255.0, c.1 as f32 / 255.0, c.2 as f32 / 255.0, a.clamp(0.0, 1.0) as f32] }
 }
 
 /// Flatten a figure's 3-D series into normalized-space GPU vertex lists —
@@ -187,19 +193,29 @@ pub fn build_geom(fig: &Figure) -> Geom {
                                 None => face,
                             }
                         };
-                        let mut quad = |p: [(f64, f64, f64); 4], col: [matplot::Rgb; 4]| {
+                        let mut quad = |p: [(f64, f64, f64); 4], col: [matplot::Rgb; 4], a: f64| {
                             for tri in [[0, 1, 2], [0, 2, 3]] {
-                                tris.push(Tri { v: tri.map(|k| vert(p[k].0, p[k].1, p[k].2, col[k])), c: key });
+                                tris.push(Tri { v: tri.map(|k| vert_a(p[k].0, p[k].1, p[k].2, col[k], a)), c: key });
                             }
                         };
-                        if let Some(e) = edge {
+                        let alpha = look.alpha;
+                        if alpha < 1.0 {
+                            // See-through faces: the edge-quad trick would
+                            // cover them, so the edges are drawn as lines.
+                            quad(pts, [0, 1, 2, 3].map(corner_col), alpha);
+                            if let Some(e) = edge {
+                                for k in 0..4 {
+                                    seg(corners[k], corners[(k + 1) % 4], e);
+                                }
+                            }
+                        } else if let Some(e) = edge {
                             // Edge quad, then the face inset by 8%: edges
                             // that the painter order hides correctly.
-                            quad(pts, [e; 4]);
+                            quad(pts, [e; 4], 1.0);
                             let inset = pts.map(|p| (key[0] + (p.0 - key[0]) * 0.92, key[1] + (p.1 - key[1]) * 0.92, key[2] + (p.2 - key[2]) * 0.92));
-                            quad(inset, [face; 4]);
+                            quad(inset, [face; 4], 1.0);
                         } else {
-                            quad(pts, [0, 1, 2, 3].map(corner_col));
+                            quad(pts, [0, 1, 2, 3].map(corner_col), 1.0);
                         }
                     }
                 }
@@ -362,7 +378,11 @@ struct Out { @builtin(position) p: vec4<f32>, @location(0) c: vec4<f32> };
                 module: &shader,
                 entry_point: Some("fs"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::REPLACE), write_mask: wgpu::ColorWrites::ALL })],
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
             }),
             primitive: wgpu::PrimitiveState {
                 topology: if tri { wgpu::PrimitiveTopology::TriangleList } else { wgpu::PrimitiveTopology::LineList },
@@ -564,6 +584,12 @@ mod tests {
         let c = colours(&build_geom(&f));
         // The two quads sit at opposite ends of the colormap.
         assert_ne!(c[0], c[c.len() - 1]);
+        // 'FaceAlpha': see-through faces, edges as lines.
+        let mut f = quad(SeriesKind::Surf);
+        f.series[0].face.alpha = Some(0.4);
+        let g = build_geom(&f);
+        assert_eq!((g.tris.len(), g.lines.len()), (2, 2 * 4 + 24));
+        assert!(colours(&g).iter().all(|v| (v[3] - 0.4).abs() < 1e-6));
     }
 
     #[test]
