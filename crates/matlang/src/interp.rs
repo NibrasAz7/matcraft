@@ -20060,7 +20060,7 @@ mod tests {
         s.run("clf; patch([0 1 1], [0 0 1], 'r');").unwrap();
         let svg = matplot::to_svg(&s.figures()[0]);
         // A closed path filled red with the default black edge.
-        assert!(svg.contains("Z\" fill=\"#a2142f\" fill-opacity=\"1.000\" stroke=\"#000000\""), "{svg}");
+        assert!(svg.contains("Z\" fill=\"#ff0000\" fill-opacity=\"1.000\" stroke=\"#000000\""), "{svg}");
         // Matrix columns give one polygon each; properties style them.
         s.run("clf; fill([0 2; 1 3; 1 3], [0 0; 0 0; 1 1], [0 0 1], 'FaceAlpha', 0.5, 'EdgeColor', 'none');").unwrap();
         let fig = &s.figures()[0];

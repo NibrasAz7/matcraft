@@ -214,12 +214,13 @@ impl LineSpec {
         let mut i = 0;
         while let Some(&c) = cs.get(i) {
             match c {
-                'b' => out.color = Some(CYCLE[0]),
-                'r' => out.color = Some(Rgb(0xA2, 0x14, 0x2F)),
-                'g' => out.color = Some(Rgb(0x00, 0x80, 0x00)),
-                'c' => out.color = Some(CYCLE[5]),
-                'm' => out.color = Some(CYCLE[3]),
-                'y' => out.color = Some(CYCLE[2]),
+                // The documented ColorSpec letters are the pure RGB colours.
+                'b' => out.color = Some(Rgb(0x00, 0x00, 0xFF)),
+                'r' => out.color = Some(Rgb(0xFF, 0x00, 0x00)),
+                'g' => out.color = Some(Rgb(0x00, 0xFF, 0x00)),
+                'c' => out.color = Some(Rgb(0x00, 0xFF, 0xFF)),
+                'm' => out.color = Some(Rgb(0xFF, 0x00, 0xFF)),
+                'y' => out.color = Some(Rgb(0xFF, 0xFF, 0x00)),
                 'k' => out.color = Some(Rgb(0x00, 0x00, 0x00)),
                 'w' => out.color = Some(Rgb(0xFF, 0xFF, 0xFF)),
                 '-' => {
@@ -2952,7 +2953,7 @@ mod tests {
         let s = LineSpec::parse("r--o");
         assert_eq!(s.dash, DashStyle::Dashed);
         assert_eq!(s.marker, Some(Marker::Circle));
-        assert_eq!(s.color, Some(Rgb(0xA2, 0x14, 0x2F)));
+        assert_eq!(s.color, Some(Rgb(0xFF, 0x00, 0x00)));
         let s2 = LineSpec::parse(":");
         assert_eq!(s2.dash, DashStyle::Dotted);
         let s3 = LineSpec::parse("x");
