@@ -2183,8 +2183,10 @@ impl Session {
             // is a no-op.
             Stmt::Function { .. } | Stmt::ClassDef { .. } | Stmt::Noop => {}
             Stmt::AssignMany { targets, value, suppress } => {
+                // `[a, b] = f` with a bare function name is the call `f()`.
                 let call = match value {
-                    Expr::CallOrIndex(n, a) => Some((n, a)),
+                    Expr::CallOrIndex(n, a) => Some((n, a.as_slice())),
+                    Expr::Ident(n) if self.var_get(n).is_none() => Some((n, &[][..])),
                     _ => None,
                 };
                 let Some((fname, fargs)) = call else {
@@ -8549,56 +8551,116 @@ impl Session {
     }
 
     fn quiver_value(&mut self, argv: &[Value], three_d: bool) -> Result<Option<Value>, LangError> {
-        let (x, y, z, u, vv, w) = if three_d {
-            if argv.len() < 6 {
-                return Err(LangError::new("quiver3 needs X,Y,Z,U,V,W", 0));
+        let who = if three_d { "quiver3" } else { "quiver" };
+        // Leading numeric arguments: the data, then an optional scale.
+        let nnum = argv.iter().take_while(|a| !matches!(a, Value::Str(_))).count();
+        let data: Vec<Matrix> = argv.iter().take(nnum).map(|a| a.to_numeric()).collect::<Result<_, _>>()?;
+        let (need, short) = if three_d { (6, 6) } else { (4, 2) };
+        let (ndata, mut scale) = match nnum {
+            k if k == need || k == short => (k, Some(1.0)),
+            k if k == need + 1 || (!three_d && k == short + 1) => (k - 1, Some(argv[k - 1].scalar()?)),
+            _ => {
+                let form = if three_d { "X,Y,Z,U,V,W" } else { "U,V or X,Y,U,V" };
+                return Err(LangError::new(format!("{who} needs {form}, then an optional scale"), 0));
             }
-            (
-                argv[0].to_numeric()?,
-                argv[1].to_numeric()?,
-                argv[2].to_numeric()?,
-                argv[3].to_numeric()?,
-                argv[4].to_numeric()?,
-                Some(argv[5].to_numeric()?),
-            )
-        } else if argv.len() >= 4 {
-            (argv[0].to_numeric()?, argv[1].to_numeric()?, Matrix::zeros(0, 0), argv[2].to_numeric()?, argv[3].to_numeric()?, None)
-        } else if argv.len() >= 2 {
-            let u = argv[0].to_numeric()?;
-            let vv = argv[1].to_numeric()?;
-            let n = u.numel().min(vv.numel());
-            // With matrix components, lay the arrows out on the same grid as
-            // `meshgrid` (x across columns, y down rows); vectors are a 1-D row.
-            let (x, y) = if u.rows() > 1 && u.cols() > 1 && u.dims() == vv.dims() {
-                let rows = u.rows();
-                let xs: Vec<f64> = (0..n).map(|k| (k / rows + 1) as f64).collect();
-                let ys: Vec<f64> = (0..n).map(|k| (k % rows + 1) as f64).collect();
-                (Matrix::row_vector(xs), Matrix::row_vector(ys))
-            } else {
-                (Matrix::row_vector((1..=n).map(|k| k as f64).collect()), Matrix::row_vector(vec![0.0; n]))
-            };
-            (x, y, Matrix::zeros(0, 0), u, vv, None)
-        } else {
-            return Err(LangError::new("quiver needs U,V or X,Y,U,V", 0));
         };
-        let n = x.numel().min(y.numel()).min(u.numel()).min(vv.numel());
-        if n == 0 || (three_d && z.numel() < n) || w.as_ref().is_some_and(|m| m.numel() < n) {
-            return Err(LangError::new("quiver: coordinate and vector lengths must match", 0));
+        // `quiver(..., 0)` turns the automatic scaling off.
+        if scale == Some(0.0) {
+            scale = None;
         }
-        let vectors: Vec<(f64, f64, f64)> = (0..n)
-            .map(|i| (u.get_linear(i).unwrap_or(0.0), vv.get_linear(i).unwrap_or(0.0), w.as_ref().and_then(|m| m.get_linear(i)).unwrap_or(0.0)))
-            .collect();
+        let (u, vv) = (&data[ndata - (2 + three_d as usize)], &data[ndata - (1 + three_d as usize)]);
+        let w = three_d.then(|| &data[ndata - 1]);
+        let (rows, cols) = if u.rows() > 1 && u.cols() > 1 { (u.rows(), u.cols()) } else { (1, u.numel()) };
+        let n = u.numel();
+        if vv.numel() != n || w.is_some_and(|m| m.numel() != n) || n == 0 {
+            return Err(LangError::new(format!("{who}: the vector components must have the same size"), 0));
+        }
+        // Positions: given, expanded from grid vectors, or (without X and
+        // Y) the column and row indices, as MATLAB lays them out.
+        let coord = |m: Option<&Matrix>, axis: usize| -> Result<Vec<f64>, LangError> {
+            let idx = |k: usize| if axis == 0 { (k / rows + 1) as f64 } else { (k % rows + 1) as f64 };
+            match m {
+                None => Ok((0..n).map(idx).collect()),
+                Some(m) if m.numel() == n => Ok(m.data().to_vec()),
+                Some(m) if rows > 1 && m.numel() == if axis == 0 { cols } else { rows } => {
+                    let d = m.data();
+                    Ok((0..n).map(|k| d[if axis == 0 { k / rows } else { k % rows }]).collect())
+                }
+                Some(_) => Err(LangError::new(format!("{who}: the coordinates must match the vector components"), 0)),
+            }
+        };
+        let full = ndata >= need;
+        let x = coord(full.then(|| &data[0]), 0)?;
+        let y = coord(full.then(|| &data[1]), 1)?;
+        let z = if three_d { data[2].data().to_vec() } else { Vec::new() };
+        if three_d && z.len() != n {
+            return Err(LangError::new("quiver3: Z must match the vector components", 0));
+        }
+        let mut vectors: Vec<(f64, f64, f64)> = (0..n).map(|i| (u.data()[i], vv.data()[i], w.map(|m| m.data()[i]).unwrap_or(0.0))).collect();
+        // Trailing options: a LineSpec, then name/value pairs.
+        let mut spec = matplot::LineSpec::new();
+        let mut rest = &argv[nnum..];
+        if let Some(Value::Str(s)) = rest.first() {
+            if rest.len() % 2 == 1 && !s.eq_ignore_ascii_case("off") {
+                spec = matplot::LineSpec::parse(s);
+                rest = &rest[1..];
+            } else if s.eq_ignore_ascii_case("off") {
+                scale = None;
+                rest = &rest[1..];
+            }
+        }
+        for pair in rest.chunks(2) {
+            let (Some(Value::Str(key)), Some(val)) = (pair.first(), pair.get(1)) else {
+                return Err(LangError::new(format!("{who}: options come in name/value pairs"), 0));
+            };
+            match key.to_ascii_lowercase().as_str() {
+                "autoscale" => {
+                    let on = match val {
+                        Value::Str(s) => s.eq_ignore_ascii_case("on"),
+                        other => other.truthy()?,
+                    };
+                    scale = if on { scale.or(Some(1.0)) } else { None };
+                }
+                "autoscalefactor" => scale = scale.map(|_| val.scalar()).transpose()?.map(|f| f / 0.9),
+                _ => apply_plot_prop(&mut spec, key, val)?,
+            }
+        }
+        if let Some(factor) = scale {
+            // Shrink (or grow) every arrow by one factor so the longest
+            // reaches 0.9 of the grid step in each direction — arrows on
+            // a grid then never overlap.
+            let step = |c: &[f64]| -> f64 {
+                let mut u: Vec<f64> = c.iter().copied().filter(|v| v.is_finite()).collect();
+                u.sort_by(f64::total_cmp);
+                u.dedup_by(|a, b| (*a - *b).abs() <= 1e-12 * b.abs().max(1.0));
+                match (u.first(), u.last()) {
+                    (Some(lo), Some(hi)) if u.len() > 1 => (hi - lo) / (u.len() - 1) as f64,
+                    _ => f64::NAN,
+                }
+            };
+            let steps = [step(&x), step(&y), if three_d { step(&z) } else { f64::NAN }];
+            // A single row or column has no step across it: use the other.
+            let fallback = steps.iter().copied().filter(|s| s.is_finite() && *s > 0.0).fold(f64::NAN, f64::min);
+            let steps = steps.map(|s| if s.is_finite() && s > 0.0 { s } else { fallback });
+            let reach = vectors
+                .iter()
+                .map(|&(a, b, c)| {
+                    let r = |d: f64, s: f64| if s.is_finite() { (d / s).abs() } else { 0.0 };
+                    r(a, steps[0]).max(r(b, steps[1])).max(if three_d { r(c, steps[2]) } else { 0.0 })
+                })
+                .filter(|r| r.is_finite())
+                .fold(0.0, f64::max);
+            if reach > 0.0 {
+                let k = 0.9 * factor / reach;
+                for v in &mut vectors {
+                    *v = (v.0 * k, v.1 * k, v.2 * k);
+                }
+            }
+        }
         if !self.figure_mut().hold {
             self.figure_mut().reset_axes();
         }
-        self.figure_mut().push_quiver(
-            if three_d { matplot::SeriesKind::Quiver3 } else { matplot::SeriesKind::Quiver },
-            x.data().to_vec(),
-            y.data().to_vec(),
-            z.data().to_vec(),
-            vectors,
-            matplot::LineSpec::new(),
-        );
+        self.figure_mut().push_quiver(if three_d { matplot::SeriesKind::Quiver3 } else { matplot::SeriesKind::Quiver }, x, y, z, vectors, spec);
         Ok(Some(Value::Num(self.cur_fig as f64)))
     }
 
@@ -9487,49 +9549,84 @@ impl Session {
                 self.figure_mut().push_err(matplot::SeriesKind::Line, xs, ys, None, spec);
                 Ok(None)
             }
-            "patch" => {
-                // patch(X, Y, colour, …) - outlined polygon through the points.
+            "patch" | "fill" => {
+                // patch(X, Y, C, Name, Value, …) / fill(X1, Y1, C1, X2, Y2, C2, …):
+                // filled polygons with a black edge. Matrix X/Y draw one
+                // polygon per column.
                 let v = self.eval_args(args)?;
-                if v.len() < 2 {
-                    return Err(LangError::new("patch needs X and Y", 0));
-                }
-                let xm = v[0].to_matrix()?;
-                let ym = v[1].to_matrix()?;
-                if xm.numel() != ym.numel() || xm.numel() < 3 {
-                    return Err(LangError::new("patch: X and Y must be equal-length vectors", 0));
-                }
-                let mut spec = matplot::LineSpec::new();
-                if let Some(c) = v.get(2) {
-                    match c {
-                        Value::Str(s) => spec.color = named_rgb(s),
-                        _ => {
+                let mut polys: Vec<(Vec<f64>, Vec<f64>, Option<matplot::Rgb>)> = Vec::new();
+                let mut i = 0;
+                while i + 1 < v.len() && !matches!(v[i], Value::Str(_)) && !matches!(v[i + 1], Value::Str(_)) {
+                    let xm = v[i].to_matrix()?;
+                    let ym = v[i + 1].to_matrix()?;
+                    if xm.numel() != ym.numel() || xm.numel() == 0 {
+                        return Err(LangError::new(format!("{name}: X and Y must have the same number of elements"), 0));
+                    }
+                    // The colour: a letter/name or an RGB triplet. Other
+                    // numeric colour data (colormap indices) take the
+                    // next default colour.
+                    let colour = match v.get(i + 2) {
+                        Some(Value::Str(c)) if !is_patch_prop(c) => {
+                            i += 3;
+                            Some(named_rgb(c).ok_or_else(|| LangError::new(format!("{name}: unknown colour '{c}'"), 0))?)
+                        }
+                        Some(c) if !matches!(c, Value::Str(_)) => {
+                            i += 3;
                             let m = c.to_matrix()?;
-                            let d = m.data();
-                            if d.len() >= 3 {
-                                spec.color = Some(matplot::Rgb(
-                                    (d[0].clamp(0.0, 1.0) * 255.0).round() as u8,
-                                    (d[1].clamp(0.0, 1.0) * 255.0).round() as u8,
-                                    (d[2].clamp(0.0, 1.0) * 255.0).round() as u8,
-                                ));
+                            if m.numel() == 3 {
+                                color_triplet(m.data(), name)?
+                            } else {
+                                None
                             }
                         }
+                        _ => {
+                            i += 2;
+                            None
+                        }
+                    };
+                    let (rows, cols) = if xm.rows() == 1 || xm.cols() == 1 { (xm.numel(), 1) } else { xm.shape() };
+                    for c in 0..cols {
+                        let xs: Vec<f64> = (0..rows).map(|r| xm.get_linear(c * rows + r).unwrap_or(f64::NAN)).collect();
+                        let ys: Vec<f64> = (0..rows).map(|r| ym.get_linear(c * rows + r).unwrap_or(f64::NAN)).collect();
+                        polys.push((xs, ys, colour));
                     }
                 }
-                let mut i = 3;
-                while i + 1 < v.len() {
-                    if let Value::Str(key) = &v[i] {
-                        apply_plot_prop(&mut spec, key, &v[i + 1])?;
+                if polys.is_empty() {
+                    return Err(LangError::new(format!("{name} needs X and Y"), 0));
+                }
+                let mut face = matplot::FaceStyle::default();
+                let mut face_colour: Option<matplot::Rgb> = None;
+                let mut spec = matplot::LineSpec::new();
+                while i < v.len() {
+                    let Value::Str(key) = &v[i] else {
+                        return Err(LangError::new(format!("{name}: expected a property name"), 0));
+                    };
+                    let Some(val) = v.get(i + 1) else {
+                        return Err(LangError::new(format!("{name}: '{key}' needs a value"), 0));
+                    };
+                    match key.trim().to_ascii_lowercase().as_str() {
+                        "facecolor" => match color_value(val, name)? {
+                            Some(c) => face_colour = Some(c),
+                            None => face.no_face = true,
+                        },
+                        "edgecolor" => match color_value(val, name)? {
+                            Some(c) => face.edge = Some(c),
+                            None => face.no_edge = true,
+                        },
+                        "facealpha" => face.alpha = Some(val.scalar()?.clamp(0.0, 1.0)),
+                        _ => apply_plot_prop(&mut spec, key, val)?,
                     }
                     i += 2;
                 }
-                let mut xs: Vec<f64> = (0..xm.numel()).map(|k| xm.get_linear(k).unwrap_or(0.0)).collect();
-                let mut ys: Vec<f64> = (0..ym.numel()).map(|k| ym.get_linear(k).unwrap_or(0.0)).collect();
-                if let (Some(&x0), Some(&y0)) = (xs.first(), ys.first()) {
-                    xs.push(x0);
-                    ys.push(y0);
+                for (xs, ys, colour) in polys {
+                    let mut sp = spec.clone();
+                    sp.color = face_colour.or(colour).or(sp.color);
+                    let fig = self.figure_mut();
+                    fig.push_err(matplot::SeriesKind::Patch, xs, ys, None, sp);
+                    if let Some(s) = fig.series.last_mut() {
+                        s.face = face.clone();
+                    }
                 }
-                spec.dash = matplot::DashStyle::Solid;
-                self.figure_mut().push_err(matplot::SeriesKind::Line, xs, ys, None, spec);
                 Ok(None)
             }
             #[allow(clippy::approx_constant)] // documented colour values, not log10(2)
@@ -9602,64 +9699,126 @@ impl Session {
                 Ok(None)
             }
             "boxplot" => {
+                // boxplot(X) — one box per column (one box for a vector);
+                // boxplot(x, g) — one box per group value. Styled as MATLAB
+                // documents: a blue box from the 25th to the 75th percentile,
+                // a red median, black dashed whiskers to the furthest points
+                // within 1.5 IQR, and red '+' outliers beyond.
                 let v = self.eval_args(args)?;
                 let data = v.first().ok_or_else(|| LangError::new("boxplot needs data", 0))?.to_matrix()?;
-                let labels = v.windows(2).find_map(|w| match (&w[0], &w[1]) {
-                    (Value::Str(k), Value::Cell(c)) if k.eq_ignore_ascii_case("Labels") => Some(
-                        c.items
-                            .iter()
-                            .filter_map(|x| match x {
-                                Value::Str(s) => Some(s.clone()),
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>(),
-                    ),
-                    _ => None,
-                });
+                let mut labels: Option<Vec<String>> = None;
+                let mut groups: Vec<Vec<f64>> = Vec::new();
+                let mut rest = 1;
+                let vector = data.rows() == 1 || data.cols() == 1;
+                match v.get(1) {
+                    Some(g @ (Value::Mat(_) | Value::Num(_) | Value::Cell(_))) => {
+                        // A grouping variable: one value or name per element.
+                        let keys: Vec<String> = match g {
+                            Value::Cell(c) => c
+                                .items
+                                .iter()
+                                .map(|x| match x {
+                                    Value::Str(s) => Ok(s.clone()),
+                                    other => other.scalar().map(num_key),
+                                })
+                                .collect::<Result<_, _>>()?,
+                            other => other.to_matrix()?.data().iter().map(|&x| num_key(x)).collect(),
+                        };
+                        if !vector || keys.len() != data.numel() {
+                            return Err(LangError::new("boxplot: the grouping variable needs one value per data point", 0));
+                        }
+                        // Numeric groups sort by value, names keep first-seen order.
+                        let mut order: Vec<String> = Vec::new();
+                        for k in &keys {
+                            if !order.contains(k) {
+                                order.push(k.clone());
+                            }
+                        }
+                        if !matches!(g, Value::Cell(_)) {
+                            order.sort_by(|a, b| a.parse::<f64>().unwrap_or(0.0).total_cmp(&b.parse::<f64>().unwrap_or(0.0)));
+                        }
+                        groups = order.iter().map(|o| keys.iter().zip(data.data()).filter(|(k, _)| *k == o).map(|(_, &x)| x).collect()).collect();
+                        labels = Some(order);
+                        rest = 2;
+                    }
+                    _ => {
+                        if vector {
+                            groups.push(data.data().to_vec());
+                        } else {
+                            for c in 0..data.cols() {
+                                groups.push((0..data.rows()).filter_map(|r| data.get(r, c)).collect());
+                            }
+                        }
+                    }
+                }
+                let mut i = rest;
+                while i < v.len() {
+                    let Value::Str(key) = &v[i] else {
+                        return Err(LangError::new("boxplot: expected a property name", 0));
+                    };
+                    let val = v.get(i + 1).ok_or_else(|| LangError::new(format!("boxplot: '{key}' needs a value"), 0))?;
+                    if key.eq_ignore_ascii_case("Labels") {
+                        labels = Some(match val {
+                            Value::Cell(c) => c
+                                .items
+                                .iter()
+                                .map(|x| match x {
+                                    Value::Str(s) => s.clone(),
+                                    other => other.scalar().map(num_key).unwrap_or_default(),
+                                })
+                                .collect(),
+                            Value::Str(s) => vec![s.clone()],
+                            other => other.to_matrix()?.data().iter().map(|&x| num_key(x)).collect(),
+                        });
+                    }
+                    i += 2;
+                }
                 if !self.figure_mut().hold {
                     self.figure_mut().reset_axes();
                 }
-                let q = |vals: &[f64], p: f64| -> f64 {
-                    if vals.is_empty() {
-                        return f64::NAN;
-                    }
-                    let pos = (vals.len().saturating_sub(1)) as f64 * p;
-                    let lo = pos.floor() as usize;
-                    let hi = pos.ceil() as usize;
-                    vals.get(lo).copied().unwrap_or(f64::NAN) * (1.0 - (pos - lo as f64))
-                        + vals.get(hi).copied().unwrap_or(f64::NAN) * (pos - lo as f64)
+                let rgb = |r: u8, g: u8, b: u8| {
+                    let mut sp = matplot::LineSpec::new();
+                    sp.color = Some(matplot::Rgb(r, g, b));
+                    sp
                 };
-                let cols = data.cols();
-                for c in 0..cols {
-                    let mut vals: Vec<f64> = (0..data.rows()).filter_map(|r| data.get(r, c).filter(|x| x.is_finite())).collect();
+                let (blue, red, black) = (rgb(0, 0, 255), rgb(255, 0, 0), rgb(0, 0, 0));
+                let mut dashed = black.clone();
+                dashed.dash = matplot::DashStyle::Dashed;
+                let mut plus = red.clone();
+                plus.marker = Some(matplot::Marker::Plus);
+                let n = groups.len();
+                for (c, vals) in groups.iter_mut().enumerate() {
+                    vals.retain(|x| x.is_finite());
                     if vals.is_empty() {
                         continue;
                     }
-                    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                    let (q1, med, q3) = (q(&vals, 0.25), q(&vals, 0.5), q(&vals, 0.75));
+                    vals.sort_by(f64::total_cmp);
+                    let q = |p: f64| stats::quantile_sorted(vals, p);
+                    let (q1, med, q3) = (q(0.25), q(0.5), q(0.75));
                     let iqr = q3 - q1;
                     let lo = vals.iter().copied().find(|x| *x >= q1 - 1.5 * iqr).unwrap_or(q1);
                     let hi = vals.iter().rev().copied().find(|x| *x <= q3 + 1.5 * iqr).unwrap_or(q3);
                     let x = (c + 1) as f64;
-                    let w = 0.32;
-                    let spec = matplot::LineSpec::new();
-                    self.figure_mut().push(SeriesKind::Line, vec![x - w, x + w, x + w, x - w, x - w], vec![q1, q1, q3, q3, q1], spec.clone());
-                    self.figure_mut().push(SeriesKind::Line, vec![x - w, x + w], vec![med, med], spec.clone());
-                    self.figure_mut().push(SeriesKind::Line, vec![x, x], vec![lo, q1], spec.clone());
-                    self.figure_mut().push(SeriesKind::Line, vec![x, x], vec![q3, hi], spec.clone());
-                    self.figure_mut().push(SeriesKind::Line, vec![x - w / 2.0, x + w / 2.0], vec![lo, lo], spec.clone());
-                    self.figure_mut().push(SeriesKind::Line, vec![x - w / 2.0, x + w / 2.0], vec![hi, hi], spec.clone());
+                    let w = 0.25;
+                    let fig = self.figure_mut();
+                    fig.push(SeriesKind::Line, vec![x, x], vec![q3, hi], dashed.clone());
+                    fig.push(SeriesKind::Line, vec![x, x], vec![lo, q1], dashed.clone());
+                    fig.push(SeriesKind::Line, vec![x - w / 2.0, x + w / 2.0], vec![hi, hi], black.clone());
+                    fig.push(SeriesKind::Line, vec![x - w / 2.0, x + w / 2.0], vec![lo, lo], black.clone());
+                    fig.push(SeriesKind::Line, vec![x - w, x + w, x + w, x - w, x - w], vec![q1, q1, q3, q3, q1], blue.clone());
+                    fig.push(SeriesKind::Line, vec![x - w, x + w], vec![med, med], red.clone());
                     let outliers: Vec<f64> = vals.iter().copied().filter(|x| *x < lo || *x > hi).collect();
                     if !outliers.is_empty() {
-                        let xs = vec![x; outliers.len()];
-                        self.figure_mut().push(SeriesKind::Scatter, xs, outliers, matplot::LineSpec::new());
+                        let mut sp = plus.clone();
+                        sp.dash = matplot::DashStyle::None;
+                        fig.push(SeriesKind::Line, vec![x; outliers.len()], outliers, sp);
                     }
                 }
-                self.figure_mut().xticks = Some((1..=cols).map(|i| i as f64).collect());
-                if let Some(labels) = labels {
-                    if !labels.is_empty() {
-                        self.figure_mut().xticklabels = Some(labels);
-                    }
+                let fig = self.figure_mut();
+                fig.xticks = Some((1..=n).map(|i| i as f64).collect());
+                fig.xlim = Some((0.5, n as f64 + 0.5));
+                if let Some(labels) = labels.filter(|l| !l.is_empty()) {
+                    fig.xticklabels = Some(labels);
                 }
                 Ok(None)
             }
@@ -13792,27 +13951,28 @@ impl Session {
             "prctile" | "quantile" => {
                 let m = v.first().ok_or_else(|| LangError::new(format!("{name} needs data"), 0))?.to_numeric()?;
                 let qs = v.get(1).ok_or_else(|| LangError::new(format!("{name} needs a percentage/quantile"), 0))?.to_numeric()?;
-                let mut xs: Vec<f64> = m.data().iter().copied().filter(|x| !x.is_nan()).collect();
-                xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                let n = xs.len();
-                let out: Vec<f64> = qs
-                    .data()
-                    .iter()
-                    .map(|&q| {
-                        // Quantile fraction q ∈ [0,1] (prctile takes 0-100).
-                        let q = if name == "prctile" { q / 100.0 } else { q };
-                        if n == 0 {
-                            return f64::NAN;
-                        }
-                        // Linear interpolation (type-7): h = 1 + (n-1)·q.
-                        let h = (1.0 + (n - 1) as f64 * q).clamp(1.0, n as f64);
-                        let lo = h.floor() as usize;
-                        let frac = h - lo as f64;
-                        let a = xs.get(lo - 1).copied().unwrap_or(f64::NAN);
-                        let b = xs.get(lo.min(n - 1)).copied().unwrap_or(a);
-                        a + frac * (b - a)
-                    })
-                    .collect();
+                // Quantile fractions in [0, 1] (prctile takes 0-100).
+                let scale = if name == "prctile" { 100.0 } else { 1.0 };
+                let fracs: Vec<f64> = qs.data().iter().map(|&q| q / scale).collect();
+                if fracs.iter().any(|q| !(0.0..=1.0).contains(q)) {
+                    let range = if name == "prctile" { "0 and 100" } else { "0 and 1" };
+                    return Err(LangError::new(format!("{name}: values must be between {range}"), 0));
+                }
+                let of = |vals: &mut Vec<f64>| -> Vec<f64> {
+                    vals.retain(|x| !x.is_nan());
+                    vals.sort_by(f64::total_cmp);
+                    fracs.iter().map(|&q| stats::quantile_sorted(vals, q)).collect()
+                };
+                if m.rows() > 1 && m.cols() > 1 {
+                    // A matrix works down each column: one row per quantile.
+                    let mut out = Vec::with_capacity(fracs.len() * m.cols());
+                    for c in 0..m.cols() {
+                        let mut col: Vec<f64> = (0..m.rows()).map(|r| m.get(r, c).unwrap_or(f64::NAN)).collect();
+                        out.extend(of(&mut col));
+                    }
+                    return Ok(vec![mat_or_num(Matrix::from_col_major(fracs.len(), m.cols(), out).map_err(lang)?)]);
+                }
+                let out = of(&mut m.data().to_vec());
                 Ok(vec![mat_or_num(Matrix::from_col_major(qs.rows(), qs.cols(), out).map_err(lang)?)])
             }
             "hist" | "histc" => {
@@ -16763,6 +16923,43 @@ fn apply_plot_prop(spec: &mut matplot::LineSpec, key: &str, val: &Value) -> Resu
     Ok(())
 }
 
+/// A number as a short label (`3`, `2.5`) — group names and tick text.
+fn num_key(x: f64) -> String {
+    if x.fract() == 0.0 && x.abs() < 1e15 {
+        format!("{}", x as i64)
+    } else {
+        format!("{x}")
+    }
+}
+
+/// True for the property names `patch`/`fill` take, so `fill(x, y,
+/// 'FaceAlpha', 0.5)` does not read `'FaceAlpha'` as a colour.
+fn is_patch_prop(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "facecolor" | "edgecolor" | "facealpha" | "linewidth" | "linestyle" | "displayname" | "marker" | "color" | "edgealpha"
+    )
+}
+
+/// An RGB triplet in [0, 1] as a colour.
+fn color_triplet(d: &[f64], who: &str) -> Result<Option<matplot::Rgb>, LangError> {
+    if d.len() != 3 || d.iter().any(|c| !(0.0..=1.0).contains(c)) {
+        return Err(LangError::new(format!("{who}: a colour needs three values between 0 and 1"), 0));
+    }
+    let b = |c: f64| (c * 255.0).round() as u8;
+    Ok(Some(matplot::Rgb(b(d[0]), b(d[1]), b(d[2]))))
+}
+
+/// A colour property value: a name, a letter or an RGB triplet; `'none'`
+/// gives `None`.
+fn color_value(val: &Value, who: &str) -> Result<Option<matplot::Rgb>, LangError> {
+    match val {
+        Value::Str(s) if s.trim().eq_ignore_ascii_case("none") => Ok(None),
+        Value::Str(s) => named_rgb(s).map(Some).ok_or_else(|| LangError::new(format!("{who}: unknown colour '{s}'"), 0)),
+        other => color_triplet(other.to_matrix()?.data(), who),
+    }
+}
+
 /// Colour names M-code accepts for a `color` property value.
 fn named_rgb(s: &str) -> Option<matplot::Rgb> {
     let t = s.trim().to_ascii_lowercase();
@@ -18014,6 +18211,7 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "text",
     "rectangle",
     "patch",
+    "fill",
     "daspect",
     "pie",
     "contour",
@@ -19794,6 +19992,98 @@ mod tests {
         s.run("bar([3 5 2 7]);").unwrap();
         let (x0, x1, _, _) = matplot::view_limits(&s.figures()[0]);
         assert!(x0 < 0.6 && x1 > 4.4, "{x0} {x1}");
+    }
+
+    #[test]
+    fn percentiles_follow_the_midpoint_rule_per_column() {
+        let mut s = Session::new();
+        // Sorted values sit at the (i - 0.5)/n quantiles.
+        s.run("a = prctile([1 2 3 4], [25 50 75]); b = quantile([4 1 3 2], 0.1); c = iqr([1 2 3 4]); d = prctile([1 4; 2 5; 3 6], 50);").unwrap();
+        assert_eq!(mat_of(&s, "a"), vec![1.5, 2.5, 3.5]);
+        assert_eq!(s.get("b"), Some(&Value::Num(1.0)));
+        assert_eq!(s.get("c"), Some(&Value::Num(2.0)));
+        // A matrix works down its columns.
+        assert_eq!(mat_of(&s, "d"), vec![2.0, 5.0]);
+        assert!(s.run("prctile([1 2 3], 120)").is_err());
+    }
+
+    #[test]
+    fn boxplot_draws_one_box_per_column_or_group_in_matlab_colours() {
+        let mut s = Session::new();
+        // A row vector is one box; 100 is an outlier.
+        s.run("clf; boxplot([1 2 3 4 5 6 7 8 100]);").unwrap();
+        let fig = &s.figures()[0];
+        assert_eq!(fig.xticks, Some(vec![1.0]));
+        let box_ = fig.series.iter().find(|p| p.x.len() == 5).map(|p| (p.y.clone(), p.spec.color));
+        // Quartiles 2.75 and 7.25 by the midpoint rule; blue edges.
+        assert_eq!(box_, Some((vec![2.75, 2.75, 7.25, 7.25, 2.75], Some(matplot::Rgb(0, 0, 255)))));
+        let out = fig.series.iter().find(|p| p.spec.marker == Some(matplot::Marker::Plus)).map(|p| (p.y.clone(), p.spec.color));
+        assert_eq!(out, Some((vec![100.0], Some(matplot::Rgb(255, 0, 0)))));
+        // A grouping variable gives one labelled box per group.
+        s.run("clf; boxplot([1 2 3 10 11 12], [2 2 2 1 1 1]);").unwrap();
+        let fig = &s.figures()[0];
+        assert_eq!(fig.xticklabels, Some(vec!["1".to_string(), "2".to_string()]));
+        let medians: Vec<f64> =
+            fig.series.iter().filter(|p| p.spec.color == Some(matplot::Rgb(255, 0, 0)) && p.x.len() == 2).map(|p| p.y[0]).collect();
+        assert_eq!(medians, vec![11.0, 2.0]);
+        s.run("clf; boxplot(magic(4), 'Labels', {'a','b','c','d'});").unwrap();
+        assert_eq!(s.figures()[0].xticks, Some(vec![1.0, 2.0, 3.0, 4.0]));
+        assert!(s.run("boxplot([1 2 3], [1 2])").is_err());
+    }
+
+    #[test]
+    fn quiver_scales_arrows_to_the_grid() {
+        let mut s = Session::new();
+        s.run("clf; [x, y] = meshgrid(0:0.5:1, 0:0.5:1); quiver(x, y, 10*ones(3), zeros(3));").unwrap();
+        let q = &s.figures()[0].series[0];
+        // Longest arrow reaches 0.9 of the 0.5 grid step.
+        assert!(q.vectors.iter().all(|v| (v.0 - 0.45).abs() < 1e-12 && v.1 == 0.0), "{:?}", q.vectors);
+        // A scale multiplies the fit; 0 turns scaling off.
+        s.run("clf; quiver(x, y, 10*ones(3), zeros(3), 2);").unwrap();
+        assert!((s.figures()[0].series[0].vectors[0].0 - 0.9).abs() < 1e-12);
+        s.run("clf; quiver(x, y, 10*ones(3), zeros(3), 0, 'r');").unwrap();
+        let q = &s.figures()[0].series[0];
+        assert_eq!(q.vectors[0].0, 10.0);
+        assert_eq!(q.spec.color, matplot::LineSpec::parse("r").color);
+        // U, V alone: positions are the column and row indices.
+        s.run("clf; quiver([1 2; 3 4], [0 0; 0 0], 'AutoScale', 'off');").unwrap();
+        let q = &s.figures()[0].series[0];
+        assert_eq!(q.x, vec![1.0, 1.0, 2.0, 2.0]);
+        assert_eq!(q.y, vec![1.0, 2.0, 1.0, 2.0]);
+        assert_eq!(q.vectors[1].0, 3.0);
+        assert!(s.run("quiver([1 2], [1 2 3])").is_err());
+    }
+
+    #[test]
+    fn patch_and_fill_draw_filled_polygons() {
+        let mut s = Session::new();
+        s.run("clf; patch([0 1 1], [0 0 1], 'r');").unwrap();
+        let svg = matplot::to_svg(&s.figures()[0]);
+        // A closed path filled red with the default black edge.
+        assert!(svg.contains("Z\" fill=\"#a2142f\" fill-opacity=\"1.000\" stroke=\"#000000\""), "{svg}");
+        // Matrix columns give one polygon each; properties style them.
+        s.run("clf; fill([0 2; 1 3; 1 3], [0 0; 0 0; 1 1], [0 0 1], 'FaceAlpha', 0.5, 'EdgeColor', 'none');").unwrap();
+        let fig = &s.figures()[0];
+        assert_eq!(fig.series.len(), 2);
+        assert!(fig.series.iter().all(|p| p.kind == matplot::SeriesKind::Patch && p.face.no_edge && p.face.alpha == Some(0.5)));
+        assert_eq!(fig.series[1].spec.color, Some(matplot::Rgb(0, 0, 255)));
+        s.run("clf; patch([0 1 1], [0 0 1], 'g', 'FaceColor', 'none');").unwrap();
+        assert!(s.figures()[0].series[0].face.no_face);
+        assert!(s.run("patch([0 1], [0 0 1], 'r')").is_err());
+        assert!(s.run("patch([0 1 1], [0 0 1], [2 0 0])").is_err());
+    }
+
+    #[test]
+    fn view_returns_azimuth_and_elevation() {
+        let mut s = Session::new();
+        s.run("surf(peaks(5)); view(30, 45); [az, el] = view; [a2, e2] = view();").unwrap();
+        assert_eq!(s.get("az"), Some(&Value::Num(30.0)));
+        assert_eq!(s.get("el"), Some(&Value::Num(45.0)));
+        assert_eq!(s.get("a2"), Some(&Value::Num(30.0)));
+        assert_eq!(s.get("e2"), Some(&Value::Num(45.0)));
+        // A variable on the right is not a call.
+        s.run("c = {1, 2};").unwrap();
+        assert!(s.run("[p, q] = c;").is_err());
     }
 
     #[test]
@@ -24668,8 +24958,8 @@ end",
         assert_eq!(scalar(&s, "p6"), 3.0);
 
         s.run("q = iqr([1 2 3 4]); qm = iqr([1 1; 2 2; 3 3; 4 4]);").unwrap();
-        assert!((scalar(&s, "q") - 1.5).abs() < 1e-12);
-        assert_eq!(vec(&s, "qm"), vec![1.5, 1.5]);
+        assert!((scalar(&s, "q") - 2.0).abs() < 1e-12);
+        assert_eq!(vec(&s, "qm"), vec![2.0, 2.0]);
 
         s.run("[R, P] = corrcoef([1;2;3], [2;4;6]); Rv = corrcoef([1 2 3]);").unwrap();
         assert_eq!(vec(&s, "R"), vec![1.0, 1.0, 1.0, 1.0]);

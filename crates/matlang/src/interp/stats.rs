@@ -126,20 +126,31 @@ fn sample_elem(m: &Matrix, i: usize) -> f64 {
     at(m, i)
 }
 
-fn quantile_sorted(sorted: &[f64], p: f64) -> f64 {
-    if sorted.is_empty() {
+/// The `p` quantile (0..1) of ascending data, as MATLAB's `prctile` and
+/// `quantile` document it: the `n` sorted values sit at the quantiles
+/// `(0.5/n, 1.5/n, …, (n-0.5)/n)`, quantiles between them interpolate
+/// linearly, and quantiles outside take the minimum or maximum.
+pub(super) fn quantile_sorted(sorted: &[f64], p: f64) -> f64 {
+    let n = sorted.len();
+    let (Some(&first), Some(&last)) = (sorted.first(), sorted.last()) else {
+        return f64::NAN;
+    };
+    if p.is_nan() {
         return f64::NAN;
     }
-    if sorted.len() == 1 {
-        return sorted.first().copied().unwrap_or(f64::NAN);
+    // 1-based position of `p` among the sorted values.
+    let h = n as f64 * p + 0.5;
+    if h <= 1.0 {
+        return first;
     }
-    let h = (sorted.len().saturating_sub(1)) as f64 * p;
+    if h >= n as f64 {
+        return last;
+    }
     let lo = h.floor() as usize;
-    let hi = h.ceil() as usize;
     let frac = h - lo as f64;
-    let a = sorted.get(lo).copied().unwrap_or(f64::NAN);
-    let b = sorted.get(hi).copied().unwrap_or(a);
-    a * (1.0 - frac) + b * frac
+    let a = sorted.get(lo - 1).copied().unwrap_or(first);
+    let b = sorted.get(lo).copied().unwrap_or(last);
+    a + frac * (b - a)
 }
 
 fn hcat(a: &Matrix, b: &Matrix) -> Result<Matrix, LangError> {
@@ -2497,9 +2508,10 @@ mod tests {
         assert!((stats::binom_cdf(3.0, 10.0, 0.5) - 0.171_875).abs() < 1e-12);
     }
 
+    // MATLAB's percentile rule: sorted values sit at the (i - 0.5)/n quantiles.
     #[test]
     fn iqr_quantiles() {
-        assert!((iqr_values(&[1.0, 2.0, 3.0, 4.0]) - 1.5).abs() < 1e-12);
-        assert!((iqr_values(&[1.0, 2.0, 3.0]) - 1.0).abs() < 1e-12);
+        assert!((iqr_values(&[1.0, 2.0, 3.0, 4.0]) - 2.0).abs() < 1e-12);
+        assert!((iqr_values(&[1.0, 2.0, 3.0]) - 1.5).abs() < 1e-12);
     }
 }

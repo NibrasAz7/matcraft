@@ -34,7 +34,23 @@ pub struct Series {
     pub vectors: Vec<(f64, f64, f64)>,
     /// `bar`/`barh` layout: grouping, stacking base and width.
     pub bar: BarLayout,
+    /// `patch`/`fill` face and edge styling.
+    pub face: FaceStyle,
     pub spec: LineSpec,
+}
+
+/// Face and edge of a `patch`/`fill` polygon. The face takes the series
+/// colour; MATLAB draws the edge black unless `EdgeColor` says otherwise.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FaceStyle {
+    /// `FaceColor 'none'`: outline only.
+    pub no_face: bool,
+    /// `EdgeColor 'none'`: no outline.
+    pub no_edge: bool,
+    /// `EdgeColor` (default black).
+    pub edge: Option<Rgb>,
+    /// `FaceAlpha` in [0, 1] (default opaque).
+    pub alpha: Option<f64>,
 }
 
 /// How a `bar`/`barh` series sits in its slot.
@@ -108,6 +124,9 @@ pub enum SeriesKind {
     /// `imshow`-class true-color image: `zshape` = (rows, cols), `rgba`
     /// carries row-major RGBA8 pixels.
     ImageRgb,
+    /// `patch`/`fill` — a closed polygon through the points, filled with
+    /// the series colour and styled by `face`.
+    Patch,
 }
 
 /// Dash pattern from a line spec like `'r--o'`.
@@ -803,6 +822,7 @@ impl Figure {
         self.series.push(Series {
             kind,
             bar: BarLayout::default(),
+            face: FaceStyle::default(),
             x,
             y,
             z: Vec::new(),
@@ -825,6 +845,7 @@ impl Figure {
         self.series.push(Series {
             kind: SeriesKind::Line3,
             bar: BarLayout::default(),
+            face: FaceStyle::default(),
             x,
             y,
             z,
@@ -860,6 +881,7 @@ impl Figure {
         self.series.push(Series {
             kind,
             bar: BarLayout::default(),
+            face: FaceStyle::default(),
             x,
             y,
             z,
@@ -889,6 +911,7 @@ impl Figure {
         self.series.push(Series {
             kind: SeriesKind::Dendrogram,
             bar: BarLayout::default(),
+            face: FaceStyle::default(),
             x,
             y,
             z,
@@ -911,6 +934,7 @@ impl Figure {
         self.series.push(Series {
             kind,
             bar: BarLayout::default(),
+            face: FaceStyle::default(),
             x,
             y,
             z,
@@ -932,6 +956,7 @@ impl Figure {
         self.series.push(Series {
             kind: SeriesKind::Venn,
             bar: BarLayout::default(),
+            face: FaceStyle::default(),
             x: vec![-1.2, 1.2],
             y: vec![-1.2, 1.2],
             z: counts,
@@ -954,6 +979,7 @@ impl Figure {
         self.series.push(Series {
             kind: SeriesKind::Graph,
             bar: BarLayout::default(),
+            face: FaceStyle::default(),
             x,
             y,
             z: adjacency,
@@ -975,6 +1001,7 @@ impl Figure {
         self.series.push(Series {
             kind: SeriesKind::Pie,
             bar: BarLayout::default(),
+            face: FaceStyle::default(),
             x: Vec::new(),
             y: values,
             z: Vec::new(),
@@ -999,6 +1026,7 @@ impl Figure {
         self.series.push(Series {
             kind: SeriesKind::Text,
             bar: BarLayout::default(),
+            face: FaceStyle::default(),
             x: vec![x],
             y: vec![y],
             z: Vec::new(),
@@ -1020,6 +1048,7 @@ impl Figure {
         self.series.push(Series {
             kind: SeriesKind::ImageRgb,
             bar: BarLayout::default(),
+            face: FaceStyle::default(),
             x,
             y,
             z: Vec::new(),
@@ -1700,8 +1729,24 @@ preserveAspectRatio=\"none\" href=\"data:image/png;base64,{}\"/>\n",
                     let len = (dx * dx + dy * dy).sqrt().max(1e-9);
                     let (ux, uy) = (dx / len, dy / len);
                     let (px, py) = (-uy, ux);
-                    let (ax, ay) = (x1 - 7.0 * ux, y1 - 7.0 * uy);
-                    o.push_str(&format!("<path d=\"M{:.2},{:.2}L{:.2},{:.2}M{:.2},{:.2}L{:.2},{:.2}M{:.2},{:.2}L{:.2},{:.2}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"1.2\"/>\n", x0,y0,x1,y1,ax+3.0*px,ay+3.0*py,x1,y1,ax-3.0*px,ay-3.0*py,x1,y1));
+                    // The head scales with the arrow (at most 7 px) so short
+                    // arrows stay arrows.
+                    let head = (0.3 * len).min(7.0);
+                    let (ax, ay) = (x1 - head * ux, y1 - head * uy);
+                    let hw = head * 3.0 / 7.0;
+                    o.push_str(&format!(
+                        "<path d=\"M{:.2},{:.2}L{:.2},{:.2}M{:.2},{:.2}L{:.2},{:.2}L{:.2},{:.2}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"1.2\"/>\n",
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        ax + hw * px,
+                        ay + hw * py,
+                        x1,
+                        y1,
+                        ax - hw * px,
+                        ay - hw * py
+                    ));
                 }
             }
             SeriesKind::Venn => {
@@ -1861,6 +1906,23 @@ preserveAspectRatio=\"none\" href=\"data:image/png;base64,{}\"/>\n",
                     o.push_str(&format!("<path d=\"{d}\" fill=\"none\" stroke=\"{col}\" stroke-width=\"1.2\"/>\n"));
                 }
             }
+            SeriesKind::Patch => {
+                let mut d = String::new();
+                for (x, y) in (0..n).filter_map(&pt) {
+                    d.push_str(&format!("{}{x:.2},{y:.2}", if d.is_empty() { 'M' } else { 'L' }));
+                }
+                if !d.is_empty() {
+                    d.push('Z');
+                    let fill = if s.face.no_face {
+                        "none".to_string()
+                    } else {
+                        let a = s.face.alpha.unwrap_or(1.0).clamp(0.0, 1.0);
+                        format!("{col}\" fill-opacity=\"{a:.3}")
+                    };
+                    let stroke = if s.face.no_edge { "none".to_string() } else { s.face.edge.unwrap_or(Rgb(0, 0, 0)).hex() };
+                    o.push_str(&format!("<path d=\"{d}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"1\" stroke-linejoin=\"round\"/>\n"));
+                }
+            }
             _ => {}
         }
         // The line itself — Line and Stairs both draw a polyline (stairs
@@ -1975,11 +2037,24 @@ fill=\"#ffffff\" fill-opacity=\"0.9\" stroke=\"#cccccc\"/>\n"
         for (i, name) in fig.legend.iter().take(rows).enumerate() {
             let y = ly + 14.0 + i as f64 * 18.0;
             let col = fig.series.get(i).and_then(|s| s.spec.color).unwrap_or(CYCLE[i % CYCLE.len()]).hex();
-            o.push_str(&format!(
-                "<line x1=\"{:.2}\" y1=\"{y:.2}\" x2=\"{:.2}\" y2=\"{y:.2}\" stroke=\"{col}\" stroke-width=\"2\"/>\n",
-                lx + 8.0,
-                lx + 34.0
-            ));
+            let filled = fig.series.get(i).filter(|s| matches!(s.kind, SeriesKind::Bar | SeriesKind::BarH | SeriesKind::Area | SeriesKind::Patch));
+            if let Some(s) = filled {
+                // Filled kinds show a swatch box, as MATLAB's legend does,
+                // with the patch's own face and edge.
+                let fill = if s.face.no_face { "none".to_string() } else { col.clone() };
+                let edge = if s.face.no_edge { "none".to_string() } else { s.face.edge.unwrap_or(Rgb(0, 0, 0)).hex() };
+                o.push_str(&format!(
+                    "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"26\" height=\"10\" fill=\"{fill}\" stroke=\"{edge}\" stroke-width=\"0.8\"/>\n",
+                    lx + 8.0,
+                    y - 5.0
+                ));
+            } else {
+                o.push_str(&format!(
+                    "<line x1=\"{:.2}\" y1=\"{y:.2}\" x2=\"{:.2}\" y2=\"{y:.2}\" stroke=\"{col}\" stroke-width=\"2\"/>\n",
+                    lx + 8.0,
+                    lx + 34.0
+                ));
+            }
             o.push_str(&format!("<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"11\">{}</text>\n", lx + 40.0, y + 4.0, esc(name)));
         }
     }

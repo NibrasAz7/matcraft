@@ -57,7 +57,7 @@ files or depend on the host platform use a descriptive output.
 - [image io](#image-io) — 4 functions
 - [workspace/env](#workspace-env) — 38 functions
 - [files/path](#files-path) — 21 functions
-- [plotting](#plotting) — 109 functions
+- [plotting](#plotting) — 110 functions
 
 ## construction
 
@@ -611,7 +611,7 @@ files or depend on the host platform use a descriptive output.
 | **`cdf`** <code>cdf(pd,x)</code> | CDF of a fitted distribution. | <code>pd = fitdist([1 2 3 4],'Normal'); r = cdf(pd,2.5);</code> | <code>[0.5]</code> |
 | **`icdf`** <code>icdf(pd,p)</code> | Inverse CDF of a fitted distribution. | <code>pd = fitdist([1 2 3 4],'Normal'); r = icdf(pd,0.5);</code> | <code>[2.5]</code> |
 | **`random`** <code>random(name,...)</code> | Random values from a named distribution. | <code>rng(1); pd = fitdist([1 2 3 4],'Normal'); r = random(pd,1,3);</code> | <code>[2.4684 2.2452 2.6153]</code> |
-| **`iqr`** <code>iqr(x)</code> | Interquartile range. | <code>r = iqr([1 2 3 4]);</code> | <code>[1.5]</code> |
+| **`iqr`** <code>iqr(x)</code> | Interquartile range. | <code>r = iqr([1 2 3 4]);</code> | <code>[2]</code> |
 | **`corrcoef`** <code>corrcoef(x,y)</code> | Correlation coefficients and p-values. | <code>[R,P] = corrcoef([1;2;3],[2;4;6]); r = R(1,2);</code> | <code>[1]</code> |
 | **`regress`** <code>regress(y,X)</code> | Multiple linear regression. | <code>r = regress([1;2;3],[ones(3,1) [1;2;3]]);</code> | <code>[8.8818e-16;1]</code> |
 | **`kmeans`** <code>kmeans(X,k,...)</code> | k-means clustering. | <code>rng(1); [idx,C] = kmeans([0 0;0.1 0;5 5;5.1 5],2); r = idx;</code> | <code>[2;2;1;1]</code> |
@@ -1177,6 +1177,7 @@ files or depend on the host platform use a descriptive output.
 | **`imshow`** <code>imshow(A)</code> | Display an image. | <code>clf; imshow(ones(2,2)); r = gcf;</code> | <code>[1]</code> |
 | **`text`** <code>text(x,y,str)</code> | Add a text label. | <code>clf; plot(1:2); text(1,1,'a'); r = 'text added';</code> | <code>text added</code> |
 | **`rectangle`** <code>rectangle('Position',[x y w h])</code> | Draw a rectangle. | <code>clf; rectangle('Position',[0 0 1 1]); r = 'rectangle added';</code> | <code>rectangle added</code> |
+| **`fill`** <code>fill(x,y,c)</code> | Draw filled polygons (one per column of a matrix). | <code>clf; fill([0 1 1],[0 0 1],'r'); r = 'fill added';</code> | <code>fill added</code> |
 | **`patch`** <code>patch(x,y,c)</code> | Draw a filled polygon. | <code>clf; patch([0 1 1],[0 0 1],'b'); r = 'patch added';</code> | <code>patch added</code> |
 | **`axes`** <code>axes([left bottom width height])</code> | Create or select axes. | <code>clf; r = axes;</code> | <code>[1]</code> |
 | **`boxplot`** <code>boxplot(x[,groups])</code> | Box-and-whisker plot. | <code>clf; boxplot([1 2 3 4]); r = gcf;</code> | <code>[1]</code> |
