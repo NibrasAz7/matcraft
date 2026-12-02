@@ -864,7 +864,7 @@ impl Figure {
     }
 
     /// Colour for the next series when no explicit spec colour was given.
-    fn next_color(&mut self) -> Rgb {
+    pub fn next_color(&mut self) -> Rgb {
         let c = match &self.palette {
             Some(p) if !p.is_empty() => p[self.drawn % p.len()],
             _ => CYCLE[self.drawn % CYCLE.len()],
@@ -2812,6 +2812,7 @@ fn draw_axes3d(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64,
     o.push_str(&format!("<g clip-path=\"url(#{clip_id})\">\n"));
     let (cl, ch) = caxis(fig);
     let cspan = (ch - cl).abs().max(f64::EPSILON);
+    let mut surfaces_done = false;
     for s in &fig.series {
         if !s.is_3d() {
             continue;
@@ -2899,30 +2900,44 @@ fn draw_axes3d(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64,
                 }
             }
             SeriesKind::Mesh | SeriesKind::Surf => {
-                let (rows, cols) = s.zshape;
-                let vtx = |r: usize, c: usize| -> Option<(f64, f64, f64)> {
-                    let i = c * rows + r;
+                // All surfaces paint together, far to near (painter's
+                // algorithm over every quad of every surface), where the
+                // first one sits in the series order: crossing planes and
+                // neighbouring bars then hide each other properly.
+                if surfaces_done {
+                    continue;
+                }
+                surfaces_done = true;
+                let vtx = |s: &Series, r: usize, c: usize| -> Option<(f64, f64, f64)> {
+                    let i = c * s.zshape.0 + r;
                     match (s.x.get(i), s.y.get(i), s.z.get(i)) {
                         (Some(&x), Some(&y), Some(&z)) if x.is_finite() && y.is_finite() && z.is_finite() => Some((x, y, z)),
                         _ => None,
                     }
                 };
-                let look = SurfaceLook::of(s, fig.shading);
-                // Quads painted far to near (painter's algorithm); a mesh
-                // gets white faces so the lines behind it stay hidden.
-                let mut quads: Vec<(f64, usize, usize)> = Vec::new();
-                for r in 0..rows.saturating_sub(1) {
-                    for c in 0..cols.saturating_sub(1) {
-                        let corners4 = [vtx(r, c), vtx(r + 1, c), vtx(r + 1, c + 1), vtx(r, c + 1)];
-                        if corners4.iter().all(Option::is_some) {
-                            let depth: f64 = corners4.iter().flatten().map(|v| prj(v.0, v.1, v.2).2).sum::<f64>() / 4.0;
-                            quads.push((depth, r, c));
+                let mut quads: Vec<(f64, usize, usize, usize)> = Vec::new();
+                for (si, s) in fig.series.iter().enumerate() {
+                    if !matches!(s.kind, SeriesKind::Mesh | SeriesKind::Surf) {
+                        continue;
+                    }
+                    let (rows, cols) = s.zshape;
+                    for r in 0..rows.saturating_sub(1) {
+                        for c in 0..cols.saturating_sub(1) {
+                            let corners4 = [vtx(s, r, c), vtx(s, r + 1, c), vtx(s, r + 1, c + 1), vtx(s, r, c + 1)];
+                            if corners4.iter().all(Option::is_some) {
+                                let depth: f64 = corners4.iter().flatten().map(|v| prj(v.0, v.1, v.2).2).sum::<f64>() / 4.0;
+                                quads.push((depth, si, r, c));
+                            }
                         }
                     }
                 }
+                // Stable: quads at equal depth keep their series order.
                 quads.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-                for (_, r, c) in quads {
-                    let vs = [vtx(r, c), vtx(r + 1, c), vtx(r + 1, c + 1), vtx(r, c + 1)];
+                let looks: Vec<SurfaceLook> = fig.series.iter().map(|s| SurfaceLook::of(s, fig.shading)).collect();
+                for (_, si, r, c) in quads {
+                    let s = &fig.series[si];
+                    let look = &looks[si];
+                    let vs = [vtx(s, r, c), vtx(s, r + 1, c), vtx(s, r + 1, c + 1), vtx(s, r, c + 1)];
                     let mut d = String::new();
                     for (k, v) in vs.iter().enumerate() {
                         if let Some(v) = v {
@@ -2931,7 +2946,7 @@ fn draw_axes3d(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64,
                         }
                     }
                     d.push('Z');
-                    let mc = quad_cval(s, rows, r, c);
+                    let mc = quad_cval(s, s.zshape.0, r, c);
                     let mut shade = 1.0;
                     if fig.lighting {
                         if let (Some(a), Some(b), Some(c)) = (vs[0], vs[1], vs[2]) {
@@ -3316,6 +3331,23 @@ mod tests {
         let s3 = LineSpec::parse("x");
         assert_eq!(s3.dash, DashStyle::None);
         assert_eq!(s3.marker, Some(Marker::Cross));
+    }
+
+    #[test]
+    fn surfaces_hide_each_other_across_series() {
+        // A plane above another, drawn first: the view is from above, so it
+        // must still paint last (on top).
+        let mut f = Figure::new();
+        let plane = |f: &mut Figure, z: f64, c: Rgb| {
+            f.push_grid(SeriesKind::Surf, vec![0.0, 1.0, 0.0, 1.0], vec![0.0, 0.0, 1.0, 1.0], vec![z; 4], 2, 2, Vec::new(), LineSpec::new());
+            f.series.last_mut().unwrap().colors = vec![c];
+        };
+        plane(&mut f, 1.0, Rgb(255, 0, 0));
+        plane(&mut f, 0.0, Rgb(0, 0, 255));
+        f.shading = Shading::Flat;
+        let svg = to_svg(&f);
+        let (top, bottom) = (svg.find("fill=\"#ff0000\"").unwrap(), svg.find("fill=\"#0000ff\"").unwrap());
+        assert!(bottom < top, "the upper plane must paint after the lower one");
     }
 
     #[test]

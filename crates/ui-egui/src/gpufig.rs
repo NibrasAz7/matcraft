@@ -520,6 +520,53 @@ mod tests {
     }
 
     #[test]
+    fn surface_looks_reach_the_3d_window() {
+        let quad = |kind: SeriesKind| {
+            let mut f = Figure::new();
+            f.push_grid(
+                kind,
+                vec![1.0, 2.0, 1.0, 2.0],
+                vec![1.0, 1.0, 2.0, 2.0],
+                vec![0.0, 1.0, 1.0, 0.0],
+                2,
+                2,
+                Vec::new(),
+                matplot::LineSpec::new(),
+            );
+            f
+        };
+        let colours = |g: &Geom| g.tris.iter().flat_map(|t| t.v.iter().map(|v| v.col)).collect::<Vec<_>>();
+        let white = [1.0, 1.0, 1.0, 1.0];
+        // A mesh: a coloured edge quad under a white inset face.
+        let g = build_geom(&quad(SeriesKind::Mesh));
+        assert_eq!(g.tris.len(), 4);
+        let c = colours(&g);
+        assert!(c[..6].iter().all(|v| *v != white) && c[6..].iter().all(|v| *v == white), "{c:?}");
+        // 'EdgeColor','none': one face, no edge quad.
+        let mut f = quad(SeriesKind::Surf);
+        f.series[0].face.no_edge = true;
+        assert_eq!(build_geom(&f).tris.len(), 2);
+        // 'FaceColor','none': grid lines only (4 edges + the 12-edge box).
+        let mut f = quad(SeriesKind::Surf);
+        f.series[0].face.no_face = true;
+        let g = build_geom(&f);
+        assert_eq!((g.tris.len(), g.lines.len()), (0, 2 * 4 + 24));
+        // A fixed face colour and colour data C.
+        let mut f = quad(SeriesKind::Surf);
+        f.shading = matplot::Shading::Flat;
+        f.series[0].colors = vec![matplot::Rgb(255, 0, 0)];
+        assert!(colours(&build_geom(&f)).iter().all(|v| *v == [1.0, 0.0, 0.0, 1.0]));
+        let mut f = quad(SeriesKind::Surf);
+        f.shading = matplot::Shading::Flat;
+        f.series[0].cdata = vec![5.0; 4];
+        f.push_grid(SeriesKind::Surf, vec![3.0, 4.0, 3.0, 4.0], vec![1.0, 1.0, 2.0, 2.0], vec![0.0; 4], 2, 2, Vec::new(), matplot::LineSpec::new());
+        f.series[1].cdata = vec![-5.0; 4];
+        let c = colours(&build_geom(&f));
+        // The two quads sit at opposite ends of the colormap.
+        assert_ne!(c[0], c[c.len() - 1]);
+    }
+
+    #[test]
     fn view_matrix_and_ndc_stay_finite() {
         let m = view_matrix(-37.5, 30.0, View3d::default(), 1.0);
         assert!(m.iter().flatten().all(|v| v.is_finite()));

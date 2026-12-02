@@ -2312,6 +2312,28 @@ mod tests {
     }
 
     #[test]
+    fn new_surface_options_orbit_in_the_3d_viewport() {
+        // Colour data, a mesh, edge and face options: the viewport still
+        // draws and orbits them.
+        let mut app = MatApp::with_options(MatAppOptions::default());
+        let _ = app.exec_command(
+            "eval.line",
+            json!({"code": "[X, Y] = meshgrid(1:8); mesh(X, Y, peaks(8)); hold on; surf(X, Y, peaks(8) + 9, X, 'EdgeColor', 'none'); surf(X, Y, peaks(8) - 9, 'FaceColor', 'none');"}),
+        );
+        let mut d = Drive3d { ctx: egui::Context::default(), t: 0.0 };
+        let p0 = egui::pos2(400.0, 300.0);
+        d.frame(&mut app, vec![egui::Event::PointerMoved(p0)]);
+        d.press(&mut app, egui::PointerButton::Primary, true, p0);
+        d.frame(&mut app, vec![egui::Event::PointerMoved(egui::pos2(460.0, 330.0))]);
+        d.press(&mut app, egui::PointerButton::Primary, false, egui::pos2(460.0, 330.0));
+        d.frame(&mut app, Vec::new());
+        assert_ne!(view_of(&app), (-37.5, 30.0));
+        let fig = &app.session.lang().figures()[0];
+        assert_eq!(fig.series.len(), 3);
+        assert!(!fig.series[1].cdata.is_empty() && fig.series[2].face.no_face);
+    }
+
+    #[test]
     fn scroll_zooms_the_3d_viewport() {
         let mut app = MatApp::with_options(MatAppOptions::default());
         let mut d = Drive3d::new(&mut app);
