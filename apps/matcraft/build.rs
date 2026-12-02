@@ -8,6 +8,16 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    // Studio runs the interpreter on the UI (main) thread, and the
+    // tree-walk interpreter uses large match frames. Windows reserves only
+    // 1 MiB for the main thread, so a plotting call or a recursive script
+    // could overflow it long before the interpreter's own call-depth guard.
+    // Reserve 64 MiB, the stack the CLI gives its worker thread.
+    match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
+        Ok("msvc") => println!("cargo:rustc-link-arg-bins=/STACK:67108864"),
+        Ok("gnu") => println!("cargo:rustc-link-arg-bins=-Wl,--stack,67108864"),
+        _ => {}
+    }
     let mut res = winresource::WindowsResource::new();
     if std::path::Path::new("../../assets/app-icon/matcraft.ico").exists() {
         res.set_icon("../../assets/app-icon/matcraft.ico");
