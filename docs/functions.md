@@ -835,7 +835,7 @@ files or depend on the host platform use a descriptive output.
 | **`imresize`** <code>imresize(A,scale&#124;size)</code> | Resize an image. | <code>r = size(imresize(ones(2,2),2));</code> | <code>[4 4]</code> |
 | **`imfilter`** <code>imfilter(A,h)</code> | Correlate an image with a filter. | <code>r = size(imfilter(ones(3,3),[1 1;1 1]));</code> | <code>[3 3]</code> |
 | **`medfilt2`** <code>medfilt2(A[,m,n])</code> | 2-D median filter. | <code>r = size(medfilt2(ones(3,3)));</code> | <code>[3 3]</code> |
-| **`edge`** <code>edge(A,method)</code> | Detect image edges. | <code>r = size(edge([0 0 0;1 1 1;0 0 0],'sobel'));</code> | <code>[3 3]</code> |
+| **`edge`** <code>edge(A,method)</code> | Detect image edges (Sobel, Prewitt and Roberts edges are thinned unless `'nothinning'` is given). | <code>r = size(edge([0 0 0;1 1 1;0 0 0],'sobel'));</code> | <code>[3 3]</code> |
 | **`bwlabel`** <code>bwlabel(BW[,conn])</code> | Label connected components. | <code>[L,n] = bwlabel([1 0;0 1]); r = n;</code> | <code>[1]</code> |
 | **`regionprops`** <code>regionprops(L,props)</code> | Measure connected components. | <code>r = regionprops([1 0;0 1],'Area');</code> | <code>struct with fields: Area</code> |
 | **`graythresh`** <code>graythresh(A)</code> | Otsu threshold. | <code>r = graythresh([0 0 1 1]);</code> | <code>[0.0039]</code> |
@@ -843,9 +843,9 @@ files or depend on the host platform use a descriptive output.
 | **`imdilate`** <code>imdilate(A,se)</code> | Morphological dilation. | <code>r = imdilate([0 1 0;0 0 0],[1 1;1 1]);</code> | <code>[0 1 1;0 1 1]</code> |
 | **`imerode`** <code>imerode(A,se)</code> | Morphological erosion. | <code>r = imerode([1 1 1;1 1 1],[1 1;1 1]);</code> | <code>[1 1 1;1 1 1]</code> |
 | **`imopen`** <code>imopen(A,se)</code> | Morphological opening. | <code>r = imopen([0 1 0;0 0 0],[1 1;1 1]);</code> | <code>[0 0 0;0 0 0]</code> |
-| **`imclose`** <code>imclose(A,se)</code> | Morphological closing. | <code>r = imclose([0 1 0;0 0 0],[1 1;1 1]);</code> | <code>[0 0 1;0 0 1]</code> |
+| **`imclose`** <code>imclose(A,se)</code> | Morphological closing. | <code>r = imclose([0 1 0;0 0 0],[1 1;1 1]);</code> | <code>[0 1 1;0 1 1]</code> |
 | **`imrotate`** <code>imrotate(A,angle)</code> | Rotate an image. | <code>r = size(imrotate(ones(2,2),90));</code> | <code>[2 2]</code> |
-| **`imcrop`** <code>imcrop(A,rect)</code> | Crop an image. | <code>r = size(imcrop(ones(4,4),[1 1 2 2]));</code> | <code>[2 2]</code> |
+| **`imcrop`** <code>imcrop(A,rect)</code> | Crop an image; the rectangle is in spatial coordinates, so it keeps width+1 by height+1 pixels. | <code>r = size(imcrop(ones(4,4),[1 1 2 2]));</code> | <code>[3 3]</code> |
 | **`strel`** <code>strel(shape,params)</code> | Create a morphological structuring element. | <code>r = strel('square',2);</code> | <code>[1 1;1 1]</code> |
 
 ## function handles

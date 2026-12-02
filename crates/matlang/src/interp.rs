@@ -6444,8 +6444,11 @@ impl Session {
             "cat" => {
                 let v = self.eval_args(args)?;
                 let dim = v.scalar_at(0)?.max(1.0) as usize;
-                if v.len() < 3 {
-                    return Err(LangError::new("cat needs a dim and at least two matrices", 0));
+                // `cat(dim)` is empty and `cat(dim, A)` is `A`.
+                match v.get(1..) {
+                    Some([]) | None => return Ok(Some(Value::Mat(Matrix::zeros(0, 0)))),
+                    Some([one]) => return Ok(Some(one.clone())),
+                    _ => {}
                 }
                 if v.iter().skip(1).all(|x| matches!(x, Value::Struct(_))) {
                     let mut acc = match v.get(1) {
@@ -14669,8 +14672,7 @@ impl Session {
                 if ch != 1 && ch != 3 {
                     return Err(LangError::new("imwrite: third dimension must be 1 or 3", 0));
                 }
-                let max = m.data().iter().copied().fold(0.0f64, f64::max);
-                let scale = if max <= 1.0 { 255.0 } else { 1.0 };
+                let scale = if image::byte_scaled(m.data()) { 1.0 } else { 255.0 };
                 let mut px = Vec::with_capacity(w * h * ch);
                 for r in 0..h {
                     for c in 0..w {
@@ -17852,11 +17854,10 @@ fn rgba_from_matrix(m: &Matrix, range: Option<(f64, f64)>) -> Result<(usize, usi
     let (lo, hi) = match range {
         Some(l) => l,
         None => {
-            let max = m.data().iter().copied().fold(0.0f64, f64::max);
-            if max <= 1.0 {
-                (0.0, 1.0)
-            } else {
+            if image::byte_scaled(m.data()) {
                 (0.0, 255.0)
+            } else {
+                (0.0, 1.0)
             }
         }
     };
@@ -20392,6 +20393,38 @@ mod tests {
         assert_eq!(f.series.len(), 1);
         assert_eq!(f.series[0].y, vec![1.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
         assert_eq!(f.series[0].bar.width, Some(1.0));
+    }
+
+    #[test]
+    fn image_labels_crops_edges_and_display_range() {
+        let mut s = Session::new();
+        // bwlabel numbers objects in column-scan order: the left blob first
+        // even though the right one starts on an earlier row.
+        s.run("B = zeros(6, 8); B(4:5, 2:3) = 1; B(1:2, 6:7) = 1; L = bwlabel(B); a = L(4, 2); b = L(1, 6);").unwrap();
+        assert_eq!((mat_of(&s, "a"), mat_of(&s, "b")), (vec![1.0], vec![2.0]));
+        // imcrop's rectangle is spatial: [20 20 40 30] keeps 31x41 pixels.
+        s.run("c = size(imcrop(zeros(60, 80), [20 20 40 30]));").unwrap();
+        assert_eq!(mat_of(&s, "c"), vec![31.0, 41.0]);
+        // Sobel edges are thinned to one pixel per step unless asked not to.
+        s.run("S = zeros(8); S(:, 5:8) = 1; e = edge(S, 'sobel'); f = edge(S, 'sobel', 'nothinning'); ne = sum(e(4, :)); nf = sum(f(4, :));")
+            .unwrap();
+        assert_eq!(mat_of(&s, "ne"), vec![1.0]);
+        assert_eq!(mat_of(&s, "nf"), vec![2.0]);
+        // A [0, 1] image that overshoots slightly (bicubic ringing) still
+        // displays on the [0, 1] scale, not as 8-bit data.
+        s.run("imshow(cat(3, [0 1.04; 0.5 0.2], [0 1; 0.5 0.2], [0 1; 0.5 0.2]));").unwrap();
+        let img = s.figures()[0].series.last().cloned().unwrap();
+        assert!(img.rgba.as_ref().and_then(|p| p.get(4..7)).is_some_and(|px| px.iter().all(|&v| v > 100)), "{:?}", img.rgba);
+        // cat with one array returns it; page slices are 2-D.
+        s.run("x = cat(3, [1 2]); P = ones(2, 2, 3); d = size(P(:, :, 2));").unwrap();
+        assert_eq!(mat_of(&s, "x"), vec![1.0, 2.0]);
+        assert_eq!(mat_of(&s, "d"), vec![2.0, 2.0]);
+        // Dilation reflects the structuring element and erosion does not,
+        // both about its centre, so closing never loses a pixel.
+        s.run("cl = imclose([0 1 0; 0 0 0], ones(2)); dl = imdilate([0 0 0; 0 1 0; 0 0 0], [1 1 0]); er = imerode([0 1 1 0], [1 1 0]);").unwrap();
+        assert_eq!(mat_of(&s, "cl"), vec![0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(mat_of(&s, "dl"), vec![0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(mat_of(&s, "er"), vec![0.0, 0.0, 1.0, 0.0]);
     }
 
     #[test]
@@ -23082,10 +23115,10 @@ legend('sig'); grid on; saveas('{f}')"
         assert_eq!(s.get("v"), Some(&Value::Num(432.0)));
         assert_eq!(s.get("w"), Some(&Value::Num(432.0)));
         assert_eq!(s.get("p"), Some(&Value::Num(132.0)));
-        // Page selection x(:,:,k) keeps [r c 1] dims (stored-dims rule).
+        // Page selection x(:,:,k) is 2-D: trailing singleton dims drop.
         s.run("pg = x(:,:,2);").unwrap();
         let pg = get_mat(&s, "pg");
-        assert_eq!(pg.dims(), &[2, 3, 1]);
+        assert_eq!(pg.dims(), &[2, 3]);
         assert_eq!(pg.get(0, 0), Some(211.0));
         assert_eq!(pg.get(1, 2), Some(232.0));
         // Colon in the first dims collapses to a flat column.
@@ -23110,10 +23143,10 @@ legend('sig'); grid on; saveas('{f}')"
     #[test]
     fn nd_index_write_and_growth() {
         let mut s = Session::new();
-        // Scalar write extends a 2-D matrix into 3-D (singleton pad).
+        // A write with a trailing subscript of 1 keeps a matrix 2-D.
         s.run("A = [1 2; 3 4]; A(1,1,1) = 9;").unwrap();
         let m = get_mat(&s, "A");
-        assert_eq!(m.dims(), &[2, 2, 1]);
+        assert_eq!(m.dims(), &[2, 2]);
         assert_eq!(m.get_nd(&[0, 0, 0]), Some(9.0));
         assert_eq!(m.get_nd(&[1, 1, 0]), Some(4.0));
         // Writing past a dim grows it, zero-padding.
@@ -23224,13 +23257,13 @@ legend('sig'); grid on; saveas('{f}')"
         assert_eq!(s2.dims(), &[2, 1, 4]);
         assert_eq!(s2.get_nd(&[1, 0, 0]), Some(3.0));
         let s3 = get_mat(&s, "s3");
-        assert_eq!(s3.dims(), &[2, 3, 1]);
+        assert_eq!(s3.dims(), &[2, 3]);
         assert_eq!(s3.get_nd(&[0, 2, 0]), Some(4.0));
         assert_eq!(s.get("sa"), Some(&Value::Num(24.0)));
         // mean/prod/min/max follow the same shape rule.
         s.run("mm = mean(x,3); mx = max(x,[],1); pd = prod(2*ones(1,2,2),2);").unwrap();
         let mm = get_mat(&s, "mm");
-        assert_eq!(mm.dims(), &[2, 3, 1]);
+        assert_eq!(mm.dims(), &[2, 3]);
         assert_eq!(mm.get_nd(&[0, 0, 0]), Some(1.0));
         let mx = get_mat(&s, "mx");
         assert_eq!(mx.dims(), &[1, 3, 4]);
@@ -26650,11 +26683,11 @@ end",
         assert_eq!(s.get("Sd").unwrap().dims(), (3, 3));
         assert_eq!(vec(&s, "Sd").iter().filter(|v| **v == 1.0).count(), 5);
 
-        // 90-degree rotation matches rot90, and crop uses 1-based pixel coordinates.
+        // 90-degree rotation matches rot90, and crop takes a spatial rectangle (width + 1 by height + 1 pixels).
         s.run("R = imrotate([1 2 3; 4 5 6], 90, 'nearest', 'loose'); Cr = imcrop([1 2 3 4; 5 6 7 8; 9 10 11 12; 13 14 15 16], [2 2 2 2]);").unwrap();
         assert_eq!(s.get("R").unwrap().dims(), (3, 2));
         assert_eq!(vec(&s, "R"), vec![3.0, 2.0, 1.0, 6.0, 5.0, 4.0]);
-        assert_eq!(vec(&s, "Cr"), vec![6.0, 10.0, 7.0, 11.0]);
+        assert_eq!(vec(&s, "Cr"), vec![6.0, 10.0, 14.0, 7.0, 11.0, 15.0, 8.0, 12.0, 16.0]);
 
         // Colour morphology keeps the third dimension.
         s.run("A = zeros(3,3,3); A(:,:,1) = 1; A(:,:,2) = 0.5; Dr = imdilate(A, strel('square',3)); Rt = imrotate(A, 45, 'nearest');").unwrap();

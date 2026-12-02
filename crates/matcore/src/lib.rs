@@ -82,6 +82,15 @@ fn dim_product(dims: &[usize]) -> usize {
     dims.iter().fold(1usize, |acc, &d| acc.saturating_mul(d))
 }
 
+/// Drop trailing extent-1 dims past the second: M-code arrays never end in
+/// a singleton dim (`A(:,:,1)` is 2-D, `size(zeros(2,2,1))` is `[2 2]`).
+fn trim_dims(mut dims: Vec<usize>) -> Vec<usize> {
+    while dims.len() > 2 && dims.last() == Some(&1) {
+        dims.pop();
+    }
+    dims
+}
+
 impl Matrix {
     /// Zero matrix.
     pub fn zeros(rows: usize, cols: usize) -> Self {
@@ -90,7 +99,7 @@ impl Matrix {
 
     /// Zero N-D array (`dims` must have at least two entries).
     pub fn zeros_nd(dims: &[usize]) -> Self {
-        let dims = if dims.len() >= 2 { dims.to_vec() } else { vec![0, 0] };
+        let dims = if dims.len() >= 2 { trim_dims(dims.to_vec()) } else { vec![0, 0] };
         Matrix { data: vec![0.0; dim_product(&dims)], dims }
     }
 
@@ -101,7 +110,7 @@ impl Matrix {
 
     /// N-D array of ones (`dims` must have at least two entries).
     pub fn ones_nd(dims: &[usize]) -> Self {
-        let dims = if dims.len() >= 2 { dims.to_vec() } else { vec![0, 0] };
+        let dims = if dims.len() >= 2 { trim_dims(dims.to_vec()) } else { vec![0, 0] };
         Matrix { data: vec![1.0; dim_product(&dims)], dims }
     }
 
@@ -132,7 +141,7 @@ impl Matrix {
         if data.len() != dim_product(dims) {
             return Err(MatError::BadData { len: data.len(), expected: dim_product(dims) });
         }
-        Ok(Matrix { dims: dims.to_vec(), data })
+        Ok(Matrix { dims: trim_dims(dims.to_vec()), data })
     }
 
     /// Build from row-major storage (the natural way to write literals).
@@ -223,9 +232,10 @@ impl Matrix {
     }
 
     /// Column-major offset of 0-based subscripts, or `None` when any
-    /// subscript is out of bounds or `subs` has too many entries.
+    /// subscript is out of bounds. Subscripts past the stored dims must be
+    /// 0 (`A(r, c, 1)` on a matrix, as in M-code).
     pub fn offset(&self, subs: &[usize]) -> Option<usize> {
-        if subs.len() > self.dims.len() {
+        if subs.iter().skip(self.dims.len()).any(|&s| s != 0) {
             return None;
         }
         let mut off = 0usize;
@@ -313,7 +323,7 @@ impl Matrix {
         }
         let dims = if other.dims.len() > self.dims.len() { other.dims.clone() } else { self.dims.clone() };
         let data = self.data.iter().zip(other.data.iter()).map(|(&a, &b)| f(a, b)).collect();
-        Ok(Matrix { dims, data })
+        Ok(Matrix { dims: trim_dims(dims), data })
     }
 
     /// Elementwise operation with MATLAB implicit expansion: equal shapes,
@@ -619,7 +629,7 @@ impl Matrix {
         if dim_product(dims) != self.data.len() {
             return Err(MatError::BadData { len: self.data.len(), expected: dim_product(dims) });
         }
-        Ok(Matrix { dims: dims.to_vec(), data: self.data.clone() })
+        Ok(Matrix { dims: trim_dims(dims.to_vec()), data: self.data.clone() })
     }
 
     /// Drop every extent-1 dim, keeping at least two — `squeeze`.
@@ -647,6 +657,7 @@ impl Matrix {
         for (i, d) in new_dims.iter_mut().enumerate() {
             *d = self.dims.get(i).copied().unwrap_or(1).max(want.get(i).copied().unwrap_or(1));
         }
+        let new_dims = trim_dims(new_dims);
         if new_dims == self.dims {
             return;
         }
@@ -720,7 +731,7 @@ impl Matrix {
         };
         copy(a, 0, &mut out);
         copy(b, a.dims.get(dim).copied().unwrap_or(1), &mut out);
-        Ok(Matrix { dims: rd, data: out })
+        Ok(Matrix { dims: trim_dims(rd), data: out })
     }
 
     /// Horizontal concatenation `[a b]` — `cat` along dim 2.
@@ -846,10 +857,10 @@ mod tests {
 
     #[test]
     fn nd_grow_extends_dims() {
-        // x(1,1,1) = 5 growth: appending an extent-1 dim keeps storage.
+        // x(1,1,1) = 5 growth: a trailing extent-1 dim is dropped, as in M-code.
         let mut m = Matrix::scalar(5.0);
         m.grow_nd(&[1, 1, 1]);
-        assert_eq!(m.dims(), &[1, 1, 1]);
+        assert_eq!(m.dims(), &[1, 1]);
         assert_eq!(m.get_nd(&[0, 0, 0]), Some(5.0));
         // Growing a real dim pads zeros and preserves old elements.
         let mut m = Matrix::zeros(2, 2);
@@ -888,7 +899,7 @@ mod tests {
         // Implicit trailing singleton dims are shape-compatible:
         // [2 2] ≡ [2 2 1], but not [2 2 2].
         let page = Matrix::ones_nd(&[2, 2, 1]);
-        assert_eq!(page.elemwise(&Matrix::ones(2, 2), |x, y| x * y).unwrap().dims(), &[2, 2, 1]);
+        assert_eq!(page.elemwise(&Matrix::ones(2, 2), |x, y| x * y).unwrap().dims(), &[2, 2]);
         // Mismatched N-D shapes error.
         assert!(a.elemwise(&Matrix::ones_nd(&[2, 2, 3]), |x, y| x + y).is_err());
         assert!(a.elemwise(&Matrix::ones(2, 2), |x, y| x + y).is_err());
