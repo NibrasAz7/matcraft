@@ -1117,6 +1117,9 @@ impl MatApp {
             let mut marker: Option<egui::Pos2> = None;
             if let Some(fig) = self.session.lang().figures().get(idx) {
                 let mut best = f32::INFINITY;
+                // Right-axis (`yyaxis right`) values sit on the left axis
+                // scale through the same mapping the renderer uses.
+                let right = matplot::right_limits(fig).filter(|r| r.1 > r.0);
                 for s in &fig.series {
                     if !matches!(
                         s.kind,
@@ -1132,12 +1135,16 @@ impl MatApp {
                     if s.x.len() > 100_000 {
                         continue;
                     }
+                    let on_right = right.filter(|_| s.right);
                     for (px, py) in s.x.iter().zip(s.y.iter()) {
-                        let (txv, tyv) = (if xlog { px.log10() } else { *px }, if ylog { py.log10() } else { *py });
+                        let (txv, tyv) = (if xlog { px.log10() } else { *px }, if ylog && on_right.is_none() { py.log10() } else { *py });
                         if !txv.is_finite() || !tyv.is_finite() {
                             continue;
                         }
-                        let pos = to_px(txv, tyv);
+                        let pos = match on_right {
+                            Some((r0, r1)) => to_px(txv, y0 + (tyv - r0) / (r1 - r0) * span_y),
+                            None => to_px(txv, tyv),
+                        };
                         let d = hp.distance(pos);
                         if d < best {
                             best = d;
@@ -1173,13 +1180,25 @@ impl MatApp {
                 // `xlim([hi lo])` is how the interp stores XDir='reverse'.
                 let (la, lb) = if xrev { (b, a) } else { (a, b) };
                 let (lc, ld) = if yrev { (d, c) } else { (c, d) };
-                let code = format!(
+                let mut code = format!(
                     "xlim([{:.6e} {:.6e}]); ylim([{:.6e} {:.6e}])",
                     to_data(la, xlog),
                     to_data(lb, xlog),
                     to_data(lc, ylog),
                     to_data(ld, ylog)
                 );
+                // Two y axes move together: the right axis takes the same
+                // pan and zoom as the left one.
+                let yy = self.session.lang().figures().get(idx).and_then(|f| Some((f.yy.as_ref()?.right_active, matplot::right_limits(f)?)));
+                if let Some((right_active, (r0, r1))) = yy {
+                    let k = (r1 - r0) / span_y;
+                    code = format!(
+                        "yyaxis left; {code}; yyaxis right; ylim([{:.6e} {:.6e}]); yyaxis {}",
+                        r0 + (c - y0) * k,
+                        r0 + (d - y0) * k,
+                        if right_active { "right" } else { "left" }
+                    );
+                }
                 let _ = self.exec_command("eval.line", json!({"code": code}));
             }
         }
@@ -2203,8 +2222,17 @@ mod tests {
     /// Right-drag a box zoom over `plot(0:10, (0:10).^2)` from (300, 250)
     /// through `path` and release; returns the new `[xlim ylim]`.
     fn box_zoom(path: &[egui::Pos2]) -> Vec<f64> {
+        let app = box_zoom_on("plot(0:10, (0:10).^2)", path);
+        let fig = &app.session.lang().figures()[0];
+        let [x, y, _] = matplot::axis_limits(fig);
+        vec![x.0, x.1, y.0, y.1]
+    }
+
+    /// Run `code`, then right-drag a box zoom from (300, 250) through
+    /// `path` over its figure and release.
+    fn box_zoom_on(code: &str, path: &[egui::Pos2]) -> MatApp {
         let mut app = MatApp::with_options(MatAppOptions::default());
-        let _ = app.exec_command("eval.line", json!({"code": "plot(0:10, (0:10).^2)"}));
+        let _ = app.exec_command("eval.line", json!({"code": code}));
         let ctx = egui::Context::default();
         let mut t = 0.0;
         let mut frame = |app: &mut MatApp, events: Vec<egui::Event>| {
@@ -2245,9 +2273,20 @@ mod tests {
         let end = path.last().copied().unwrap_or(p0);
         frame(&mut app, vec![button(end, false)]);
         frame(&mut app, Vec::new());
+        app
+    }
+
+    #[test]
+    fn box_zoom_moves_both_y_axes_together() {
+        let app = box_zoom_on("plot(0:10, 0:10); yyaxis right; plot(0:10, 100:-10:0); yyaxis left;", &[egui::pos2(500.0, 400.0)]);
         let fig = &app.session.lang().figures()[0];
-        let [x, y, _] = matplot::axis_limits(fig);
-        vec![x.0, x.1, y.0, y.1]
+        let (l, r) = (matplot::axis_limits(fig)[1], matplot::right_limits(fig).unwrap());
+        // Same fractions of the old ranges ([-0.4 10.4] and [-4 104]).
+        let (fl, fr) = ((l.0 + 0.4) / 10.8, (r.0 + 4.0) / 108.0);
+        assert!((fl - fr).abs() < 1e-6 && l.1 - l.0 < 10.0, "{l:?} {r:?}");
+        assert!(((l.1 + 0.4) / 10.8 - (r.1 + 4.0) / 108.0).abs() < 1e-6, "{l:?} {r:?}");
+        // The side that was current stays current.
+        assert_eq!(fig.yy.as_ref().map(|y| y.right_active), Some(false));
     }
 
     #[test]

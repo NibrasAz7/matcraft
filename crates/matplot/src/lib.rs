@@ -5,10 +5,25 @@
 //! windowing — the interactive wgpu viewer lands later and consumes the
 //! same model.
 
+/// The right-hand y axis of `yyaxis`. Series with `right` set are drawn
+/// against it; everything else uses the left axis.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct YyAxes {
+    /// `yyaxis right` is current: new series, `ylim` and `ylabel` go to
+    /// the right axis.
+    pub right_active: bool,
+    /// Explicit right-axis limits; automatic when `None`.
+    pub ylim_right: Option<(f64, f64)>,
+    /// Right-axis name.
+    pub ylabel_right: Option<String>,
+}
+
 /// One plotted data set.
 #[derive(Debug, Clone)]
 pub struct Series {
     pub kind: SeriesKind,
+    /// Drawn against the right-hand y axis (`yyaxis right`).
+    pub right: bool,
     /// Point x-coords — or column coordinates for grid kinds (len `zshape.1`).
     pub x: Vec<f64>,
     /// Point y-coords — or row coordinates for grid kinds (len `zshape.0`).
@@ -332,6 +347,8 @@ pub struct Axes {
     /// Polar axes (`polarplot`, `compass`): `(outer radius, ring step)` of
     /// the circular grid drawn under the data.
     pub polar: Option<(f64, f64)>,
+    /// `yyaxis`: a second y axis on the right.
+    pub yy: Option<YyAxes>,
     /// `axis equal`/`axis image` (and `imshow`): one data unit is as long on
     /// x as on y — the axes box shrinks to the data's aspect ratio.
     pub equal_aspect: bool,
@@ -379,6 +396,7 @@ impl Axes {
         f.shading = self.shading;
         f.axis_off = self.axis_off;
         f.polar = self.polar;
+        f.yy = self.yy.clone();
         f.equal_aspect = self.equal_aspect;
         f.yrev = self.yrev;
         f.xrev = self.xrev;
@@ -420,6 +438,7 @@ impl Default for Axes {
             shading: Shading::Faceted,
             axis_off: false,
             polar: None,
+            yy: None,
             equal_aspect: false,
             yrev: false,
             xrev: false,
@@ -493,6 +512,8 @@ pub struct Figure {
     /// Polar axes (`polarplot`, `compass`): `(outer radius, ring step)` of
     /// the circular grid drawn under the data.
     pub polar: Option<(f64, f64)>,
+    /// `yyaxis`: a second y axis on the right.
+    pub yy: Option<YyAxes>,
     /// `axis equal`/`axis image` (and `imshow`): one data unit is as long on
     /// x as on y — the axes box shrinks to the data's aspect ratio.
     pub equal_aspect: bool,
@@ -676,6 +697,7 @@ impl Figure {
             shading: Shading::Faceted,
             axis_off: false,
             polar: None,
+            yy: None,
             equal_aspect: false,
             yrev: false,
             xrev: false,
@@ -704,6 +726,18 @@ impl Figure {
     /// figure-level choices (`hold`, `subplot`, `colormap`, `box`)
     /// survive, matching how a fresh axes behaves.
     pub fn reset_axes(&mut self) {
+        // Two y axes: only the current side's series and limits go.
+        if let Some(yy) = self.yy.as_mut() {
+            let right = yy.right_active;
+            if right {
+                yy.ylim_right = None;
+            } else {
+                self.ylim = None;
+            }
+            self.series.retain(|s| s.right != right);
+            self.xlim = None;
+            return;
+        }
         let (hold, sub, cmap, boxed) = (self.hold, self.sub.clone(), self.cmap.clone(), self.boxed);
         *self = Figure::new();
         self.hold = hold;
@@ -736,6 +770,7 @@ impl Figure {
             shading: self.shading,
             axis_off: self.axis_off,
             polar: self.polar,
+            yy: self.yy.clone(),
             equal_aspect: self.equal_aspect,
             yrev: self.yrev,
             xrev: self.xrev,
@@ -863,8 +898,29 @@ impl Figure {
             || self.palette.is_some()
     }
 
+    /// Add a series to the current y axis (the right one after
+    /// `yyaxis right`).
+    fn add_series(&mut self, mut s: Series) {
+        if let Some(y) = &self.yy {
+            s.right = y.right_active;
+            // Lines on one side share its colour, so they take turns at
+            // line styles instead: solid, dashed, dotted, dash-dot.
+            let side = if s.right { CYCLE[1] } else { CYCLE[0] };
+            if s.kind == SeriesKind::Line && s.spec.dash == DashStyle::Solid && s.spec.color == Some(side) {
+                let k = self.series.iter().filter(|o| o.right == s.right && o.kind == SeriesKind::Line && o.spec.color == Some(side)).count();
+                s.spec.dash = [DashStyle::Solid, DashStyle::Dashed, DashStyle::Dotted, DashStyle::DashDot][k % 4];
+            }
+        }
+        self.series.push(s);
+    }
+
     /// Colour for the next series when no explicit spec colour was given.
+    /// With two y axes each side has one colour: the first and second of
+    /// the colour order.
     pub fn next_color(&mut self) -> Rgb {
+        if let Some(y) = &self.yy {
+            return if y.right_active { CYCLE[1] } else { CYCLE[0] };
+        }
         let c = match &self.palette {
             Some(p) if !p.is_empty() => p[self.drawn % p.len()],
             _ => CYCLE[self.drawn % CYCLE.len()],
@@ -888,7 +944,8 @@ impl Figure {
         if matches!(kind, SeriesKind::Scatter | SeriesKind::Stem | SeriesKind::Bar | SeriesKind::BarH) && spec.dash == DashStyle::Solid {
             spec.dash = DashStyle::None;
         }
-        self.series.push(Series {
+        self.add_series(Series {
+            right: false,
             kind,
             bar: BarLayout::default(),
             face: FaceStyle::default(),
@@ -913,7 +970,8 @@ impl Figure {
         if spec.color.is_none() {
             spec.color = Some(self.next_color());
         }
-        self.series.push(Series {
+        self.add_series(Series {
+            right: false,
             kind: SeriesKind::Line3,
             bar: BarLayout::default(),
             face: FaceStyle::default(),
@@ -951,7 +1009,8 @@ impl Figure {
         if spec.color.is_none() {
             spec.color = Some(self.next_color());
         }
-        self.series.push(Series {
+        self.add_series(Series {
+            right: false,
             kind,
             bar: BarLayout::default(),
             face: FaceStyle::default(),
@@ -984,7 +1043,8 @@ impl Figure {
         for r in 0..rows {
             y.push(z.get(r.saturating_mul(3).saturating_add(2)).copied().unwrap_or(0.0));
         }
-        self.series.push(Series {
+        self.add_series(Series {
+            right: false,
             kind: SeriesKind::Dendrogram,
             bar: BarLayout::default(),
             face: FaceStyle::default(),
@@ -1009,7 +1069,8 @@ impl Figure {
         if spec.color.is_none() {
             spec.color = Some(self.next_color());
         }
-        self.series.push(Series {
+        self.add_series(Series {
+            right: false,
             kind,
             bar: BarLayout::default(),
             face: FaceStyle::default(),
@@ -1033,7 +1094,8 @@ impl Figure {
     pub fn push_venn(&mut self, labels: Vec<String>, counts: Vec<f64>, colors: Vec<Rgb>) {
         let mut spec = LineSpec::new();
         spec.color = Some(CYCLE[0]);
-        self.series.push(Series {
+        self.add_series(Series {
+            right: false,
             kind: SeriesKind::Venn,
             bar: BarLayout::default(),
             face: FaceStyle::default(),
@@ -1059,7 +1121,8 @@ impl Figure {
         let n = x.len();
         let mut spec = LineSpec::new();
         spec.color = Some(CYCLE[0]);
-        self.series.push(Series {
+        self.add_series(Series {
+            right: false,
             kind: SeriesKind::Graph,
             bar: BarLayout::default(),
             face: FaceStyle::default(),
@@ -1083,7 +1146,8 @@ impl Figure {
     pub fn push_pie(&mut self, values: Vec<f64>, labels: Vec<String>) {
         let mut spec = LineSpec::new();
         spec.color = Some(self.next_color());
-        self.series.push(Series {
+        self.add_series(Series {
+            right: false,
             kind: SeriesKind::Pie,
             bar: BarLayout::default(),
             face: FaceStyle::default(),
@@ -1110,7 +1174,8 @@ impl Figure {
         if spec.color.is_none() {
             spec.color = Some(Rgb(0x00, 0x00, 0x00));
         }
-        self.series.push(Series {
+        self.add_series(Series {
+            right: false,
             kind: SeriesKind::Text,
             bar: BarLayout::default(),
             face: FaceStyle::default(),
@@ -1134,7 +1199,8 @@ impl Figure {
     /// `rows`×`cols` pixel grid; `x`/`y` hold the column/row cell-centre
     /// coordinates (same convention as `Image`).
     pub fn push_rgba(&mut self, x: Vec<f64>, y: Vec<f64>, rows: usize, cols: usize, rgba: Vec<u8>) {
-        self.series.push(Series {
+        self.add_series(Series {
+            right: false,
             kind: SeriesKind::ImageRgb,
             bar: BarLayout::default(),
             face: FaceStyle::default(),
@@ -1187,7 +1253,23 @@ pub fn svg_size() -> (f64, f64) {
 /// A colorbar narrows it, exactly as `to_svg` draws it.
 pub fn axes_rect(fig: &Figure) -> (f64, f64, f64, f64) {
     let (ax, ay, aw, ah) = axes();
-    fit_axes(fig, ax, ay, aw - colorbar_room(fig), ah)
+    fit_axes(fig, ax, ay, aw - colorbar_room(fig) - yy_room(fig), ah)
+}
+
+/// Width the right-hand y axis's ticks and name take from the axes.
+fn yy_room(fig: &Figure) -> f64 {
+    if fig.yy.is_some() && !fig.axis_off {
+        56.0
+    } else {
+        0.0
+    }
+}
+
+/// The right-hand y axis limits of a `yyaxis` axes: explicit, or the
+/// padded extent of its series.
+pub fn right_limits(fig: &Figure) -> Option<(f64, f64)> {
+    fig.yy.as_ref()?;
+    Some(view2d_sides(fig).1)
 }
 
 /// The 2-D axes box inside `(ax, ay, aw, ah)`: the whole rectangle, or
@@ -1273,14 +1355,23 @@ pub fn view_limits(fig: &Figure) -> (f64, f64, f64, f64) {
 /// extent (image cells padded a half-step, error bars, zero-baseline
 /// anchors) resolved through [`limits`], in transformed space.
 fn view2d(fig: &Figure) -> (f64, f64, f64, f64) {
+    view2d_sides(fig).0
+}
+
+/// [`view2d`], plus the right-hand y axis limits (linear) when the axes has
+/// two y axes: right-axis series count toward x but not the left y range.
+fn view2d_sides(fig: &Figure) -> ((f64, f64, f64, f64), (f64, f64)) {
     let tx = |v: f64| if fig.xlog { v.log10() } else { v };
     let ty = |v: f64| if fig.ylog { v.log10() } else { v };
 
     let mut xmin = f64::INFINITY;
     let mut xmax = f64::NEG_INFINITY;
-    let mut ymin = f64::INFINITY;
-    let mut ymax = f64::NEG_INFINITY;
+    let mut lymin = f64::INFINITY;
+    let mut lymax = f64::NEG_INFINITY;
+    let (mut rymin, mut rymax) = (f64::INFINITY, f64::NEG_INFINITY);
+    let two_y = fig.yy.is_some();
     for s in &fig.series {
+        let (ymin, ymax) = if two_y && s.right { (&mut rymin, &mut rymax) } else { (&mut lymin, &mut lymax) };
         // Image grids: coordinate vectors hold cell centres — extend the
         // range by half a cell so the image edge lands on the axis limit.
         // (`pcolor` grids already hold cell edges.)
@@ -1301,15 +1392,15 @@ fn view2d(fig: &Figure) -> (f64, f64, f64, f64) {
             if let Some(&v) = s.y.get(i) {
                 let t = ty(v);
                 if t.is_finite() {
-                    ymin = ymin.min(t - ypad);
-                    ymax = ymax.max(t + ypad);
+                    *ymin = ymin.min(t - ypad);
+                    *ymax = ymax.max(t + ypad);
                 }
                 if let Some(err) = &s.err {
                     if let Some(&e) = err.get(i) {
                         for cand in [ty(v - e), ty(v + e)] {
                             if cand.is_finite() {
-                                ymin = ymin.min(cand);
-                                ymax = ymax.max(cand);
+                                *ymin = ymin.min(cand);
+                                *ymax = ymax.max(cand);
                             }
                         }
                     }
@@ -1324,16 +1415,16 @@ fn view2d(fig: &Figure) -> (f64, f64, f64, f64) {
                 if tx_.is_finite() && ty_.is_finite() {
                     xmin = xmin.min(tx_);
                     xmax = xmax.max(tx_);
-                    ymin = ymin.min(ty_);
-                    ymax = ymax.max(ty_);
+                    *ymin = ymin.min(ty_);
+                    *ymax = ymax.max(ty_);
                 }
             }
         }
         // Stems, bars and areas anchor to the zero baseline (linear axes
         // only — zero is unreachable on a log axis).
         if !fig.ylog && matches!(s.kind, SeriesKind::Stem | SeriesKind::Bar | SeriesKind::Area) {
-            ymin = ymin.min(0.0);
-            ymax = ymax.max(0.0);
+            *ymin = ymin.min(0.0);
+            *ymax = ymax.max(0.0);
         }
         if !fig.xlog && s.kind == SeriesKind::BarH {
             xmin = xmin.min(0.0);
@@ -1351,8 +1442,8 @@ fn view2d(fig: &Figure) -> (f64, f64, f64, f64) {
         if !fig.ylog && s.kind == SeriesKind::BarH {
             let (lo, hi) = span_of(&s.y);
             let h = bar_slot(&s.y) / 2.0;
-            ymin = ymin.min(lo - h);
-            ymax = ymax.max(hi + h);
+            *ymin = ymin.min(lo - h);
+            *ymax = ymax.max(hi + h);
         }
     }
     // Images fit the axes exactly (their edges are the limits, as MATLAB's
@@ -1365,8 +1456,66 @@ fn view2d(fig: &Figure) -> (f64, f64, f64, f64) {
         _ => limits(lo, hi, set),
     };
     let (x0, x1) = fit(xmin, xmax, fig.xlim.map(|(a, b)| (tx(a), tx(b))));
-    let (y0, y1) = fit(ymin, ymax, fig.ylim.map(|(a, b)| (ty(a), ty(b))));
-    (x0, x1, y0, y1)
+    let (y0, y1) = fit(lymin, lymax, fig.ylim.map(|(a, b)| (ty(a), ty(b))));
+    let right = limits(rymin, rymax, fig.yy.as_ref().and_then(|y| y.ylim_right));
+    ((x0, x1, y0, y1), right)
+}
+
+/// A `yyaxis` axes redrawn in left-axis units: the right-hand series
+/// mapped onto the left axis range (which, with the x range, is pinned so
+/// the mapping holds), ready for the ordinary 2-D renderer.
+fn yy_left_units(fig: &Figure) -> Option<Figure> {
+    fig.yy.as_ref()?;
+    let ((x0, x1, y0, y1), (r0, r1)) = view2d_sides(fig);
+    let un_x = |v: f64| if fig.xlog { 10f64.powf(v) } else { v };
+    let un_y = |v: f64| if fig.ylog { 10f64.powf(v) } else { v };
+    let k = if r1 > r0 { (y1 - y0) / (r1 - r0) } else { 1.0 };
+    let mut f = fig.clone();
+    f.xlim = Some((un_x(x0), un_x(x1)));
+    f.ylim = Some((un_y(y0), un_y(y1)));
+    for s in f.series.iter_mut().filter(|s| s.right) {
+        for v in s.y.iter_mut() {
+            *v = un_y(y0 + (*v - r0) * k);
+        }
+        if let Some(e) = s.err.as_mut() {
+            for d in e.iter_mut() {
+                *d *= k;
+            }
+        }
+        s.right = false;
+    }
+    Some(f)
+}
+
+/// The two y axis lines in their colours, and the right axis's ticks,
+/// tick labels and name, outside the right edge of the axes box.
+fn draw_right_axis(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64) {
+    let Some((r0, r1)) = right_limits(fig).filter(|_| !fig.axis_off) else { return };
+    let (lcol, rcol) = (CYCLE[0].hex(), CYCLE[1].hex());
+    let x = ax + aw;
+    o.push_str(&format!("<line x1=\"{ax:.2}\" y1=\"{ay:.2}\" x2=\"{ax:.2}\" y2=\"{:.2}\" stroke=\"{lcol}\" stroke-width=\"1\"/>\n", ay + ah));
+    o.push_str(&format!("<line x1=\"{x:.2}\" y1=\"{ay:.2}\" x2=\"{x:.2}\" y2=\"{:.2}\" stroke=\"{rcol}\" stroke-width=\"1\"/>\n", ay + ah));
+    let span = (r1 - r0).max(f64::EPSILON);
+    for t in ticks(r0, r1, TICKS) {
+        if !(t >= r0 - 1e-9 * span && t <= r1 + 1e-9 * span) {
+            continue;
+        }
+        let p = ay + ah - (t - r0) / span * ah;
+        o.push_str(&format!("<line x1=\"{x:.2}\" y1=\"{p:.2}\" x2=\"{:.2}\" y2=\"{p:.2}\" stroke=\"{rcol}\" stroke-width=\"1\"/>\n", x + 5.0));
+        o.push_str(&format!(
+            "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"11\" fill=\"{rcol}\" text-anchor=\"start\">{}</text>\n",
+            x + 8.0,
+            p + 4.0,
+            esc(&tick_label(t))
+        ));
+    }
+    if let Some(t) = fig.yy.as_ref().and_then(|y| y.ylabel_right.as_ref()) {
+        let (lx, ly) = (x + 50.0, ay + ah / 2.0);
+        o.push_str(&format!(
+            "<text transform=\"rotate(-90 {lx:.2} {ly:.2})\" x=\"{lx:.2}\" y=\"{ly:.2}\" font-size=\"13\" fill=\"{rcol}\" text-anchor=\"middle\">{}</text>\n",
+            esc(t)
+        ));
+    }
 }
 
 /// Escape text for XML.
@@ -1545,11 +1694,51 @@ fn tile_rect(cw: f64, ch: f64, rect: (usize, usize, usize, usize)) -> (f64, f64,
     (tx + tw * 0.14, ty + th * 0.16, tw * 0.82, th * 0.65)
 }
 
+/// Tick positions (in drawn space: log10 on a log axis) and labels for an
+/// axis spanning `[lo, hi]`: explicit ticks and labels, else automatic.
+fn tick_list(explicit: &Option<Vec<f64>>, labels: &Option<Vec<String>>, lo: f64, hi: f64, log: bool) -> Vec<(f64, String)> {
+    let mut out: Vec<(f64, String)> = if let Some(vals) = explicit {
+        vals.iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                let p = if log { v.log10() } else { v };
+                let lab = labels.as_ref().and_then(|l| l.get(i)).cloned().unwrap_or_else(|| if log { format!("1e{p:.0}") } else { tick_label(v) });
+                (p, lab)
+            })
+            .collect()
+    } else if log {
+        log_ticks(lo, hi)
+    } else {
+        ticks(lo, hi, TICKS).into_iter().map(|t| (t, tick_label(t))).collect()
+    };
+    out.retain(|(p, _)| p.is_finite() && *p >= lo - 1e-9 && *p <= hi + 1e-9);
+    if explicit.is_none() {
+        if let Some(labels) = labels {
+            for (i, (_, lab)) in out.iter_mut().enumerate() {
+                if let Some(repl) = labels.get(i) {
+                    *lab = repl.clone();
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The ticks a 2-D axes shows on x (`y` false) or y, in data units, with
+/// their labels — what `xticks`/`xticklabels` report.
+pub fn shown_ticks(fig: &Figure, y: bool) -> Vec<(f64, String)> {
+    let (x0, x1, y0, y1) = view2d(fig);
+    let (lo, hi, log) = if y { (y0, y1, fig.ylog) } else { (x0, x1, fig.xlog) };
+    let (vals, labels) = if y { (&fig.yticks, &fig.yticklabels) } else { (&fig.xticks, &fig.xticklabels) };
+    tick_list(vals, labels, lo, hi, log).into_iter().map(|(p, l)| (if log { 10f64.powf(p) } else { p }, l)).collect()
+}
+
 /// Draw one axes (ticks, frame, series, labels, legend) into `o` at the given
 /// pixel rect. `clip_id` must be unique per axes in the document.
 fn draw_axes(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64, clip_id: &str) {
-    // A colorbar takes its strip and labels out of the axes width.
-    let aw = aw - colorbar_room(fig);
+    // A colorbar takes its strip and labels out of the axes width, and so
+    // does a right-hand y axis.
+    let aw = aw - colorbar_room(fig) - yy_room(fig);
     // Specialised paths: all-pie axes draw a centred chart; any 3-D series
     // switches to the projected-axes renderer.
     if !fig.series.is_empty() && fig.series.iter().all(|s| s.kind == SeriesKind::Pie) {
@@ -1560,6 +1749,18 @@ fn draw_axes(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64, c
         draw_axes3d(o, fig, ax, ay, aw, ah, clip_id);
         return;
     }
+    // Two y axes: everything drawn in left-axis units, then the right axis.
+    if let Some(left) = yy_left_units(fig) {
+        draw_axes2d(o, &left, ax, ay, aw, ah, clip_id);
+        let (bx, by, bw, bh) = fit_axes(fig, ax, ay, aw, ah);
+        draw_right_axis(o, fig, bx, by, bw, bh);
+        return;
+    }
+    draw_axes2d(o, fig, ax, ay, aw, ah, clip_id);
+}
+
+/// The ordinary 2-D axes: ticks, grid, frame, series, labels and legend.
+fn draw_axes2d(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64, clip_id: &str) {
     let (ax, ay, aw, ah) = fit_axes(fig, ax, ay, aw, ah);
     // Axis transforms: identity or log10. Points that are non-positive under
     // a log axis are dropped when drawing.
@@ -1577,34 +1778,9 @@ fn draw_axes(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64, c
     // Grid + ticks. Positions are in transformed space; log axes get one
     // decade per tick with a `1e{k}` label.
     let tick_col = "#1a1a1a";
-    let auto_ticks = |explicit: &Option<Vec<f64>>, labels: &Option<Vec<String>>, lo: f64, hi: f64, log: bool| -> Vec<(f64, String)> {
-        let mut out: Vec<(f64, String)> = if let Some(vals) = explicit {
-            vals.iter()
-                .enumerate()
-                .map(|(i, &v)| {
-                    let p = if log { v.log10() } else { v };
-                    let lab =
-                        labels.as_ref().and_then(|l| l.get(i)).cloned().unwrap_or_else(|| if log { format!("1e{p:.0}") } else { tick_label(v) });
-                    (p, lab)
-                })
-                .collect()
-        } else if log {
-            log_ticks(lo, hi)
-        } else {
-            ticks(lo, hi, TICKS).into_iter().map(|t| (t, tick_label(t))).collect()
-        };
-        out.retain(|(p, _)| p.is_finite() && *p >= lo - 1e-9 && *p <= hi + 1e-9);
-        if explicit.is_none() {
-            if let Some(labels) = labels {
-                for (i, (_, lab)) in out.iter_mut().enumerate() {
-                    if let Some(repl) = labels.get(i) {
-                        *lab = repl.clone();
-                    }
-                }
-            }
-        }
-        out
-    };
+    // With two y axes the left one takes the first colour of the order.
+    let ytick_col = if fig.yy.is_some() { CYCLE[0].hex() } else { tick_col.to_string() };
+    let auto_ticks = tick_list;
     // `axis off` hides ticks, tick labels, grid and box.
     let (xticks, yticks) = if fig.axis_off {
         (Vec::new(), Vec::new())
@@ -1634,10 +1810,10 @@ fn draw_axes(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64, c
         if fig.grid {
             o.push_str(&format!("<line x1=\"{ax:.2}\" y1=\"{p:.2}\" x2=\"{:.2}\" y2=\"{p:.2}\" stroke=\"#e0e0e0\" stroke-width=\"1\"/>\n", ax + aw));
         }
-        o.push_str(&format!("<line x1=\"{:.2}\" y1=\"{p:.2}\" x2=\"{ax:.2}\" y2=\"{p:.2}\" stroke=\"{tick_col}\" stroke-width=\"1\"/>\n", ax - 5.0));
+        o.push_str(&format!("<line x1=\"{:.2}\" y1=\"{p:.2}\" x2=\"{ax:.2}\" y2=\"{p:.2}\" stroke=\"{ytick_col}\" stroke-width=\"1\"/>\n", ax - 5.0));
         let tf = fig.ytickangle.map(|a| format!(" transform=\"rotate({} {:.2} {:.2})\"", -a, ax - 8.0, p + 4.0)).unwrap_or_default();
         o.push_str(&format!(
-            "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"11\" fill=\"{tick_col}\" text-anchor=\"end\"{tf}>{}</text>\n",
+            "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"11\" fill=\"{ytick_col}\" text-anchor=\"end\"{tf}>{}</text>\n",
             ax - 8.0,
             p + 4.0,
             esc(lab)
@@ -2152,12 +2328,7 @@ preserveAspectRatio=\"none\"{render} href=\"data:image/png;base64,{}\"/>\n",
         // inserts the horizontal-then-vertical elbow at each step).
         let draw_line = matches!(s.kind, SeriesKind::Line | SeriesKind::Stairs | SeriesKind::ErrorBar) && s.spec.dash != DashStyle::None;
         if draw_line && n > 1 {
-            let dash = match s.spec.dash {
-                DashStyle::Dashed => " stroke-dasharray=\"8,4\"",
-                DashStyle::Dotted => " stroke-dasharray=\"2,3\"",
-                DashStyle::DashDot => " stroke-dasharray=\"8,4,2,4\"",
-                _ => "",
-            };
+            let dash = dash_attr(s.spec.dash);
             let mut d = String::new();
             let mut started = false;
             let mut prev: Option<(f64, f64)> = None;
@@ -2231,8 +2402,9 @@ fn draw_title_legend(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah
         ));
     }
     if let Some(t) = &fig.ylabel {
+        let fill = if fig.yy.is_some() { format!(" fill=\"{}\"", CYCLE[0].hex()) } else { String::new() };
         o.push_str(&format!(
-            "<text transform=\"rotate(-90 {:.2} {:.2})\" x=\"{:.2}\" y=\"{:.2}\" font-size=\"13\" text-anchor=\"middle\">{}</text>\n",
+            "<text transform=\"rotate(-90 {:.2} {:.2})\" x=\"{:.2}\" y=\"{:.2}\" font-size=\"13\"{fill} text-anchor=\"middle\">{}</text>\n",
             ax - 52.0,
             ay + ah / 2.0,
             ax - 52.0,
@@ -2241,6 +2413,16 @@ fn draw_title_legend(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah
         ));
     }
     draw_legend(o, fig, ax, ay, aw);
+}
+
+/// The SVG dash attribute for a line style (empty for solid).
+fn dash_attr(dash: DashStyle) -> &'static str {
+    match dash {
+        DashStyle::Dashed => " stroke-dasharray=\"8,4\"",
+        DashStyle::Dotted => " stroke-dasharray=\"2,3\"",
+        DashStyle::DashDot => " stroke-dasharray=\"8,4,2,4\"",
+        _ => "",
+    }
 }
 
 /// Legend box, top-right inside the axes.
@@ -2276,8 +2458,9 @@ fill=\"#ffffff\" fill-opacity=\"0.9\" stroke=\"#cccccc\"/>\n"
                 let s = fig.series.get(i);
                 let marker = s.and_then(|s| s.spec.marker);
                 if s.is_none_or(|s| s.spec.dash != DashStyle::None) {
+                    let dash = s.map(|s| dash_attr(s.spec.dash)).unwrap_or("");
                     o.push_str(&format!(
-                        "<line x1=\"{:.2}\" y1=\"{y:.2}\" x2=\"{:.2}\" y2=\"{y:.2}\" stroke=\"{col}\" stroke-width=\"2\"/>\n",
+                        "<line x1=\"{:.2}\" y1=\"{y:.2}\" x2=\"{:.2}\" y2=\"{y:.2}\" stroke=\"{col}\" stroke-width=\"2\"{dash}/>\n",
                         lx + 8.0,
                         lx + 34.0
                     ));

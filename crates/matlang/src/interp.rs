@@ -9074,6 +9074,103 @@ impl Session {
                 }
                 Ok(Some(Value::Num(n)))
             }
+            "yyaxis" => {
+                // yyaxis left|right: give the axes a second y axis on the
+                // right and choose which side plotting, ylim and ylabel use.
+                // Plots already there stay on the left.
+                let v = self.eval_args(args)?;
+                let right = match v.first() {
+                    Some(Value::Str(t)) if t.eq_ignore_ascii_case("left") => false,
+                    Some(Value::Str(t)) if t.eq_ignore_ascii_case("right") => true,
+                    _ => return Err(LangError::new("yyaxis takes 'left' or 'right'", 0)),
+                };
+                let fig = self.figure_mut();
+                fig.yy.get_or_insert_with(matplot::YyAxes::default).right_active = right;
+                Ok(None)
+            }
+            "pareto" => {
+                // pareto(y[, names][, threshold]): bars sorted tallest first
+                // on the left axis (0 to the total), the cumulative
+                // percentage as a line on a right axis (0 to 100). Shows the
+                // bars that make up `threshold` (0.95) of the total, at most
+                // 10 of them.
+                let v = self.eval_args(args)?;
+                let y = v.first().ok_or_else(|| LangError::new("pareto needs data", 0))?.to_matrix()?;
+                let vals = y.data().to_vec();
+                if vals.iter().any(|a| !a.is_finite() || *a < 0.0) {
+                    return Err(LangError::new("pareto: values must be finite and non-negative", 0));
+                }
+                let mut names: Option<Vec<String>> = None;
+                let mut threshold = 0.95;
+                for a in &v[1..] {
+                    match a {
+                        Value::Cell(c) => {
+                            names = Some(
+                                c.items
+                                    .iter()
+                                    .map(|it| match it {
+                                        Value::Str(t) => t.clone(),
+                                        other => fmt_value(other, false).to_string().trim().to_string(),
+                                    })
+                                    .collect(),
+                            )
+                        }
+                        Value::Num(t) if *t > 0.0 && *t <= 1.0 => threshold = *t,
+                        Value::Mat(m) if m.numel() == vals.len() => names = Some(m.data().iter().map(|&t| tick_label_num(t)).collect()),
+                        _ => return Err(LangError::new("pareto: expected names (a cell array) or a threshold in (0, 1]", 0)),
+                    }
+                }
+                if names.as_ref().is_some_and(|n| n.len() != vals.len()) {
+                    return Err(LangError::new("pareto: one name per value", 0));
+                }
+                let total: f64 = vals.iter().sum();
+                let mut order: Vec<usize> = (0..vals.len()).collect();
+                order.sort_by(|&a, &b| vals[b].total_cmp(&vals[a]));
+                let mut cum = Vec::with_capacity(order.len());
+                let mut acc = 0.0;
+                for &i in &order {
+                    acc += vals[i];
+                    cum.push(if total > 0.0 { 100.0 * acc / total } else { 0.0 });
+                }
+                let shown =
+                    cum.iter().position(|&c| c >= 100.0 * threshold - 1e-9).map(|k| k + 1).unwrap_or(order.len()).min(10).max(1.min(order.len()));
+                let pos: Vec<f64> = (1..=shown).map(|k| k as f64).collect();
+                let labels: Vec<String> =
+                    order[..shown].iter().map(|&i| names.as_ref().map(|n| n[i].clone()).unwrap_or_else(|| (i + 1).to_string())).collect();
+                if !self.figure_mut().hold {
+                    self.figure_mut().reset_axes();
+                }
+                self.figure_mut().yy = None;
+                let held = self.figure_mut().hold;
+                self.figure_mut().hold = true;
+                let out = self.builtin_values(
+                    "bar",
+                    vec![
+                        Value::Mat(Matrix::row_vector(pos.clone())),
+                        Value::Mat(Matrix::row_vector(order[..shown].iter().map(|&i| vals[i]).collect())),
+                    ],
+                    1,
+                );
+                let out = out.and_then(|_| {
+                    self.figure_mut().yy = Some(matplot::YyAxes { right_active: true, ..Default::default() });
+                    self.builtin_values(
+                        "plot",
+                        vec![Value::Mat(Matrix::row_vector(pos.clone())), Value::Mat(Matrix::row_vector(cum[..shown].to_vec()))],
+                        1,
+                    )
+                });
+                self.figure_mut().hold = held;
+                out?;
+                let fig = self.figure_mut();
+                fig.xticks = Some(pos);
+                fig.xticklabels = Some(labels);
+                fig.ylim = Some((0.0, if total > 0.0 { total } else { 1.0 }));
+                if let Some(yy) = fig.yy.as_mut() {
+                    yy.ylim_right = Some((0.0, 100.0));
+                    yy.right_active = false;
+                }
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
             "swarmchart" => {
                 // swarmchart(x, y[, sz, c], ..., 'XJitter', mode,
                 // 'XJitterWidth', w): a scatter plot whose points spread
@@ -9841,7 +9938,10 @@ impl Session {
                 match name {
                     "title" => fig.title = Some(s),
                     "xlabel" => fig.xlabel = Some(s),
-                    _ => fig.ylabel = Some(s),
+                    _ => match fig.yy.as_mut().filter(|y| y.right_active) {
+                        Some(y) => y.ylabel_right = Some(s),
+                        None => fig.ylabel = Some(s),
+                    },
                 }
                 Ok(None)
             }
@@ -9864,8 +9964,10 @@ impl Session {
                     // a reversed axis reports `[hi lo]` like it was set.
                     let fig = self.figure_mut();
                     let [x, y, z] = matplot::axis_limits(fig);
+                    let right = fig.yy.as_ref().is_some_and(|y| y.right_active);
                     let ((a, b), rev) = match name {
                         "xlim" => (x, fig.xrev),
+                        "ylim" if right => (matplot::right_limits(fig).unwrap_or(y), false),
                         "ylim" => (y, fig.yrev),
                         _ => (z, false),
                     };
@@ -9887,10 +9989,13 @@ impl Session {
                         fig.xlim = Some(lim);
                         fig.xrev = rev;
                     }
-                    "ylim" => {
-                        fig.ylim = Some(lim);
-                        fig.yrev = rev;
-                    }
+                    "ylim" => match fig.yy.as_mut().filter(|y| y.right_active) {
+                        Some(y) => y.ylim_right = Some(lim),
+                        None => {
+                            fig.ylim = Some(lim);
+                            fig.yrev = rev;
+                        }
+                    },
                     _ => fig.zlim = Some(lim),
                 }
                 Ok(None)
@@ -9934,6 +10039,9 @@ impl Session {
                                 fig.xlim = None;
                                 fig.ylim = None;
                                 fig.zlim = None;
+                                if let Some(y) = fig.yy.as_mut() {
+                                    y.ylim_right = None;
+                                }
                             }
                             // equal/square/off/on/fill/image/vis3d/manual:
                             // accepted; no visible effect (documented gap).
@@ -10836,6 +10944,11 @@ impl Session {
             }
             "xticks" | "yticks" => {
                 let v = self.eval_args(args)?;
+                if v.is_empty() {
+                    // The ticks shown, set or automatic.
+                    let t = matplot::shown_ticks(self.figure_mut(), name == "yticks");
+                    return Ok(Some(Value::Mat(Matrix::row_vector(t.into_iter().map(|(p, _)| p).collect()))));
+                }
                 let slot = if name == "xticks" { &mut self.figure_mut().xticks } else { &mut self.figure_mut().yticks };
                 if let Some(x) = v.first() {
                     let m = x.to_matrix()?;
@@ -10849,6 +10962,11 @@ impl Session {
             }
             "xticklabels" | "yticklabels" => {
                 let v = self.eval_args(args)?;
+                if v.is_empty() {
+                    // The labels shown, set or automatic, as a column.
+                    let t = matplot::shown_ticks(self.figure_mut(), name == "yticklabels");
+                    return Ok(Some(Value::Cell(CellArray::col(t.into_iter().map(|(_, l)| Value::Str(l)).collect()))));
+                }
                 let labels: Vec<String> = match v.first() {
                     Some(Value::Cell(c)) => c
                         .items
@@ -18875,6 +18993,11 @@ fn hist_normalize(counts: &[f64], edges: &[f64], total: usize, norm: &str) -> Re
     })
 }
 
+/// A number as a tick label (`3`, `2.5`).
+fn tick_label_num(v: f64) -> String {
+    matplot::tick_label(v)
+}
+
 /// One solid bar for `bar3`/`histogram2`: four sides and a top as surface
 /// patches in `color`.
 fn push_box(fig: &mut matplot::Figure, x: (f64, f64), y: (f64, f64), z: (f64, f64), color: matplot::Rgb, face: &matplot::FaceStyle) {
@@ -19122,6 +19245,7 @@ const QUIET_AS_STATEMENT: &[&str] = &[
     "swarmchart",
     "plotmatrix",
     "scatterhist",
+    "pareto",
 ];
 
 pub const BUILTIN_NAMES: &[&str] = &[
@@ -19771,6 +19895,8 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "errorbar",
     "histogram",
     "histcounts2",
+    "yyaxis",
+    "pareto",
     "swarmchart",
     "plotmatrix",
     "scatterhist",
@@ -21732,6 +21858,54 @@ mod tests {
         let look = matplot::SurfaceLook::of(&s.figures()[3].series[0], matplot::Shading::Faceted);
         let (face, edge) = look.colors(matplot::Rgb(10, 20, 30), 1.0);
         assert_eq!((face, edge), (Some(matplot::Rgb(255, 255, 255)), Some(matplot::Rgb(10, 20, 30))));
+    }
+
+    #[test]
+    fn two_y_axes_and_pareto_charts() {
+        let mut s = Session::new();
+        // Existing plots stay left; the right axis has its own limits,
+        // name and colour, and its own lines cycle line styles.
+        s.run("plot(0:10, 0:10); yyaxis right; plot(0:10, 100:-10:0); hold on; plot(0:10, 50 * ones(1, 11)); ylabel('R'); legend('a', 'b', 'c'); r = ylim; yyaxis left; l = ylim;").unwrap();
+        let f = &s.figures()[0];
+        assert_eq!(f.series.iter().map(|x| x.right).collect::<Vec<_>>(), vec![false, true, true]);
+        assert_eq!(f.series[1].spec.color, Some(matplot::CYCLE[1]));
+        assert_eq!((f.series[1].spec.dash, f.series[2].spec.dash), (matplot::DashStyle::Solid, matplot::DashStyle::Dashed));
+        assert_eq!(f.yy.as_ref().and_then(|y| y.ylabel_right.clone()), Some("R".to_string()));
+        assert_eq!(mat_of(&s, "r"), vec![-4.0, 104.0]);
+        assert_eq!(mat_of(&s, "l"), vec![-0.4, 10.4]);
+        let svg = matplot::to_svg(f);
+        // The dashed line and its legend sample.
+        assert_eq!(svg.matches("stroke-dasharray=\"8,4\"").count(), 2);
+        assert!(
+            svg.contains(&format!("fill=\"{}\" text-anchor=\"start\">100<", {
+                let c = matplot::CYCLE[1];
+                format!("#{:02x}{:02x}{:02x}", c.0, c.1, c.2)
+            })),
+            "{svg}"
+        );
+        // hold off on one side replaces only that side's plots.
+        s.run("hold off; yyaxis right; plot(1:3, [7 8 9]); ylim([0 20]); yl = ylim;").unwrap();
+        let f = &s.figures()[0];
+        assert_eq!(f.series.len(), 2);
+        assert_eq!(mat_of(&s, "yl"), vec![0.0, 20.0]);
+        assert_eq!(f.ylim, None);
+        assert!(s.run("yyaxis middle").is_err());
+        // pareto: sorted bars on [0 total], cumulative percent on [0 100],
+        // bars making up 95% of the total.
+        s.run("figure; pareto([1 5 3 40 1], {'a','b','c','d','e'}); xl = xticklabels;").unwrap();
+        let f = &s.figures()[1];
+        assert_eq!(f.series[0].y, vec![40.0, 5.0, 3.0]);
+        assert_eq!(f.series[1].y.len(), 3);
+        assert!((f.series[1].y[2] - 4800.0 / 50.0).abs() < 1e-9);
+        assert_eq!(f.ylim, Some((0.0, 50.0)));
+        assert_eq!(f.yy.as_ref().and_then(|y| y.ylim_right), Some((0.0, 100.0)));
+        assert_eq!(f.xticklabels, Some(vec!["d".to_string(), "b".to_string(), "c".to_string()]));
+        // xticks/xticklabels report what is shown, without changing it.
+        assert!(matches!(s.get("xl"), Some(Value::Cell(c)) if c.items.len() == 3 && c.rows == 3));
+        s.run("figure; plot(0:10, 0:10); t = xticks; yl = yticklabels;").unwrap();
+        assert_eq!(mat_of(&s, "t"), vec![0.0, 2.0, 4.0, 6.0, 8.0, 10.0]);
+        assert!(matches!(s.get("yl"), Some(Value::Cell(c)) if c.items.first() == Some(&Value::Str("0".into()))));
+        assert_eq!(s.figures()[2].xticks, None);
     }
 
     #[test]

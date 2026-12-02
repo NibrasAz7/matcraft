@@ -57,7 +57,7 @@ files or depend on the host platform use a descriptive output.
 - [image io](#image-io) — 4 functions
 - [workspace/env](#workspace-env) — 38 functions
 - [files/path](#files-path) — 21 functions
-- [plotting](#plotting) — 130 functions
+- [plotting](#plotting) — 132 functions
 
 ## construction
 
@@ -1150,6 +1150,8 @@ files or depend on the host platform use a descriptive output.
 | **`swarmchart`** <code>swarmchart(x,y[,sz,c],'XJitter',mode,'XJitterWidth',w)</code> | Scatter plot whose points spread sideways around each x value, widest where y is densest (`'density'`, `'rand'`, `'randn'` or `'none'`). | <code>clf; swarmchart([1 1 1 2 2],[1 2 3 1 2]); r = gcf;</code> | <code>[1]</code> |
 | **`plotmatrix`** <code>plotmatrix(X[,Y][,spec])</code> | Grid of scatter plots of the columns of Y against the columns of X; with X alone, histograms on the diagonal. | <code>clf; plotmatrix(magic(4)); r = gcf;</code> | <code>[1]</code> |
 | **`scatterhist`** <code>scatterhist(x,y)</code> | Scatter plot with the histogram of x above it and of y to its right. | <code>clf; scatterhist([1 2 3 4],[2 1 4 3]); r = gcf;</code> | <code>[1]</code> |
+| **`yyaxis`** <code>yyaxis left &#124; yyaxis right</code> | Add a second y axis on the right and choose the side that plotting, `ylim` and `ylabel` use; each side has its own colour. | <code>clf; plot(1:3); yyaxis right; plot([10 30 20]); r = ylim;</code> | <code>[9.2 30.8]</code> |
+| **`pareto`** <code>pareto(y[,names][,threshold])</code> | Bars sorted tallest first, with the cumulative percentage on a right-hand axis; shows the bars making up 95% of the total, at most 10. | <code>clf; pareto([1 5 3]); r = xticklabels;</code> | <code>{'2' '3' '1'}</code> |
 | **`alpha`** <code>alpha(a)</code> | Face opacity of the surfaces, patches and bars in the current axes. | <code>clf; surf(peaks(5)); alpha(0.5); r = gcf;</code> | <code>[1]</code> |
 | **`camlight`** <code>camlight([pos])</code> | Light the surfaces in the current axes. | <code>clf; surf(peaks(5)); camlight; r = gcf;</code> | <code>[1]</code> |
 | **`material`** <code>material(style)</code> | Accepted for compatibility; the lighting reflectance is fixed. | <code>clf; surf(peaks(5)); material dull; r = gcf;</code> | <code>[1]</code> |
@@ -1165,11 +1167,11 @@ files or depend on the host platform use a descriptive output.
 | **`grid`** <code>grid on&#124;off</code> | Toggle the axes grid. | <code>clf; plot(1:2); grid on; r = 'grid on';</code> | <code>grid on</code> |
 | **`title`** <code>title(text)</code> | Set the axes title. | <code>clf; plot(1:2); title('demo'); r = 'title set';</code> | <code>title set</code> |
 | **`xlabel`** <code>xlabel(text)</code> | Set the x-axis label. | <code>clf; plot(1:2); xlabel('x'); r = 'xlabel set';</code> | <code>xlabel set</code> |
-| **`ylabel`** <code>ylabel(text)</code> | Set the y-axis label. | <code>clf; plot(1:2); ylabel('y'); r = 'ylabel set';</code> | <code>ylabel set</code> |
+| **`ylabel`** <code>ylabel(text)</code> | Set the y-axis label (the right axis's after `yyaxis right`). | <code>clf; plot(1:2); ylabel('y'); r = 'ylabel set';</code> | <code>ylabel set</code> |
 | **`zlabel`** <code>zlabel(text)</code> | Set the z-axis label. | <code>clf; plot3(1:2,1:2,1:2); zlabel('z'); r = 'zlabel set';</code> | <code>zlabel set</code> |
 | **`legend`** <code>legend(labels,...)</code> | Add a legend. | <code>clf; plot(1:3); legend('a'); r = 'legend set';</code> | <code>legend set</code> |
 | **`xlim`** <code>xlim([lo hi])</code> | Get or set x limits. | <code>clf; plot(1:3); xlim([0 4]); r = xlim;</code> | <code>[0 4]</code> |
-| **`ylim`** <code>ylim([lo hi])</code> | Get or set y limits. | <code>clf; plot(1:3); ylim([0 4]); r = ylim;</code> | <code>[0 4]</code> |
+| **`ylim`** <code>ylim([lo hi])</code> | Get or set y limits (the right axis's after `yyaxis right`). | <code>clf; plot(1:3); ylim([0 4]); r = ylim;</code> | <code>[0 4]</code> |
 | **`zlim`** <code>zlim([lo hi])</code> | Get or set z limits. | <code>clf; plot3(1:3,1:3,1:3); zlim([0 4]); r = zlim;</code> | <code>[0 4]</code> |
 | **`xscale`** <code>xscale('linear'&#124;'log')</code> | Set the x-axis scale. | <code>clf; plot(1:3); xscale('log'); r = 'xscale set';</code> | <code>xscale set</code> |
 | **`yscale`** <code>yscale('linear'&#124;'log')</code> | Set the y-axis scale. | <code>clf; plot(1:3); yscale('log'); r = 'yscale set';</code> | <code>yscale set</code> |
@@ -1206,10 +1208,10 @@ files or depend on the host platform use a descriptive output.
 | **`patch`** <code>patch(x,y,c)</code> | Draw a filled polygon. | <code>clf; patch([0 1 1],[0 0 1],'b'); r = 'patch added';</code> | <code>patch added</code> |
 | **`axes`** <code>axes([left bottom width height])</code> | Create or select axes. | <code>clf; r = axes;</code> | <code>[1]</code> |
 | **`boxplot`** <code>boxplot(x[,groups])</code> | Box-and-whisker plot. | <code>clf; boxplot([1 2 3 4]); r = gcf;</code> | <code>[1]</code> |
-| **`xticks`** <code>xticks(values)</code> | Set x ticks. | <code>clf; plot(1:3); xticks([1 2 3]); r = xticks;</code> | <code>[1 2 3]</code> |
-| **`yticks`** <code>yticks(values)</code> | Set y ticks. | <code>clf; plot(1:3); yticks([1 2 3]); r = yticks;</code> | <code>[1 2 3]</code> |
-| **`xticklabels`** <code>xticklabels(labels)</code> | Set x tick labels. | <code>clf; plot(1:3); xticklabels({'a','b','c'}); r = 'labels set';</code> | <code>labels set</code> |
-| **`yticklabels`** <code>yticklabels(labels)</code> | Set y tick labels. | <code>clf; plot(1:3); yticklabels({'a','b','c'}); r = 'labels set';</code> | <code>labels set</code> |
+| **`xticks`** <code>xticks(values) &#124; t = xticks</code> | Set x ticks, or get the ticks shown (set or automatic). | <code>clf; plot(0:10,0:10); r = xticks;</code> | <code>[0 2 4 6 8 10]</code> |
+| **`yticks`** <code>yticks(values) &#124; t = yticks</code> | Set y ticks, or get the ticks shown (set or automatic). | <code>clf; plot(1:3); yticks([1 2 3]); r = yticks;</code> | <code>[1 2 3]</code> |
+| **`xticklabels`** <code>xticklabels(labels) &#124; c = xticklabels</code> | Set x tick labels, or get the labels shown as a column. | <code>clf; plot(1:3); xticks([1 2]); r = xticklabels;</code> | <code>{'1';'2'}</code> |
+| **`yticklabels`** <code>yticklabels(labels) &#124; c = yticklabels</code> | Set y tick labels, or get the labels shown as a column. | <code>clf; plot(1:3); yticklabels({'a','b','c'}); r = 'labels set';</code> | <code>labels set</code> |
 | **`xtickangle`** <code>xtickangle(deg)</code> | Rotate x tick labels. | <code>clf; plot(1:3); xtickangle(45); r = 'angle set';</code> | <code>angle set</code> |
 | **`ytickangle`** <code>ytickangle(deg)</code> | Rotate y tick labels. | <code>clf; plot(1:3); ytickangle(45); r = 'angle set';</code> | <code>angle set</code> |
 | **`sgtitle`** <code>sgtitle(text)</code> | Figure-wide title. | <code>clf; plot(1:2); sgtitle('demo'); r = 'sgtitle set';</code> | <code>sgtitle set</code> |
