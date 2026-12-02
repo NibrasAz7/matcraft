@@ -308,7 +308,7 @@ impl Axes {
         f.xlog = self.xlog;
         f.ylog = self.ylog;
         f.view = self.view;
-        f.cmap = self.cmap;
+        f.cmap = self.cmap.clone();
         f.clim = self.clim;
         f.colorbar = self.colorbar;
         f.lighting = self.lighting;
@@ -438,7 +438,7 @@ pub struct Figure {
 }
 
 /// Pseudocolour map for Image/Contour/Surf/Mesh data.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub enum Colormap {
     /// Blue→teal→yellow ramp (parula-like default).
     #[default]
@@ -449,13 +449,22 @@ pub enum Colormap {
     Hot,
     /// Black→white.
     Gray,
+    /// An explicit table (`colormap(M)`, `colormap(cool)`, `colormap
+    /// summer`): data picks the row it falls in, as MATLAB indexes a
+    /// colormap, so a short table gives visible bands.
+    Custom(std::sync::Arc<[Rgb]>),
 }
 
 impl Colormap {
     /// Map `t ∈ [0,1]` to a colour.
-    pub fn map(self, t: f64) -> Rgb {
+    pub fn map(&self, t: f64) -> Rgb {
         let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
         let (r, g, b) = match self {
+            Colormap::Custom(tab) => {
+                let n = tab.len();
+                let i = ((t * n as f64).floor() as usize).min(n.saturating_sub(1));
+                return tab.get(i).copied().unwrap_or(Rgb(0, 0, 0));
+            }
             // Anchor rows are coarse approximations of the classic ramps.
             Colormap::Parula => {
                 lerp_stops(t, &[(0.208, 0.166, 0.529), (0.0, 0.47, 0.68), (0.06, 0.72, 0.66), (0.66, 0.79, 0.25), (0.98, 0.96, 0.13)])
@@ -467,26 +476,85 @@ impl Colormap {
         Rgb((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8)
     }
 
-    /// Builtin name lookup for `colormap(name)`.
+    /// Builtin name lookup for `colormap(name)` — every name
+    /// [`colormap_table`] knows.
     pub fn named(name: &str) -> Option<Colormap> {
-        match name {
+        match name.to_ascii_lowercase().as_str() {
             "parula" => Some(Colormap::Parula),
             "jet" => Some(Colormap::Jet),
             "hot" => Some(Colormap::Hot),
             "gray" | "grey" => Some(Colormap::Gray),
-            _ => None,
+            other => colormap_table(other, 256).map(|t| Colormap::Custom(t.into())),
         }
     }
 
-    /// Name used by `colormap` when read back.
-    pub fn name(self) -> &'static str {
+    /// Name used by `colormap` when read back (`custom` for a table).
+    pub fn name(&self) -> &'static str {
         match self {
             Colormap::Parula => "parula",
             Colormap::Jet => "jet",
             Colormap::Hot => "hot",
             Colormap::Gray => "gray",
+            Colormap::Custom(_) => "custom",
         }
     }
+
+    /// The map as an `n`-row table (a custom table keeps its own rows).
+    pub fn table(&self, n: usize) -> Vec<Rgb> {
+        match self {
+            Colormap::Custom(tab) => tab.to_vec(),
+            other => (0..n).map(|i| other.map(if n > 1 { i as f64 / (n - 1) as f64 } else { 0.0 })).collect(),
+        }
+    }
+}
+
+/// The `n`-row table of a named colormap, from the documented MATLAB
+/// definitions (`cool` = [t, 1-t, 1], `bone` = (7 gray + hot with R/B
+/// swapped)/8, `pink` = sqrt((2 gray + hot)/3), …). `None` for an unknown
+/// name.
+pub fn colormap_table(name: &str, n: usize) -> Option<Vec<Rgb>> {
+    let t_of = |i: usize| if n > 1 { i as f64 / (n - 1) as f64 } else { 0.0 };
+    let rgb = |r: f64, g: f64, b: f64| {
+        Rgb((r.clamp(0.0, 1.0) * 255.0).round() as u8, (g.clamp(0.0, 1.0) * 255.0).round() as u8, (b.clamp(0.0, 1.0) * 255.0).round() as u8)
+    };
+    let unit = |c: Rgb| (f64::from(c.0) / 255.0, f64::from(c.1) / 255.0, f64::from(c.2) / 255.0);
+    let f: Box<dyn Fn(f64) -> Rgb> = match name.to_ascii_lowercase().as_str() {
+        "parula" => Box::new(|t| Colormap::Parula.map(t)),
+        "jet" => Box::new(|t| Colormap::Jet.map(t)),
+        "hot" => Box::new(|t| Colormap::Hot.map(t)),
+        "gray" | "grey" => Box::new(|t| Colormap::Gray.map(t)),
+        "cool" => Box::new(move |t| rgb(t, 1.0 - t, 1.0)),
+        "spring" => Box::new(move |t| rgb(1.0, t, 1.0 - t)),
+        "summer" => Box::new(move |t| rgb(t, 0.5 + 0.5 * t, 0.4)),
+        "autumn" => Box::new(move |t| rgb(1.0, t, 0.0)),
+        "winter" => Box::new(move |t| rgb(0.0, t, 1.0 - 0.5 * t)),
+        "copper" => Box::new(move |t| rgb((1.25 * t).min(1.0), 0.7812 * t, 0.4975 * t)),
+        "bone" => Box::new(move |t| {
+            let (hr, hg, hb) = unit(Colormap::Hot.map(t));
+            rgb((7.0 * t + hb) / 8.0, (7.0 * t + hg) / 8.0, (7.0 * t + hr) / 8.0)
+        }),
+        "pink" => Box::new(move |t| {
+            let (hr, hg, hb) = unit(Colormap::Hot.map(t));
+            rgb(((2.0 * t + hr) / 3.0).sqrt(), ((2.0 * t + hg) / 3.0).sqrt(), ((2.0 * t + hb) / 3.0).sqrt())
+        }),
+        "hsv" => Box::new(move |t| {
+            let h = (t * 6.0).min(5.999_999);
+            let x = 1.0 - (h % 2.0 - 1.0).abs();
+            let (r, g, b) = match h as usize {
+                0 => (1.0, x, 0.0),
+                1 => (x, 1.0, 0.0),
+                2 => (0.0, 1.0, x),
+                3 => (0.0, x, 1.0),
+                4 => (x, 0.0, 1.0),
+                _ => (1.0, 0.0, x),
+            };
+            rgb(r, g, b)
+        }),
+        "white" => Box::new(move |_| rgb(1.0, 1.0, 1.0)),
+        "lines" => return Some((0..n).map(|i| CYCLE[i % CYCLE.len()]).collect()),
+        _ => return None,
+    };
+    Some((0..n).map(|i| f(t_of(i))).collect())
 }
 
 /// Piecewise-linear RGB ramp through `stops` (positions evenly spaced).
@@ -550,7 +618,7 @@ impl Figure {
     /// figure-level choices (`hold`, `subplot`, `colormap`, `box`)
     /// survive, matching how a fresh axes behaves.
     pub fn reset_axes(&mut self) {
-        let (hold, sub, cmap, boxed) = (self.hold, self.sub.clone(), self.cmap, self.boxed);
+        let (hold, sub, cmap, boxed) = (self.hold, self.sub.clone(), self.cmap.clone(), self.boxed);
         *self = Figure::new();
         self.hold = hold;
         self.sub = sub;
@@ -575,7 +643,7 @@ impl Figure {
             xlog: self.xlog,
             ylog: self.ylog,
             view: self.view,
-            cmap: self.cmap,
+            cmap: self.cmap.clone(),
             clim: self.clim,
             colorbar: self.colorbar,
             lighting: self.lighting,
@@ -609,7 +677,7 @@ impl Figure {
         self.xlog = a.xlog;
         self.ylog = a.ylog;
         self.view = a.view;
-        self.cmap = a.cmap;
+        self.cmap = a.cmap.clone();
         self.clim = a.clim;
         self.colorbar = a.colorbar;
         self.yrev = a.yrev;
@@ -1219,15 +1287,18 @@ pub fn limits(data_min: f64, data_max: f64, explicit: Option<(f64, f64)>) -> (f6
 /// log10 of the data): one tick per integer decade, labelled `1e{k}`.
 fn log_ticks(lo: f64, hi: f64) -> Vec<(f64, String)> {
     let mut out = Vec::new();
+    // Integer decade exponents: `ceil` of a small negative gives -0.0,
+    // which used to print as "1e-0".
+    let label = |k: f64| format!("1e{}", k.round() as i64);
     let mut k = lo.ceil();
     let mut guard = 0;
     while k <= hi + 1e-9 && guard < 40 {
-        out.push((k, format!("1e{k:.0}")));
+        out.push((k, label(k)));
         k += 1.0;
         guard += 1;
     }
     if out.is_empty() {
-        out.push((lo, format!("1e{lo:.0}")));
+        out.push((lo, label(lo)));
     }
     out
 }
@@ -1518,7 +1589,11 @@ fill=\"{col}\" fill-opacity=\"0.75\" stroke=\"{col}\" stroke-width=\"1\"/>\n",
                         let (py0, py1) = (sy(ya), sy(yb));
                         let (rx, rw) = (px0.min(px1), (px1 - px0).abs());
                         let (ry, rh) = (py0.min(py1), (py1 - py0).abs());
-                        o.push_str(&format!("<rect x=\"{rx:.2}\" y=\"{ry:.2}\" width=\"{rw:.2}\" height=\"{rh:.2}\" fill=\"{fill}\"/>\n"));
+                        // A same-colour hairline closes the anti-aliasing
+                        // seams that otherwise show as a faint grid.
+                        o.push_str(&format!(
+                            "<rect x=\"{rx:.2}\" y=\"{ry:.2}\" width=\"{rw:.2}\" height=\"{rh:.2}\" fill=\"{fill}\" stroke=\"{fill}\" stroke-width=\"0.5\"/>\n"
+                        ));
                     }
                 }
             }

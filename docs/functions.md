@@ -57,7 +57,7 @@ files or depend on the host platform use a descriptive output.
 - [image io](#image-io) — 4 functions
 - [workspace/env](#workspace-env) — 38 functions
 - [files/path](#files-path) — 21 functions
-- [plotting](#plotting) — 98 functions
+- [plotting](#plotting) — 109 functions
 
 ## construction
 
@@ -1151,7 +1151,7 @@ files or depend on the host platform use a descriptive output.
 | **`xscale`** <code>xscale('linear'&#124;'log')</code> | Set the x-axis scale. | <code>clf; plot(1:3); xscale('log'); r = 'xscale set';</code> | <code>xscale set</code> |
 | **`yscale`** <code>yscale('linear'&#124;'log')</code> | Set the y-axis scale. | <code>clf; plot(1:3); yscale('log'); r = 'yscale set';</code> | <code>yscale set</code> |
 | **`view`** <code>view(az,el) &#124; view(2&#124;3)</code> | Set the 3-D camera view. | <code>clf; plot3(1:3,1:3,1:3); view(2); r = 'view set';</code> | <code>view set</code> |
-| **`colormap`** <code>colormap(map)</code> | Set or read the figure colormap. | <code>clf; imagesc(magic(3)); colormap(parula(4)); r = colormap;</code> | <code>parula</code> |
+| **`colormap`** <code>colormap(map)</code> | Set the figure colormap by name or n-by-3 matrix, or read it back as a matrix. | <code>clf; imagesc(magic(3)); colormap(parula(4)); r = size(colormap);</code> | <code>[4 3]</code> |
 | **`colorbar`** <code>colorbar([on&#124;off])</code> | Show a colorbar. | <code>clf; imagesc(magic(3)); colorbar; r = 'colorbar shown';</code> | <code>colorbar shown</code> |
 | **`lighting`** <code>lighting flat&#124;gouraud&#124;none</code> | Set surface lighting. | <code>clf; surf(magic(3)); lighting flat; r = 'lighting set';</code> | <code>lighting set</code> |
 | **`light`** <code>light</code> | Add a light source. | <code>clf; surf(magic(3)); light; r = 'light added';</code> | <code>light added</code> |
@@ -1206,6 +1206,17 @@ files or depend on the host platform use a descriptive output.
 | **`hsv`** <code>hsv([n])</code> | HSV colormap. | <code>r = size(hsv(4));</code> | <code>[4 3]</code> |
 | **`parula`** <code>parula([n])</code> | Parula colormap. | <code>r = size(parula(4));</code> | <code>[4 3]</code> |
 | **`cool`** <code>cool([n])</code> | Cool colormap. | <code>r = size(cool(4));</code> | <code>[4 3]</code> |
+| **`jet`** <code>jet([n])</code> | Jet colormap (blue to red through cyan and yellow). | <code>r = size(jet(4));</code> | <code>[4 3]</code> |
+| **`hot`** <code>hot([n])</code> | Hot colormap (black, red, yellow, white). | <code>r = size(hot(4));</code> | <code>[4 3]</code> |
+| **`gray`** <code>gray([n])</code> | Grayscale colormap. | <code>r = size(gray(4));</code> | <code>[4 3]</code> |
+| **`bone`** <code>bone([n])</code> | Bone colormap (gray with a blue tint). | <code>r = size(bone(4));</code> | <code>[4 3]</code> |
+| **`copper`** <code>copper([n])</code> | Copper colormap (black to copper). | <code>r = size(copper(4));</code> | <code>[4 3]</code> |
+| **`pink`** <code>pink([n])</code> | Pink colormap (sepia tones). | <code>r = size(pink(4));</code> | <code>[4 3]</code> |
+| **`spring`** <code>spring([n])</code> | Spring colormap (magenta to yellow). | <code>r = size(spring(4));</code> | <code>[4 3]</code> |
+| **`summer`** <code>summer([n])</code> | Summer colormap (green to yellow). | <code>r = size(summer(4));</code> | <code>[4 3]</code> |
+| **`autumn`** <code>autumn([n])</code> | Autumn colormap (red to yellow). | <code>r = size(autumn(4));</code> | <code>[4 3]</code> |
+| **`winter`** <code>winter([n])</code> | Winter colormap (blue to green). | <code>r = size(winter(4));</code> | <code>[4 3]</code> |
+| **`white`** <code>white([n])</code> | All-white colormap. | <code>r = size(white(4));</code> | <code>[4 3]</code> |
 | **`pie`** <code>pie(x[,labels])</code> | Pie chart. | <code>clf; pie([1 2 3]); r = gcf;</code> | <code>[1]</code> |
 | **`contour`** <code>contour(Z[,n])</code> | Contour plot. | <code>clf; contour(magic(3)); r = gcf;</code> | <code>[1]</code> |
 | **`plot3`** <code>plot3(x,y,z[,spec])</code> | 3-D line plot. | <code>clf; plot3(1:3,1:3,1:3); r = gcf;</code> | <code>[1]</code> |

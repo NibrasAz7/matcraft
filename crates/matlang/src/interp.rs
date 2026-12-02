@@ -8999,13 +8999,34 @@ impl Session {
                 }
             }
             "colormap" => {
+                // colormap(name) / colormap name / colormap(M) set the map;
+                // cmap = colormap reads it back as an n-by-3 table.
                 let v = self.eval_args(args)?;
-                if let Some(Value::Str(s)) = v.first() {
-                    let cm = matplot::Colormap::named(s).ok_or_else(|| LangError::new(format!("unknown colormap '{s}'"), 0))?;
-                    self.figure_mut().cmap = cm;
-                    return Ok(None);
+                match v.first() {
+                    Some(Value::Str(s)) => {
+                        let cm = matplot::Colormap::named(s).ok_or_else(|| LangError::new(format!("unknown colormap '{s}'"), 0))?;
+                        self.figure_mut().cmap = cm;
+                        Ok(None)
+                    }
+                    Some(other) => {
+                        let m = other.to_matrix()?;
+                        if m.cols() != 3 || m.rows() == 0 {
+                            return Err(LangError::new("colormap: a colormap matrix must be n-by-3 with values in [0, 1]", 0));
+                        }
+                        let mut tab = Vec::with_capacity(m.rows());
+                        for r in 0..m.rows() {
+                            let c = |k: usize| m.get(r, k).unwrap_or(f64::NAN);
+                            let (cr, cg, cb) = (c(0), c(1), c(2));
+                            if ![cr, cg, cb].iter().all(|x| (0.0..=1.0).contains(x)) {
+                                return Err(LangError::new("colormap: a colormap matrix must be n-by-3 with values in [0, 1]", 0));
+                            }
+                            tab.push(matplot::Rgb((cr * 255.0).round() as u8, (cg * 255.0).round() as u8, (cb * 255.0).round() as u8));
+                        }
+                        self.figure_mut().cmap = matplot::Colormap::Custom(tab.into());
+                        Ok(None)
+                    }
+                    None => Ok(Some(Value::Mat(rgb_table_matrix(&self.figure_mut().cmap.table(256))))),
                 }
-                Ok(Some(Value::Str(self.figure_mut().cmap.name().to_string())))
             }
             "colorbar" => {
                 let v = self.eval_args(args)?;
@@ -9955,34 +9976,18 @@ impl Session {
                 self.print_buf.push_str(&format!("wrote {file} ({} bytes)\n", bytes.len()));
                 Ok(None)
             }
-            "hsv" | "parula" | "cool" => {
+            "hsv" | "parula" | "cool" | "jet" | "hot" | "gray" | "bone" | "copper" | "pink" | "spring" | "summer" | "autumn" | "winter" | "white" => {
+                // The n-by-3 colormap table (n defaults to 256, MATLAB's
+                // default colormap length).
                 let v = self.eval_args(args)?;
-                let n = v.first().map(|x| x.scalar()).transpose()?.unwrap_or(64.0).max(1.0) as usize;
-                let mut out = Matrix::zeros(n, 3);
-                for i in 0..n {
-                    let t = if n > 1 { i as f64 / (n - 1) as f64 } else { 0.0 };
-                    let rgb = match name {
-                        "parula" => matplot::Colormap::Parula.map(t),
-                        "cool" => matplot::Rgb((t * 255.0) as u8, ((1.0 - t) * 255.0) as u8, 255),
-                        _ => {
-                            let h = t * 6.0;
-                            let x = 1.0 - (h % 2.0 - 1.0).abs();
-                            let (r, g, b) = match h as usize {
-                                0 => (1.0, x, 0.0),
-                                1 => (x, 1.0, 0.0),
-                                2 => (0.0, 1.0, x),
-                                3 => (0.0, x, 1.0),
-                                4 => (x, 0.0, 1.0),
-                                _ => (1.0, 0.0, x),
-                            };
-                            matplot::Rgb((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8)
-                        }
-                    };
-                    let _ = out.set(i, 0, rgb.0 as f64 / 255.0);
-                    let _ = out.set(i, 1, rgb.1 as f64 / 255.0);
-                    let _ = out.set(i, 2, rgb.2 as f64 / 255.0);
+                let n = v.first().map(|x| x.scalar()).transpose()?.unwrap_or(256.0);
+                if !(n.is_finite() && n >= 0.0) {
+                    return Err(LangError::new(format!("{name}: the length must be a non-negative integer"), 0));
                 }
-                Ok(Some(Value::Mat(out)))
+                let n = n as usize;
+                check_elems(n.saturating_mul(3))?;
+                let tab = matplot::colormap_table(name, n).ok_or_else(|| LangError::new(format!("unknown colormap '{name}'"), 0))?;
+                Ok(Some(Value::Mat(rgb_table_matrix(&tab))))
             }
             "dendrogram" => {
                 let v = self.eval_args(args)?;
@@ -11294,6 +11299,11 @@ impl Session {
                     out.push(out.last().cloned().unwrap_or(Value::Num(0.0)));
                 }
                 out
+            }
+            // `[az, el] = view` — the current camera as two scalars.
+            "view" if nout >= 2 && args.is_empty() => {
+                let (az, el) = self.figure_mut().view;
+                vec![Value::Num(az), Value::Num(el)]
             }
             "meshgrid" => {
                 let v = self.eval_args(args)?;
@@ -16924,6 +16934,17 @@ fn ccmp(a: &CMatrix, b: &CMatrix, f: impl Fn(CNum, CNum) -> bool) -> Result<Valu
 
 /// Guard against user-driven allocation bombs (`zeros(1e9)`, `A(1e9)=1`,
 /// `linspace(0,1,1e12)`): the count is the elements about to be allocated.
+/// An RGB table as the n-by-3 matrix of [0, 1] values MATLAB colormaps use.
+fn rgb_table_matrix(tab: &[matplot::Rgb]) -> Matrix {
+    let mut m = Matrix::zeros(tab.len(), 3);
+    for (r, c) in tab.iter().enumerate() {
+        let _ = m.set(r, 0, f64::from(c.0) / 255.0);
+        let _ = m.set(r, 1, f64::from(c.1) / 255.0);
+        let _ = m.set(r, 2, f64::from(c.2) / 255.0);
+    }
+    m
+}
+
 fn check_elems(n: usize) -> Result<(), LangError> {
     if n > MAX_ELEMS {
         return Err(LangError::new("allocation exceeds limit", 0));
@@ -17950,6 +17971,17 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "hsv",
     "parula",
     "cool",
+    "jet",
+    "hot",
+    "gray",
+    "bone",
+    "copper",
+    "pink",
+    "spring",
+    "summer",
+    "autumn",
+    "winter",
+    "white",
     "gcf",
     "clf",
     "close",
@@ -19762,6 +19794,27 @@ mod tests {
         s.run("bar([3 5 2 7]);").unwrap();
         let (x0, x1, _, _) = matplot::view_limits(&s.figures()[0]);
         assert!(x0 < 0.6 && x1 > 4.4, "{x0} {x1}");
+    }
+
+    #[test]
+    fn colormap_tables_names_and_matrices() {
+        let mut s = Session::new();
+        s.run("c = cool(3); j = size(jet); clf; imagesc(magic(3)); colormap(hot(4)); r = colormap; colormap summer; n = size(colormap);").unwrap();
+        // cool = [t, 1-t, 1] at t = 0, 0.5, 1 (8-bit rounded).
+        let c = mat_of(&s, "c");
+        let want = [0.0, 128.0 / 255.0, 1.0, 1.0, 128.0 / 255.0, 0.0, 1.0, 1.0, 1.0];
+        assert!(c.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9), "{c:?}");
+        assert_eq!(mat_of(&s, "j"), vec![256.0, 3.0]);
+        // A matrix colormap keeps its rows; a name gives 256.
+        match s.get("r") {
+            Some(Value::Mat(m)) => assert_eq!(m.shape(), (4, 3)),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(mat_of(&s, "n"), vec![256.0, 3.0]);
+        assert!(s.run("colormap([1 2 3])").is_err());
+        assert!(s.run("colormap('nosuchmap')").is_err());
+        // Values outside [0, 1] are rejected.
+        assert!(s.run("colormap([0 0 2])").is_err());
     }
 
     #[test]
