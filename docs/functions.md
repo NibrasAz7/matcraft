@@ -57,7 +57,7 @@ files or depend on the host platform use a descriptive output.
 - [image io](#image-io) — 4 functions
 - [workspace/env](#workspace-env) — 38 functions
 - [files/path](#files-path) — 21 functions
-- [plotting](#plotting) — 127 functions
+- [plotting](#plotting) — 130 functions
 
 ## construction
 
@@ -1147,6 +1147,9 @@ files or depend on the host platform use a descriptive output.
 | **`feather`** <code>feather(u,v) &#124; feather(z)</code> | Arrows from equally spaced points along the x axis. | <code>clf; feather([1 -1],[1 1]); r = gcf;</code> | <code>[1]</code> |
 | **`bubblechart`** <code>bubblechart(x,y,sz[,c])</code> | Filled bubbles whose diameters run from 5 to 20 points over the range of sz. | <code>clf; bubblechart(1:3,[2 1 3],[1 5 10]); r = gcf;</code> | <code>[1]</code> |
 | **`gscatter`** <code>gscatter(x,y,g[,clr,sym,siz])</code> | Scatter plot with one colour per group and a legend of the groups. | <code>clf; gscatter([1 2 3],[1 2 3],{'a','b','a'}); r = gcf;</code> | <code>[1]</code> |
+| **`swarmchart`** <code>swarmchart(x,y[,sz,c],'XJitter',mode,'XJitterWidth',w)</code> | Scatter plot whose points spread sideways around each x value, widest where y is densest (`'density'`, `'rand'`, `'randn'` or `'none'`). | <code>clf; swarmchart([1 1 1 2 2],[1 2 3 1 2]); r = gcf;</code> | <code>[1]</code> |
+| **`plotmatrix`** <code>plotmatrix(X[,Y][,spec])</code> | Grid of scatter plots of the columns of Y against the columns of X; with X alone, histograms on the diagonal. | <code>clf; plotmatrix(magic(4)); r = gcf;</code> | <code>[1]</code> |
+| **`scatterhist`** <code>scatterhist(x,y)</code> | Scatter plot with the histogram of x above it and of y to its right. | <code>clf; scatterhist([1 2 3 4],[2 1 4 3]); r = gcf;</code> | <code>[1]</code> |
 | **`alpha`** <code>alpha(a)</code> | Face opacity of the surfaces, patches and bars in the current axes. | <code>clf; surf(peaks(5)); alpha(0.5); r = gcf;</code> | <code>[1]</code> |
 | **`camlight`** <code>camlight([pos])</code> | Light the surfaces in the current axes. | <code>clf; surf(peaks(5)); camlight; r = gcf;</code> | <code>[1]</code> |
 | **`material`** <code>material(style)</code> | Accepted for compatibility; the lighting reflectance is fixed. | <code>clf; surf(peaks(5)); material dull; r = gcf;</code> | <code>[1]</code> |

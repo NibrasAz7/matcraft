@@ -9074,6 +9074,167 @@ impl Session {
                 }
                 Ok(Some(Value::Num(n)))
             }
+            "swarmchart" => {
+                // swarmchart(x, y[, sz, c], ..., 'XJitter', mode,
+                // 'XJitterWidth', w): a scatter plot whose points spread
+                // sideways around each x value, widest where y is densest.
+                let mut v = self.eval_args(args)?;
+                let mut mode = "density".to_string();
+                let mut width: Option<f64> = None;
+                let mut i = 0;
+                while i + 1 < v.len() {
+                    let key = match &v[i] {
+                        Value::Str(k) => k.to_ascii_lowercase(),
+                        _ => {
+                            i += 1;
+                            continue;
+                        }
+                    };
+                    match key.as_str() {
+                        "xjitter" => {
+                            mode = match &v[i + 1] {
+                                Value::Str(m) => m.to_ascii_lowercase(),
+                                _ => return Err(LangError::new("swarmchart: 'XJitter' takes 'none', 'density', 'rand' or 'randn'", 0)),
+                            };
+                            if !matches!(mode.as_str(), "none" | "density" | "rand" | "randn") {
+                                return Err(LangError::new(format!("swarmchart: unknown 'XJitter' mode '{mode}'"), 0));
+                            }
+                            v.drain(i..i + 2);
+                        }
+                        "xjitterwidth" => {
+                            let w = v[i + 1].scalar()?;
+                            if !(w.is_finite() && w >= 0.0) {
+                                return Err(LangError::new("swarmchart: 'XJitterWidth' must be a non-negative number", 0));
+                            }
+                            width = Some(w);
+                            v.drain(i..i + 2);
+                        }
+                        _ => i += 1,
+                    }
+                }
+                if v.len() < 2 {
+                    return Err(LangError::new("swarmchart needs x and y", 0));
+                }
+                let (x, y) = (v[0].to_matrix()?, v[1].to_matrix()?);
+                if x.numel() != y.numel() {
+                    return Err(LangError::new("swarmchart: x and y must have the same number of elements", 0));
+                }
+                let mut ux: Vec<f64> = x.data().iter().copied().filter(|a| a.is_finite()).collect();
+                ux.sort_by(f64::total_cmp);
+                ux.dedup();
+                // Default spread: 90% of the closest spacing of the x values.
+                let w = width.unwrap_or_else(|| ux.windows(2).map(|p| p[1] - p[0]).fold(f64::INFINITY, f64::min).min(1.0) * 0.9);
+                let w = if w.is_finite() { w } else { 0.9 };
+                let mut xj = x.data().to_vec();
+                for &g in &ux {
+                    let idx: Vec<usize> = (0..xj.len()).filter(|&k| x.data()[k] == g).collect();
+                    let ys: Vec<f64> = idx.iter().map(|&k| y.data()[k]).collect();
+                    // Gaussian kernel density of y in this group (normal
+                    // reference bandwidth), scaled to 1 at its peak.
+                    let n = ys.len() as f64;
+                    let mean = ys.iter().sum::<f64>() / n;
+                    let sd = (ys.iter().map(|a| (a - mean).powi(2)).sum::<f64>() / (n - 1.0).max(1.0)).sqrt();
+                    let h = if sd > 0.0 { 1.06 * sd * n.powf(-0.2) } else { 1.0 };
+                    let dens: Vec<f64> = ys.iter().map(|a| ys.iter().map(|b| (-0.5 * ((a - b) / h).powi(2)).exp()).sum::<f64>()).collect();
+                    let peak = dens.iter().cloned().fold(0.0, f64::max).max(f64::MIN_POSITIVE);
+                    for (j, &k) in idx.iter().enumerate() {
+                        let off = match mode.as_str() {
+                            "none" => 0.0,
+                            "rand" => (self.next_f64() - 0.5) * w,
+                            "randn" => {
+                                // Box-Muller, clipped to the band.
+                                let (u1, u2) = (self.next_f64().max(f64::MIN_POSITIVE), self.next_f64());
+                                ((-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos() * w / 6.0).clamp(-w / 2.0, w / 2.0)
+                            }
+                            _ => (self.next_f64() - 0.5) * w * dens[j] / peak,
+                        };
+                        xj[k] = g + off;
+                    }
+                }
+                v[0] = Value::Mat(Matrix::row_vector(xj));
+                v[1] = Value::Mat(Matrix::row_vector(y.data().to_vec()));
+                self.scatter_value(v, false)?;
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
+            "plotmatrix" => {
+                // plotmatrix(X[, Y][, spec]): a grid of scatter plots, the
+                // columns of Y against the columns of X; with X alone, the
+                // diagonal holds histograms of each column.
+                let v = self.eval_args(args)?;
+                let nnum = v.iter().take_while(|a| matches!(a, Value::Mat(_) | Value::Num(_))).count();
+                let spec_txt = match v.get(nnum) {
+                    Some(Value::Str(t)) => t.clone(),
+                    _ => ".".to_string(),
+                };
+                let as_cols = |m: Matrix| if m.rows() == 1 { m.transpose() } else { m };
+                let (x, y, diag) = match nnum {
+                    1 => {
+                        let x = as_cols(v[0].to_matrix()?);
+                        (x.clone(), x, true)
+                    }
+                    2 => (as_cols(v[0].to_matrix()?), as_cols(v[1].to_matrix()?), false),
+                    _ => return Err(LangError::new("plotmatrix needs X, or X and Y", 0)),
+                };
+                if x.rows() != y.rows() {
+                    return Err(LangError::new("plotmatrix: X and Y must have the same number of rows", 0));
+                }
+                let (p, q) = (x.cols(), y.cols());
+                if p == 0 || q == 0 || p.saturating_mul(q) > 400 {
+                    return Err(LangError::new("plotmatrix: between 1 and 400 panels", 0));
+                }
+                let col = |m: &Matrix, j: usize| (0..m.rows()).map(|r| m.get(r, j).unwrap_or(f64::NAN)).collect::<Vec<f64>>();
+                self.figure_mut().clear();
+                for i in 0..q {
+                    for j in 0..p {
+                        self.figure_mut().subplot(q, p, &[i * p + j + 1]);
+                        if diag && i == j {
+                            self.builtin_values("histogram", vec![Value::Mat(Matrix::col_vector(col(&x, j)))], 1)?;
+                        } else {
+                            let mut spec = matplot::LineSpec::parse(&spec_txt);
+                            spec.dash = matplot::DashStyle::None;
+                            if spec.marker.is_none() {
+                                spec.marker = Some(matplot::Marker::Point);
+                            }
+                            spec.color = spec.color.or(Some(matplot::CYCLE[0]));
+                            self.figure_mut().push(SeriesKind::Line, col(&x, j), col(&y, i), spec);
+                        }
+                    }
+                }
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
+            "scatterhist" => {
+                // scatterhist(x, y): a scatter plot with the histogram of x
+                // above it and the histogram of y on its right, sharing its
+                // axis limits.
+                let v = self.eval_args(args)?;
+                if v.len() < 2 {
+                    return Err(LangError::new("scatterhist needs x and y", 0));
+                }
+                let (x, y) = (v[0].to_matrix()?, v[1].to_matrix()?);
+                if x.numel() != y.numel() {
+                    return Err(LangError::new("scatterhist: x and y must have the same number of elements", 0));
+                }
+                let auto = HistOptions { method: "auto".into(), norm: "count".into(), ..HistOptions::default() };
+                let (nx, ex, _) = hist_bins(x.data(), &auto)?;
+                let (ny, ey, _) = hist_bins(y.data(), &auto)?;
+                let mids = |e: &[f64]| Value::Mat(Matrix::row_vector(e.windows(2).map(|w| (w[0] + w[1]) / 2.0).collect()));
+                let main: [usize; 9] = [5, 6, 7, 9, 10, 11, 13, 14, 15];
+                self.figure_mut().clear();
+                self.figure_mut().subplot(4, 4, &main);
+                self.scatter_value(
+                    vec![Value::Mat(Matrix::row_vector(x.data().to_vec())), Value::Mat(Matrix::row_vector(y.data().to_vec()))],
+                    false,
+                )?;
+                let [xl, yl, _] = matplot::axis_limits(self.figure_mut());
+                self.figure_mut().subplot(4, 4, &[1, 2, 3]);
+                self.builtin_values("bar", vec![mids(&ex), Value::Mat(Matrix::row_vector(nx)), Value::Num(1.0)], 1)?;
+                self.figure_mut().xlim = Some(xl);
+                self.figure_mut().subplot(4, 4, &[8, 12, 16]);
+                self.builtin_values("barh", vec![mids(&ey), Value::Mat(Matrix::row_vector(ny)), Value::Num(1.0)], 1)?;
+                self.figure_mut().ylim = Some(yl);
+                self.figure_mut().subplot(4, 4, &main);
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
             "bar3" => {
                 // bar3(Z[, width]): one solid bar per element, columns of Z
                 // along x, rows along y, each column in its own colour.
@@ -18958,6 +19119,9 @@ const QUIET_AS_STATEMENT: &[&str] = &[
     "histogram2",
     "ribbon",
     "slice",
+    "swarmchart",
+    "plotmatrix",
+    "scatterhist",
 ];
 
 pub const BUILTIN_NAMES: &[&str] = &[
@@ -19607,6 +19771,9 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "errorbar",
     "histogram",
     "histcounts2",
+    "swarmchart",
+    "plotmatrix",
+    "scatterhist",
     "bar3",
     "histogram2",
     "ribbon",
@@ -21565,6 +21732,37 @@ mod tests {
         let look = matplot::SurfaceLook::of(&s.figures()[3].series[0], matplot::Shading::Faceted);
         let (face, edge) = look.colors(matplot::Rgb(10, 20, 30), 1.0);
         assert_eq!((face, edge), (Some(matplot::Rgb(255, 255, 255)), Some(matplot::Rgb(10, 20, 30))));
+    }
+
+    #[test]
+    fn swarm_scatter_matrix_and_marginal_histograms() {
+        let mut s = Session::new();
+        // swarmchart keeps y, spreads x within the band around each value.
+        s.run("swarmchart([1 1 1 1 2 2], [1 2 2 3 5 6]);").unwrap();
+        let f = &s.figures()[0];
+        assert_eq!(f.series[0].y, vec![1.0, 2.0, 2.0, 3.0, 5.0, 6.0]);
+        assert!(f.series[0].x.iter().zip([1.0, 1.0, 1.0, 1.0, 2.0, 2.0]).all(|(a, b)| (a - b).abs() <= 0.45));
+        assert!(f.series[0].x.iter().zip([1.0, 1.0, 1.0, 1.0]).any(|(a, b)| a != &b));
+        s.run("figure; swarmchart([1 1 2], [1 2 3], 'XJitter', 'none');").unwrap();
+        assert_eq!(s.figures()[1].series[0].x, vec![1.0, 1.0, 2.0]);
+        assert!(s.run("swarmchart(1, 1, 'XJitter', 'wobble')").is_err());
+        // plotmatrix(X): p-by-p panels, histograms on the diagonal.
+        s.run("figure; plotmatrix([1 2 3; 2 3 1; 4 1 2; 3 3 3]);").unwrap();
+        let f = &s.figures()[2];
+        let sub = f.sub.as_ref().unwrap();
+        assert_eq!((sub.rows, sub.cols, sub.tiles.len() + 1), (3, 3, 9));
+        // plotmatrix(X, Y): Y columns down, X columns across.
+        s.run("figure; plotmatrix([1 2; 3 4], [5; 6]);").unwrap();
+        let f = &s.figures()[3];
+        assert_eq!(f.sub.as_ref().map(|t| (t.rows, t.cols)), Some((1, 2)));
+        assert_eq!((f.series[0].x.clone(), f.series[0].y.clone()), (vec![2.0, 4.0], vec![5.0, 6.0]));
+        // scatterhist: the scatter axes stays current; the margins share
+        // its limits.
+        s.run("figure; scatterhist([1 2 3 4 5], [2 1 4 3 5]); xl = xlim;").unwrap();
+        let f = &s.figures()[4];
+        assert_eq!(f.series[0].x, vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+        let top = f.sub.as_ref().unwrap().tiles.iter().find(|t| t.r0 == 0).unwrap();
+        assert_eq!(top.axes.xlim.map(|(a, b)| vec![a, b]), Some(mat_of(&s, "xl")));
     }
 
     #[test]
