@@ -9119,9 +9119,24 @@ impl Session {
                         match s.as_str() {
                             "ij" => fig.yrev = true,
                             "xy" => fig.yrev = false,
+                            "off" => fig.axis_off = true,
+                            "on" => fig.axis_off = false,
+                            "equal" => fig.equal_aspect = true,
+                            // Equal units with limits fitted to the data.
+                            "image" => {
+                                fig.equal_aspect = true;
+                                fig.xlim = None;
+                                fig.ylim = None;
+                            }
+                            "normal" => {
+                                fig.equal_aspect = false;
+                                fig.xlim = None;
+                                fig.ylim = None;
+                                fig.zlim = None;
+                            }
                             // Automatic limits; the axis directions (`axis ij`,
                             // reversed limits) stay as they are.
-                            "auto" | "normal" | "tight" => {
+                            "auto" | "tight" => {
                                 fig.xlim = None;
                                 fig.ylim = None;
                                 fig.zlim = None;
@@ -9297,11 +9312,22 @@ impl Session {
                     }
                     _ => return Err(LangError::new(format!("{name} needs (C) or (x,y,C)"), 0)),
                 };
-                let (rows, cols) = cm.shape();
-                check_elems(rows.saturating_mul(cols))?;
                 if !self.figure_mut().hold {
                     self.figure_mut().reset_axes();
                 }
+                // An M-by-N-by-3 array is a true-colour image, not data to
+                // map through the colormap.
+                if cm.dims().len() == 3 && cm.dims().get(2) == Some(&3) {
+                    let (rows, cols, rgba) = rgba_from_matrix(&cm, None)?;
+                    let xv = if xv.len() == cols { xv } else { (1..=cols).map(|k| k as f64).collect() };
+                    let yv = if yv.len() == rows { yv } else { (1..=rows).map(|k| k as f64).collect() };
+                    let fig = self.figure_mut();
+                    fig.yrev = true;
+                    fig.push_rgba(xv, yv, rows, cols, rgba);
+                    return Ok(None);
+                }
+                let (rows, cols) = cm.shape();
+                check_elems(rows.saturating_mul(cols))?;
                 {
                     let fig = self.figure_mut();
                     fig.yrev = true;
@@ -9436,6 +9462,9 @@ impl Session {
                     let xv: Vec<f64> = (1..=cols).map(|k| k as f64).collect();
                     let yv: Vec<f64> = (1..=rows).map(|k| k as f64).collect();
                     fig.push_rgba(xv, yv, rows, cols, rgba);
+                    // MATLAB's imshow hides the axes and keeps pixels square.
+                    fig.axis_off = true;
+                    fig.equal_aspect = true;
                 }
                 // `h = imshow(…)` yields the hosting figure handle.
                 Ok(Some(Value::Num(self.cur_fig as f64)))
@@ -14516,7 +14545,8 @@ impl Session {
                 for r in 0..h {
                     for c in 0..w {
                         for k in 0..ch {
-                            let x = m.get_nd(&[r, c, k]).unwrap_or(0.0);
+                            // A 2-D (grayscale) matrix has no third index.
+                            let x = if ch == 1 { m.get(r, c) } else { m.get_nd(&[r, c, k]) }.unwrap_or(0.0);
                             px.push((x * scale).round().clamp(0.0, 255.0) as u8);
                         }
                     }
@@ -20149,6 +20179,55 @@ mod tests {
         s.run("bar([3 5 2 7]);").unwrap();
         let (x0, x1, _, _) = matplot::view_limits(&s.figures()[0]);
         assert!(x0 < 0.6 && x1 > 4.4, "{x0} {x1}");
+    }
+
+    #[test]
+    fn image_files_resize_and_threshold() {
+        let dir = std::env::temp_dir().join(format!("matcraft_img_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("gray.png").to_string_lossy().replace('\\', "/");
+        let mut s = Session::new();
+        // A 2-D image round-trips (it was written as all zeros).
+        s.run(&format!("imwrite(uint8(200*ones(4,6)), '{f}'); g = imread('{f}'); v = g(2,3); sz = size(g);")).unwrap();
+        assert_eq!(s.get("v"), Some(&Value::Num(200.0)));
+        assert_eq!(mat_of(&s, "sz"), vec![4.0, 6.0]);
+        let _ = std::fs::remove_file(&f);
+        let _ = std::fs::remove_dir(&dir);
+        // NaN in the output size keeps the aspect ratio.
+        s.run("r = size(imresize(zeros(48, 64), [12 NaN])); c = size(imresize(zeros(48, 64), [NaN 16]));").unwrap();
+        assert_eq!(mat_of(&s, "r"), vec![12.0, 16.0]);
+        assert_eq!(mat_of(&s, "c"), vec![12.0, 16.0]);
+        assert!(s.run("imresize(zeros(4), [NaN NaN])").is_err());
+        // 0-255 data thresholds on the same scale as its Otsu level.
+        s.run("b = imbinarize([10 20 200 210]);").unwrap();
+        assert_eq!(mat_of(&s, "b"), vec![0.0, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn imshow_image_and_axis_shape() {
+        let mut s = Session::new();
+        // imshow hides the axes and keeps pixels square.
+        s.run("clf; imshow(magic(4), []);").unwrap();
+        let fig = &s.figures()[0];
+        assert!(fig.axis_off && fig.equal_aspect);
+        let (_, _, w, h) = matplot::axes_rect(fig);
+        assert!((w - h).abs() < 1e-6, "{w} {h}");
+        let svg = matplot::to_svg(fig);
+        assert!(svg.contains("image-rendering=\"optimizeSpeed\""));
+        assert!(!svg.contains("text-anchor=\"end\""), "no tick labels");
+        // image() of an M-by-N-by-3 array is true colour.
+        s.run("clf; image(cat(3, ones(2), zeros(2), zeros(2)));").unwrap();
+        assert_eq!(s.figures()[0].series[0].kind, matplot::SeriesKind::ImageRgb);
+        assert_eq!(s.figures()[0].series[0].rgba.as_ref().map(|p| p[..4].to_vec()), Some(vec![255, 0, 0, 255]));
+        // axis equal: a 2:1 data range gives a 2:1 box; axis normal undoes it.
+        s.run("clf; plot([0 2], [0 1]); axis equal;").unwrap();
+        let (_, _, w, h) = matplot::axes_rect(&s.figures()[0]);
+        let (x0, x1, y0, y1) = matplot::view_limits(&s.figures()[0]);
+        assert!(((w / h) - (x1 - x0) / (y1 - y0)).abs() < 1e-6);
+        s.run("axis normal; axis off;").unwrap();
+        assert!(!s.figures()[0].equal_aspect && s.figures()[0].axis_off);
+        s.run("axis on").unwrap();
+        assert!(!s.figures()[0].axis_off);
     }
 
     #[test]

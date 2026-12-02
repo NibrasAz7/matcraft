@@ -346,9 +346,18 @@ impl Session {
                     let s = spec.data().first().copied().unwrap_or(1.0).max(0.0);
                     ((rows as f64 * s).round().max(1.0) as usize, (cols as f64 * s).round().max(1.0) as usize)
                 } else {
-                    let r = spec.data().first().copied().unwrap_or(rows as f64).max(1.0) as usize;
-                    let c = spec.data().get(1).copied().unwrap_or(cols as f64).max(1.0) as usize;
-                    (r, c)
+                    // [rows cols]; one of them NaN keeps the aspect ratio.
+                    let (r, c) = (spec.data().first().copied().unwrap_or(f64::NAN), spec.data().get(1).copied().unwrap_or(f64::NAN));
+                    let (r, c) = match (r.is_nan(), c.is_nan()) {
+                        (false, false) => (r, c),
+                        (false, true) => (r, cols as f64 * r / rows.max(1) as f64),
+                        (true, false) => (rows as f64 * c / cols.max(1) as f64, c),
+                        (true, true) => return Err(LangError::new("imresize: at most one of the output dimensions may be NaN", 0)),
+                    };
+                    if !(r.is_finite() && c.is_finite()) {
+                        return Err(LangError::new("imresize: the output size must be finite", 0));
+                    }
+                    (r.round().max(1.0) as usize, c.round().max(1.0) as usize)
                 };
                 check_elems(out_rows.saturating_mul(out_cols).saturating_mul(3))?;
                 Ok(vec![mat_or_num(resize_image(&m, out_rows, out_cols, interp)?)])
@@ -547,10 +556,15 @@ impl Session {
                     _ => otsu_threshold(&m)?,
                 };
                 let g = rgb2gray_matrix(&m)?;
+                // The level is normalized to [0, 1]; 0-255 data (an 8-bit
+                // image held as doubles) is compared on the same scale, as
+                // `graythresh` measures it.
+                let maxv = g.data().iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let scale = if maxv > 1.0 { 255.0 } else { 1.0 };
                 let mut out = Matrix::zeros(g.rows(), g.cols());
                 for r in 0..g.rows() {
                     for c in 0..g.cols() {
-                        let _ = out.set(r, c, if g.get(r, c).unwrap_or(0.0) > t { 1.0 } else { 0.0 });
+                        let _ = out.set(r, c, if g.get(r, c).unwrap_or(0.0) / scale > t { 1.0 } else { 0.0 });
                     }
                 }
                 Ok(vec![mat_or_num(out)])

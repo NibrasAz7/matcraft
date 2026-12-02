@@ -312,6 +312,11 @@ pub struct Axes {
     pub lighting: bool,
     /// `shading faceted|flat|interp` — how surf faces and edges are coloured.
     pub shading: Shading,
+    /// `axis off` (and `imshow`): no ticks, box or axis labels; the title stays.
+    pub axis_off: bool,
+    /// `axis equal`/`axis image` (and `imshow`): one data unit is as long on
+    /// x as on y — the axes box shrinks to the data's aspect ratio.
+    pub equal_aspect: bool,
     /// `axis ij`/`imagesc`/`ylim([hi lo])` — y axis increases downward.
     pub yrev: bool,
     /// `xlim([hi lo])` — x axis increases leftward.
@@ -354,6 +359,8 @@ impl Axes {
         f.colorbar = self.colorbar;
         f.lighting = self.lighting;
         f.shading = self.shading;
+        f.axis_off = self.axis_off;
+        f.equal_aspect = self.equal_aspect;
         f.yrev = self.yrev;
         f.xrev = self.xrev;
         f.boxed = self.boxed;
@@ -392,6 +399,8 @@ impl Default for Axes {
             colorbar: false,
             lighting: false,
             shading: Shading::Faceted,
+            axis_off: false,
+            equal_aspect: false,
             yrev: false,
             xrev: false,
             boxed: true,
@@ -459,6 +468,11 @@ pub struct Figure {
     pub lighting: bool,
     /// `shading faceted|flat|interp` — how surf faces and edges are coloured.
     pub shading: Shading,
+    /// `axis off` (and `imshow`): no ticks, box or axis labels; the title stays.
+    pub axis_off: bool,
+    /// `axis equal`/`axis image` (and `imshow`): one data unit is as long on
+    /// x as on y — the axes box shrinks to the data's aspect ratio.
+    pub equal_aspect: bool,
     /// `imagesc`/`axis ij`/`ylim([hi lo])` — y axis increases downward.
     pub yrev: bool,
     /// `xlim([hi lo])` — x axis increases leftward.
@@ -637,6 +651,8 @@ impl Figure {
             colorbar: false,
             lighting: false,
             shading: Shading::Faceted,
+            axis_off: false,
+            equal_aspect: false,
             yrev: false,
             xrev: false,
             boxed: true,
@@ -694,6 +710,8 @@ impl Figure {
             colorbar: self.colorbar,
             lighting: self.lighting,
             shading: self.shading,
+            axis_off: self.axis_off,
+            equal_aspect: self.equal_aspect,
             yrev: self.yrev,
             xrev: self.xrev,
             boxed: self.boxed,
@@ -1132,7 +1150,24 @@ pub fn svg_size() -> (f64, f64) {
 /// A colorbar narrows it, exactly as `to_svg` draws it.
 pub fn axes_rect(fig: &Figure) -> (f64, f64, f64, f64) {
     let (ax, ay, aw, ah) = axes();
-    (ax, ay, aw - colorbar_room(fig), ah)
+    fit_axes(fig, ax, ay, aw - colorbar_room(fig), ah)
+}
+
+/// The 2-D axes box inside `(ax, ay, aw, ah)`: the whole rectangle, or
+/// for `axis equal`/`image` the largest centred box in which one x unit
+/// and one y unit have the same length on screen.
+fn fit_axes(fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64) -> (f64, f64, f64, f64) {
+    if !fig.equal_aspect || fig.xlog || fig.ylog || !is_xy_view(fig) {
+        return (ax, ay, aw, ah);
+    }
+    let (x0, x1, y0, y1) = view2d(fig);
+    let (xs, ys) = ((x1 - x0).abs(), (y1 - y0).abs());
+    if !(xs > 0.0 && ys > 0.0 && xs.is_finite() && ys.is_finite()) {
+        return (ax, ay, aw, ah);
+    }
+    let k = (aw / xs).min(ah / ys);
+    let (w, h) = (xs * k, ys * k);
+    (ax + (aw - w) / 2.0, ay + (ah - h) / 2.0, w, h)
 }
 
 /// Whether `colorbar` is on and something is colour-mapped (true-colour
@@ -1468,6 +1503,7 @@ fn draw_axes(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64, c
         draw_axes3d(o, fig, ax, ay, aw, ah, clip_id);
         return;
     }
+    let (ax, ay, aw, ah) = fit_axes(fig, ax, ay, aw, ah);
     // Axis transforms: identity or log10. Points that are non-positive under
     // a log axis are dropped when drawing.
     let tx = |v: f64| if fig.xlog { v.log10() } else { v };
@@ -1512,8 +1548,12 @@ fn draw_axes(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64, c
         }
         out
     };
-    let xticks = auto_ticks(&fig.xticks, &fig.xticklabels, x0, x1, fig.xlog);
-    let yticks = auto_ticks(&fig.yticks, &fig.yticklabels, y0, y1, fig.ylog);
+    // `axis off` hides ticks, tick labels, grid and box.
+    let (xticks, yticks) = if fig.axis_off {
+        (Vec::new(), Vec::new())
+    } else {
+        (auto_ticks(&fig.xticks, &fig.xticklabels, x0, x1, fig.xlog), auto_ticks(&fig.yticks, &fig.yticklabels, y0, y1, fig.ylog))
+    };
     for (t, lab) in &xticks {
         let p = if fig.xrev { ax + aw - (t - x0) / xspan * aw } else { ax + (t - x0) / xspan * aw };
         if fig.grid {
@@ -1547,8 +1587,8 @@ fn draw_axes(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64, c
         ));
     }
 
-    // Axes box (`box off` hides the frame).
-    if fig.boxed {
+    // Axes box (`box off` and `axis off` hide the frame).
+    if fig.boxed && !fig.axis_off {
         o.push_str(&format!(
             "<rect x=\"{ax:.2}\" y=\"{ay:.2}\" width=\"{aw:.2}\" height=\"{ah:.2}\" \
 fill=\"none\" stroke=\"{tick_col}\" stroke-width=\"1.2\"/>\n"
@@ -1723,9 +1763,14 @@ fill=\"{col}\" fill-opacity=\"0.75\" stroke=\"{col}\" stroke-width=\"1\"/>\n",
                         let (rx, rw) = (px0.min(px1), (px1 - px0).abs());
                         let (ry, rh) = (py0.min(py1), (py1 - py0).abs());
                         if rx.is_finite() && ry.is_finite() && rw > 0.0 && rh > 0.0 {
+                            // Scaled up, pixels stay crisp squares (MATLAB
+                            // shows image pixels unsmoothed); scaled down,
+                            // smoothing avoids aliasing.
+                            let crisp = rw >= cols as f64 && rh >= rows as f64;
+                            let render = if crisp { " image-rendering=\"optimizeSpeed\" style=\"image-rendering:pixelated\"" } else { "" };
                             o.push_str(&format!(
                                 "<image x=\"{rx:.2}\" y=\"{ry:.2}\" width=\"{rw:.2}\" height=\"{rh:.2}\" \
-preserveAspectRatio=\"none\" href=\"data:image/png;base64,{}\"/>\n",
+preserveAspectRatio=\"none\"{render} href=\"data:image/png;base64,{}\"/>\n",
                                 b64(&png)
                             ));
                         }
@@ -2045,7 +2090,7 @@ preserveAspectRatio=\"none\" href=\"data:image/png;base64,{}\"/>\n",
     }
     o.push_str("</g>\n");
 
-    draw_labels(o, fig, ax, ay, aw, ah);
+    draw_title_legend(o, fig, ax, ay, aw, ah, !fig.axis_off);
     draw_colorbar(o, fig, ax, ay, aw, ah);
 }
 
