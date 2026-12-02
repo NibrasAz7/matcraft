@@ -2053,6 +2053,16 @@ impl Session {
                 }
             }
             Stmt::Expr(e, suppress) => {
+                // A bare variable name displays under its own name and
+                // leaves `ans` alone (`x` echoes `x =`).
+                if let Expr::Ident(name) = e {
+                    if let Some(v) = self.var_get(name) {
+                        if !suppress {
+                            out.push_str(&format!("{name} =\n\n{}\n\n", fmt_value(v, self.fmt_long)));
+                        }
+                        return Ok(Flow::Normal);
+                    }
+                }
                 // A bare comma-separated list echoes each element through
                 // `ans` in turn, like M-code (`c{1:2}` prints ans twice).
                 for v in self.eval_multi(e)? {
@@ -19566,6 +19576,36 @@ mod tests {
     #[test]
     fn arithmetic() {
         assert!(run("x = 1 + 2 * 3").contains("x =\n\n   7"));
+    }
+
+    #[test]
+    fn unary_minus_binds_looser_than_power() {
+        let mut s = Session::new();
+        s.run("a = 2; b = 1; v1 = -a^2; v2 = -a.^2 - b.^2; v3 = 2^3^2; v4 = 2^-2; v5 = -2^-2; v6 = 2*-3^2; v7 = exp(-a.^2);").unwrap();
+        for (name, want) in [("v1", -4.0), ("v2", -5.0), ("v3", 64.0), ("v4", 0.25), ("v5", -0.25), ("v6", -18.0), ("v7", (-4.0f64).exp())] {
+            match s.get(name) {
+                Some(Value::Num(v)) => assert!((v - want).abs() < 1e-12, "{name} = {v}, want {want}"),
+                other => panic!("{name}: unexpected {other:?}"),
+            }
+        }
+        // Inside a matrix literal the sign still applies after the power.
+        s.run("m = [1 -2^2 3];").unwrap();
+        match s.get("m") {
+            Some(Value::Mat(m)) => assert_eq!(m.get(0, 1), Some(-4.0)),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bare_variable_echoes_its_own_name_and_keeps_ans() {
+        let mut s = Session::new();
+        let out = s.run("x = 3; ans = 7; x").unwrap();
+        assert!(out.contains("x =\n\n   3"), "{out}");
+        assert!(!out.contains("ans ="), "{out}");
+        assert_eq!(s.get("ans"), Some(&Value::Num(7.0)));
+        // An expression still goes through `ans`.
+        let out = s.run("x + 1").unwrap();
+        assert!(out.contains("ans =\n\n   4"), "{out}");
     }
 
     #[test]
