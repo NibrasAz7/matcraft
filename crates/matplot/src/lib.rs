@@ -2026,6 +2026,30 @@ fill=\"none\" stroke=\"{tick_col}\" stroke-width=\"1.2\"/>\n"
                     }
                 }
             }
+            SeriesKind::Image if image_is_curved(s) => {
+                // Curved pcolor grid: each cell a quadrilateral through its
+                // four grid points, black-edged when shading is faceted.
+                let (rows, cols) = s.zshape;
+                let (cl, ch) = caxis(fig);
+                let cspan = (ch - cl).abs().max(f64::EPSILON);
+                let at = |r: usize, c: usize| (s.x[c * (rows + 1) + r], s.y[c * (rows + 1) + r]);
+                for c in 0..cols {
+                    for r in 0..rows {
+                        let Some(&zv) = s.z.get(c * rows + r).filter(|v| v.is_finite()) else { continue };
+                        let corners = [at(r, c), at(r + 1, c), at(r + 1, c + 1), at(r, c + 1)];
+                        if !corners.iter().all(|p| p.0.is_finite() && p.1.is_finite()) {
+                            continue;
+                        }
+                        let fill = fig.cmap.map((zv - cl) / cspan).hex();
+                        let edge = if fig.shading == Shading::Faceted { "#000000".to_string() } else { fill.clone() };
+                        let mut d = String::new();
+                        for (k, p) in corners.iter().enumerate() {
+                            d.push_str(&format!("{}{:.2},{:.2}", if k == 0 { "M" } else { "L" }, sx(p.0), sy(p.1)));
+                        }
+                        o.push_str(&format!("<path d=\"{d}Z\" fill=\"{fill}\" stroke=\"{edge}\" stroke-width=\"0.5\"/>\n"));
+                    }
+                }
+            }
             SeriesKind::Image => {
                 let (rows, cols) = s.zshape;
                 let (cl, ch) = caxis(fig);
@@ -2593,7 +2617,14 @@ fn bar_geom(s: &Series, pos: &[f64]) -> (f64, f64) {
 /// True for a colour grid whose coordinates are cell edges (one more than
 /// the cells in each direction), as `pcolor` stores them.
 pub fn image_has_edges(s: &Series) -> bool {
-    s.kind == SeriesKind::Image && s.x.len() == s.zshape.1 + 1 && s.y.len() == s.zshape.0 + 1
+    s.kind == SeriesKind::Image && ((s.x.len() == s.zshape.1 + 1 && s.y.len() == s.zshape.0 + 1) || image_is_curved(s))
+}
+
+/// A `pcolor` grid with every grid point's own x and y (column-major, one
+/// more row and column than the cells): cells are drawn as quadrilaterals.
+pub fn image_is_curved(s: &Series) -> bool {
+    let n = (s.zshape.0 + 1) * (s.zshape.1 + 1);
+    s.kind == SeriesKind::Image && s.zshape.0 > 0 && s.x.len() == n && s.y.len() == n
 }
 
 fn half_step(v: &[f64]) -> f64 {

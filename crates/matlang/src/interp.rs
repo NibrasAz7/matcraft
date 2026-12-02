@@ -10111,7 +10111,13 @@ impl Session {
                     }
                     3 => {
                         let c = v[2].to_matrix()?;
-                        (pcolor_axis(&v[0].to_matrix()?, c.cols(), true)?, pcolor_axis(&v[1].to_matrix()?, c.rows(), false)?, c)
+                        let (xm, ym) = (v[0].to_matrix()?, v[1].to_matrix()?);
+                        match (pcolor_axis(&xm, c.cols(), true), pcolor_axis(&ym, c.rows(), false)) {
+                            (Some(xs), Some(ys)) => (xs, ys, c),
+                            // A curved grid: X and Y give every grid point.
+                            _ if xm.shape() == c.shape() && ym.shape() == c.shape() => (xm.data().to_vec(), ym.data().to_vec(), c),
+                            _ => return Err(LangError::new("pcolor: X and Y must be vectors matching C, or matrices the size of C", 0)),
+                        }
                     }
                     _ => return Err(LangError::new("pcolor needs (C) or (X, Y, C)", 0)),
                 };
@@ -19641,10 +19647,11 @@ fn complex_pair(v: &[Value], who: &str) -> Result<(Matrix, Matrix), LangError> {
 }
 
 /// `pcolor` grid coordinates: a vector of `n` values, or a meshgrid-style
-/// matrix whose rows (for X) or columns (for Y) repeat.
-fn pcolor_axis(m: &Matrix, n: usize, along_rows: bool) -> Result<Vec<f64>, LangError> {
+/// matrix whose rows (for X) or columns (for Y) repeat; `None` for anything
+/// else (a curved grid).
+fn pcolor_axis(m: &Matrix, n: usize, along_rows: bool) -> Option<Vec<f64>> {
     if m.numel() == n && (m.rows() == 1 || m.cols() == 1) {
-        return Ok(m.data().to_vec());
+        return Some(m.data().to_vec());
     }
     let line: Vec<f64> = if along_rows {
         (0..m.cols()).map(|c| m.get(0, c).unwrap_or(0.0)).collect()
@@ -19652,10 +19659,7 @@ fn pcolor_axis(m: &Matrix, n: usize, along_rows: bool) -> Result<Vec<f64>, LangE
         (0..m.rows()).map(|r| m.get(r, 0).unwrap_or(0.0)).collect()
     };
     let rectangular = (0..m.rows()).all(|r| (0..m.cols()).all(|c| m.get(r, c) == line.get(if along_rows { c } else { r }).copied()));
-    if line.len() != n || !rectangular {
-        return Err(LangError::new("pcolor: X and Y must be vectors or meshgrid matrices matching C (curved grids are not supported)", 0));
-    }
-    Ok(line)
+    (line.len() == n && rectangular).then_some(line)
 }
 
 /// Every name `builtin()` recognises — used by `exist` and by the engine's
@@ -22427,6 +22431,25 @@ mod tests {
         let rows = f.yticklabels.clone().unwrap_or_default();
         assert_eq!(rows.len(), 4);
         assert!(rows.iter().any(|r| r == "4") && f.title.is_none(), "{rows:?}");
+    }
+
+    #[test]
+    fn pcolor_draws_curved_grids() {
+        let mut s = Session::new();
+        // A polar grid: X and Y give every grid point; each cell becomes a
+        // quadrilateral through its four corners.
+        s.run("[T, R] = meshgrid(linspace(0, pi/2, 3), [1 2]); pcolor(R.*cos(T), R.*sin(T), [1 2 3; 4 5 6]); xl = xlim;").unwrap();
+        let f = &s.figures()[0];
+        let g = &f.series[0];
+        assert!(matplot::image_is_curved(g) && matplot::image_has_edges(g));
+        assert_eq!((g.zshape, g.z.clone()), ((1, 2), vec![1.0, 2.0]));
+        // Limits fit the grid's extent; the colour axis spans all of C.
+        let xl = mat_of(&s, "xl");
+        assert!(xl[0].abs() < 1e-12 && (xl[1] - 2.0).abs() < 1e-12, "{xl:?}");
+        assert_eq!(matplot::caxis(f), (1.0, 6.0));
+        let svg = matplot::to_svg(f);
+        assert_eq!(svg.matches("Z\" fill=").count(), 2);
+        assert!(s.run("pcolor([1 2; 3 4], [1 2 3], ones(2))").is_err());
     }
 
     #[test]
