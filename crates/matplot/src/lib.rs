@@ -329,6 +329,9 @@ pub struct Axes {
     pub shading: Shading,
     /// `axis off` (and `imshow`): no ticks, box or axis labels; the title stays.
     pub axis_off: bool,
+    /// Polar axes (`polarplot`, `compass`): `(outer radius, ring step)` of
+    /// the circular grid drawn under the data.
+    pub polar: Option<(f64, f64)>,
     /// `axis equal`/`axis image` (and `imshow`): one data unit is as long on
     /// x as on y — the axes box shrinks to the data's aspect ratio.
     pub equal_aspect: bool,
@@ -375,6 +378,7 @@ impl Axes {
         f.lighting = self.lighting;
         f.shading = self.shading;
         f.axis_off = self.axis_off;
+        f.polar = self.polar;
         f.equal_aspect = self.equal_aspect;
         f.yrev = self.yrev;
         f.xrev = self.xrev;
@@ -415,6 +419,7 @@ impl Default for Axes {
             lighting: false,
             shading: Shading::Faceted,
             axis_off: false,
+            polar: None,
             equal_aspect: false,
             yrev: false,
             xrev: false,
@@ -485,6 +490,9 @@ pub struct Figure {
     pub shading: Shading,
     /// `axis off` (and `imshow`): no ticks, box or axis labels; the title stays.
     pub axis_off: bool,
+    /// Polar axes (`polarplot`, `compass`): `(outer radius, ring step)` of
+    /// the circular grid drawn under the data.
+    pub polar: Option<(f64, f64)>,
     /// `axis equal`/`axis image` (and `imshow`): one data unit is as long on
     /// x as on y — the axes box shrinks to the data's aspect ratio.
     pub equal_aspect: bool,
@@ -667,6 +675,7 @@ impl Figure {
             lighting: false,
             shading: Shading::Faceted,
             axis_off: false,
+            polar: None,
             equal_aspect: false,
             yrev: false,
             xrev: false,
@@ -726,6 +735,7 @@ impl Figure {
             lighting: self.lighting,
             shading: self.shading,
             axis_off: self.axis_off,
+            polar: self.polar,
             equal_aspect: self.equal_aspect,
             yrev: self.yrev,
             xrev: self.xrev,
@@ -1306,6 +1316,19 @@ fn view2d(fig: &Figure) -> (f64, f64, f64, f64) {
                 }
             }
         }
+        // Arrows reach past their bases: the limits take in the tips.
+        if s.kind == SeriesKind::Quiver {
+            for (i, &(u, v, _)) in s.vectors.iter().enumerate() {
+                let (Some(&x), Some(&y)) = (s.x.get(i), s.y.get(i)) else { continue };
+                let (tx_, ty_) = (tx(x + u), ty(y + v));
+                if tx_.is_finite() && ty_.is_finite() {
+                    xmin = xmin.min(tx_);
+                    xmax = xmax.max(tx_);
+                    ymin = ymin.min(ty_);
+                    ymax = ymax.max(ty_);
+                }
+            }
+        }
         // Stems, bars and areas anchor to the zero baseline (linear axes
         // only — zero is unreachable on a log axis).
         if !fig.ylog && matches!(s.kind, SeriesKind::Stem | SeriesKind::Bar | SeriesKind::Area) {
@@ -1619,6 +1642,39 @@ fn draw_axes(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64, c
             p + 4.0,
             esc(lab)
         ));
+    }
+
+    // Polar axes: rings with their radius along 80 degrees, spokes every
+    // 30 degrees with angle labels outside, the outer ring dark.
+    if let Some((outer, step)) = fig.polar.filter(|(r, st)| r.is_finite() && *r > 0.0 && st.is_finite() && *st > 0.0) {
+        let (cx, cy) = (sx(0.0), sy(0.0));
+        let rings = (outer / step).round().clamp(1.0, 50.0) as usize;
+        for k in 1..=rings {
+            let r = step * k as f64;
+            let (rx, ry) = ((sx(r) - cx).abs(), (sy(r) - cy).abs());
+            let stroke = if k == rings { "#262626\" stroke-width=\"1" } else { "#d9d9d9\" stroke-width=\"0.8" };
+            o.push_str(&format!("<ellipse cx=\"{cx:.2}\" cy=\"{cy:.2}\" rx=\"{rx:.2}\" ry=\"{ry:.2}\" fill=\"none\" stroke=\"{stroke}\"/>\n"));
+            let a = 80f64.to_radians();
+            if k < rings || rings == 1 {
+                o.push_str(&format!(
+                    "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"10\" fill=\"#595959\">{}</text>\n",
+                    sx(r * a.cos()) + 2.0,
+                    sy(r * a.sin()) - 2.0,
+                    esc(&tick_label(r))
+                ));
+            }
+        }
+        for k in 0..12 {
+            let a = (k as f64 * 30.0).to_radians();
+            let (ex, ey) = (sx(outer * a.cos()), sy(outer * a.sin()));
+            o.push_str(&format!("<line x1=\"{cx:.2}\" y1=\"{cy:.2}\" x2=\"{ex:.2}\" y2=\"{ey:.2}\" stroke=\"#d9d9d9\" stroke-width=\"0.8\"/>\n"));
+            o.push_str(&format!(
+                "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"11\" fill=\"#262626\" text-anchor=\"middle\">{}&#176;</text>\n",
+                sx(1.1 * outer * a.cos()),
+                sy(1.1 * outer * a.sin()) + 4.0,
+                k * 30
+            ));
+        }
     }
 
     // Axes box (`box off` and `axis off` hide the frame).
@@ -2215,11 +2271,22 @@ fill=\"#ffffff\" fill-opacity=\"0.9\" stroke=\"#cccccc\"/>\n"
                     y - 5.0
                 ));
             } else {
-                o.push_str(&format!(
-                    "<line x1=\"{:.2}\" y1=\"{y:.2}\" x2=\"{:.2}\" y2=\"{y:.2}\" stroke=\"{col}\" stroke-width=\"2\"/>\n",
-                    lx + 8.0,
-                    lx + 34.0
-                ));
+                // A line sample, and the marker for marked series (only the
+                // marker when the series has no line).
+                let s = fig.series.get(i);
+                let marker = s.and_then(|s| s.spec.marker);
+                if s.is_none_or(|s| s.spec.dash != DashStyle::None) {
+                    o.push_str(&format!(
+                        "<line x1=\"{:.2}\" y1=\"{y:.2}\" x2=\"{:.2}\" y2=\"{y:.2}\" stroke=\"{col}\" stroke-width=\"2\"/>\n",
+                        lx + 8.0,
+                        lx + 34.0
+                    ));
+                }
+                if let (Some(s), Some(mk)) = (s, marker) {
+                    let mut st = marker_style(s, 0);
+                    st.radius = st.radius.min(6.0);
+                    draw_marker(o, mk, lx + 21.0, y, &st);
+                }
             }
             o.push_str(&format!("<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"11\">{}</text>\n", lx + 40.0, y + 4.0, esc(name)));
         }

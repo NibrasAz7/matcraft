@@ -9074,6 +9074,224 @@ impl Session {
                 }
                 Ok(Some(Value::Num(n)))
             }
+            "polarplot" | "compass" => {
+                // polarplot(theta, rho[, spec]) | polarplot(rho): angles in
+                // radians, drawn on polar axes. compass(u, v) | compass(z):
+                // arrows from the origin on the same axes.
+                let v = self.eval_args(args)?;
+                let nnum = v.iter().take_while(|a| matches!(a, Value::Mat(_) | Value::Num(_) | Value::Cplx(_))).count();
+                let rest: Vec<Value> = v[nnum..].to_vec();
+                if !self.figure_mut().hold {
+                    self.figure_mut().reset_axes();
+                }
+                let held = self.figure_mut().hold;
+                self.figure_mut().hold = true;
+                let out = if name == "compass" {
+                    let (u, w) = complex_pair(&v[..nnum], "compass")?;
+                    let zeros = Value::Mat(Matrix::zeros(u.rows(), u.cols()));
+                    let mut argv = vec![zeros.clone(), zeros, Value::Mat(u), Value::Mat(w), Value::Num(0.0)];
+                    argv.extend(rest);
+                    self.quiver_value(&argv, false).map(|_| ())
+                } else {
+                    let (theta, rho) = match nnum {
+                        1 => {
+                            let r = v[0].to_matrix()?;
+                            let n = r.rows().max(r.cols()).max(2);
+                            (Matrix::row_vector((0..r.numel()).map(|k| std::f64::consts::TAU * k as f64 / n as f64).collect()), r)
+                        }
+                        2 => (v[0].to_matrix()?, v[1].to_matrix()?),
+                        _ => return Err(LangError::new("polarplot needs (theta, rho) or (rho)", 0)),
+                    };
+                    if theta.numel() != rho.numel() {
+                        return Err(LangError::new("polarplot: theta and rho must have the same number of elements", 0));
+                    }
+                    let xs: Vec<f64> = theta.data().iter().zip(rho.data()).map(|(t, r)| r * t.cos()).collect();
+                    let ys: Vec<f64> = theta.data().iter().zip(rho.data()).map(|(t, r)| r * t.sin()).collect();
+                    let mut argv = vec![
+                        Value::Mat(Matrix::from_col_major_nd(rho.dims(), xs).map_err(lang)?),
+                        Value::Mat(Matrix::from_col_major_nd(rho.dims(), ys).map_err(lang)?),
+                    ];
+                    argv.extend(rest);
+                    self.builtin_values("plot", argv, 1).map(|_| ())
+                };
+                self.figure_mut().hold = held;
+                out?;
+                // Rings on round steps out past the farthest point.
+                let fig = self.figure_mut();
+                let mut rmax = 0.0f64;
+                for s in &fig.series {
+                    for (i, (&x, &y)) in s.x.iter().zip(&s.y).enumerate() {
+                        let (dx, dy) = s.vectors.get(i).map(|v| (v.0, v.1)).unwrap_or((0.0, 0.0));
+                        let r = ((x + dx).powi(2) + (y + dy).powi(2)).sqrt();
+                        if r.is_finite() {
+                            rmax = rmax.max(r);
+                        }
+                    }
+                }
+                let rmax = if rmax > 0.0 { rmax } else { 1.0 };
+                let step = nice_width(rmax / 4.0);
+                let outer = (rmax / step).ceil().max(1.0) * step;
+                let lim = Some((-1.2 * outer, 1.2 * outer));
+                fig.polar = Some((outer, step));
+                fig.axis_off = true;
+                fig.equal_aspect = true;
+                fig.xlim = lim;
+                fig.ylim = lim;
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
+            "feather" => {
+                // feather(u, v) | feather(z): arrows from equally spaced
+                // points along the x axis.
+                let v = self.eval_args(args)?;
+                let nnum = v.iter().take_while(|a| matches!(a, Value::Mat(_) | Value::Num(_) | Value::Cplx(_))).count();
+                let (u, w) = complex_pair(&v[..nnum], "feather")?;
+                let n = u.numel();
+                let base = Value::Mat(Matrix::row_vector((1..=n).map(|k| k as f64).collect()));
+                let mut argv = vec![
+                    base,
+                    Value::Mat(Matrix::zeros(1, n)),
+                    Value::Mat(Matrix::row_vector(u.data().to_vec())),
+                    Value::Mat(Matrix::row_vector(w.data().to_vec())),
+                    Value::Num(0.0),
+                ];
+                argv.extend(v[nnum..].iter().cloned());
+                self.quiver_value(&argv, false)?;
+                let mut spec = matplot::LineSpec::new();
+                spec.color = Some(matplot::Rgb(0x26, 0x26, 0x26));
+                spec.dash = matplot::DashStyle::Dotted;
+                self.figure_mut().push(SeriesKind::Line, vec![0.0, n as f64 + 1.0], vec![0.0, 0.0], spec);
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
+            "bubblechart" => {
+                // bubblechart(x, y, sz[, c]): filled bubbles whose diameters
+                // run from 5 to 20 points over the range of sz.
+                let mut v = self.eval_args(args)?;
+                if v.len() < 3 {
+                    return Err(LangError::new("bubblechart needs x, y and sizes", 0));
+                }
+                let sz = v[2].to_matrix()?;
+                let (lo, hi) =
+                    sz.data().iter().copied().filter(|x| x.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| (a.min(x), b.max(x)));
+                let areas: Vec<f64> = sz
+                    .data()
+                    .iter()
+                    .map(|&x| {
+                        let t = if hi > lo { (x - lo) / (hi - lo) } else { 0.5 };
+                        let d = 5.0 + 15.0 * t.clamp(0.0, 1.0);
+                        d * d
+                    })
+                    .collect();
+                v[2] = Value::Mat(Matrix::row_vector(areas));
+                v.push(Value::Str("filled".into()));
+                self.scatter_value(v, false)?;
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
+            "gscatter" => {
+                // gscatter(x, y, g[, clr, sym, siz]): one marker series per
+                // group (numeric groups ascending, text groups in order of
+                // appearance) with a legend of the group names.
+                let v = self.eval_args(args)?;
+                if v.len() < 3 {
+                    return Err(LangError::new("gscatter needs x, y and a grouping variable", 0));
+                }
+                let (x, y) = (v[0].to_matrix()?, v[1].to_matrix()?);
+                let n = x.numel();
+                if y.numel() != n {
+                    return Err(LangError::new("gscatter: x and y must have the same length", 0));
+                }
+                let keys: Vec<String> = match &v[2] {
+                    Value::Cell(c) => c
+                        .items
+                        .iter()
+                        .map(|it| match it {
+                            Value::Str(t) => t.clone(),
+                            other => fmt_value(other, false).to_string().trim().to_string(),
+                        })
+                        .collect(),
+                    Value::Str(t) if n == 1 => vec![t.clone()],
+                    other => other.to_matrix()?.data().iter().map(|&g| num_key(g)).collect(),
+                };
+                if keys.len() != n {
+                    return Err(LangError::new("gscatter: the grouping variable needs one entry per point", 0));
+                }
+                let mut groups: Vec<String> = Vec::new();
+                for k in &keys {
+                    if !groups.contains(k) {
+                        groups.push(k.clone());
+                    }
+                }
+                if !matches!(v[2], Value::Cell(_) | Value::Str(_)) {
+                    groups.sort_by(|a, b| a.parse::<f64>().unwrap_or(f64::NAN).total_cmp(&b.parse::<f64>().unwrap_or(f64::NAN)));
+                }
+                let text = |k: usize| match v.get(k) {
+                    Some(Value::Str(t)) if !t.is_empty() => Some(t.clone()),
+                    _ => None,
+                };
+                let (clr, sym) = (text(3), text(4));
+                let sizes: Vec<f64> = match v.get(5) {
+                    Some(val) => val.to_matrix()?.data().to_vec(),
+                    None => Vec::new(),
+                };
+                if !self.figure_mut().hold {
+                    self.figure_mut().reset_axes();
+                }
+                for (gi, g) in groups.iter().enumerate() {
+                    let idx: Vec<usize> = (0..n).filter(|&i| &keys[i] == g).collect();
+                    let gx: Vec<f64> = idx.iter().map(|&i| x.get_linear(i).unwrap_or(f64::NAN)).collect();
+                    let gy: Vec<f64> = idx.iter().map(|&i| y.get_linear(i).unwrap_or(f64::NAN)).collect();
+                    let mk = sym.as_ref().and_then(|s| s.chars().nth(gi % s.chars().count().max(1))).unwrap_or('.');
+                    let mut spec = matplot::LineSpec::parse(&mk.to_string());
+                    spec.dash = matplot::DashStyle::None;
+                    spec.color = match clr.as_ref().and_then(|c| c.chars().nth(gi % c.chars().count().max(1))) {
+                        Some(ch) => matplot::LineSpec::parse(&ch.to_string()).color,
+                        None => Some(matplot::CYCLE[gi % matplot::CYCLE.len()]),
+                    };
+                    let size = sizes.get(gi % sizes.len().max(1)).copied().unwrap_or(if mk == '.' { 15.0 } else { 6.0 });
+                    spec.size = Some(size);
+                    self.figure_mut().push(SeriesKind::Line, gx, gy, spec);
+                }
+                self.figure_mut().legend = groups;
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
+            "alpha" => {
+                // alpha(a) | alpha('opaque'|'clear'): face opacity of the
+                // surfaces, patches and bars in the current axes.
+                let v = self.eval_args(args)?;
+                let a = match v.last() {
+                    Some(Value::Str(t)) => match t.trim().to_ascii_lowercase().as_str() {
+                        "opaque" => Some(1.0),
+                        "clear" => Some(0.0),
+                        _ => None,
+                    },
+                    Some(val) => Some(val.scalar()?.clamp(0.0, 1.0)),
+                    None => return Err(LangError::new("alpha needs an opacity", 0)),
+                };
+                if let Some(a) = a {
+                    for s in self.figure_mut().series.iter_mut() {
+                        if matches!(s.kind, SeriesKind::Surf | SeriesKind::Mesh | SeriesKind::Patch | SeriesKind::Bar | SeriesKind::BarH) {
+                            s.face.alpha = Some(a);
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            "camlight" => {
+                // A light at the camera: turns on the fixed lighting model.
+                let _ = self.eval_args(args)?;
+                self.figure_mut().lighting = true;
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
+            "material" => {
+                // Accepted for compatibility: the lighting model's
+                // reflectance is fixed.
+                let v = self.eval_args(args)?;
+                match v.first() {
+                    Some(Value::Str(t)) if !matches!(t.trim().to_ascii_lowercase().as_str(), "shiny" | "dull" | "metal" | "default") => {
+                        Err(LangError::new(format!("material: unknown style '{t}'"), 0))
+                    }
+                    _ => Ok(None),
+                }
+            }
             "histogram" => {
                 let mut v = self.eval_args(args)?;
                 if v.is_empty() {
@@ -18270,6 +18488,26 @@ fn hist_normalize(counts: &[f64], edges: &[f64], total: usize, norm: &str) -> Re
     })
 }
 
+/// The two components for `compass`/`feather`: `(u, v)`, or the real and
+/// imaginary parts of one complex array.
+fn complex_pair(v: &[Value], who: &str) -> Result<(Matrix, Matrix), LangError> {
+    match v {
+        [Value::Cplx(z)] => Ok((z.re(), z.im())),
+        [one] => {
+            let u = one.to_matrix()?;
+            Ok((u.clone(), Matrix::zeros(u.rows(), u.cols())))
+        }
+        [a, b, ..] => {
+            let (u, w) = (a.to_matrix()?, b.to_matrix()?);
+            if u.numel() != w.numel() {
+                return Err(LangError::new(format!("{who}: U and V must have the same number of elements"), 0));
+            }
+            Ok((u, w))
+        }
+        [] => Err(LangError::new(format!("{who} needs U and V or a complex array"), 0)),
+    }
+}
+
 /// `pcolor` grid coordinates: a vector of `n` values, or a meshgrid-style
 /// matrix whose rows (for X) or columns (for Y) repeat.
 fn pcolor_axis(m: &Matrix, n: usize, along_rows: bool) -> Result<Vec<f64>, LangError> {
@@ -18393,6 +18631,12 @@ const QUIET_AS_STATEMENT: &[&str] = &[
     "pcolor",
     "line",
     "fplot",
+    "polarplot",
+    "compass",
+    "feather",
+    "bubblechart",
+    "gscatter",
+    "camlight",
 ];
 
 pub const BUILTIN_NAMES: &[&str] = &[
@@ -19041,6 +19285,14 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "meshgrid",
     "errorbar",
     "histogram",
+    "polarplot",
+    "compass",
+    "feather",
+    "bubblechart",
+    "gscatter",
+    "alpha",
+    "camlight",
+    "material",
     "pcolor",
     "line",
     "fplot",
@@ -20987,6 +21239,40 @@ mod tests {
         let look = matplot::SurfaceLook::of(&s.figures()[3].series[0], matplot::Shading::Faceted);
         let (face, edge) = look.colors(matplot::Rgb(10, 20, 30), 1.0);
         assert_eq!((face, edge), (Some(matplot::Rgb(255, 255, 255)), Some(matplot::Rgb(10, 20, 30))));
+    }
+
+    #[test]
+    fn polar_grouped_bubble_and_arrow_plots() {
+        let mut s = Session::new();
+        // polarplot: points at rho*(cos, sin) on round-numbered rings, with
+        // degree labels and equal, tick-free axes.
+        s.run("polarplot([0 pi/2 pi], [1 2 1]); xl = xlim;").unwrap();
+        let f = &s.figures()[0];
+        assert!((f.series[0].y[1] - 2.0).abs() < 1e-12 && f.series[0].x[1].abs() < 1e-12);
+        assert_eq!(f.polar, Some((2.0, 0.5)));
+        assert!(f.axis_off && f.equal_aspect);
+        assert_eq!(mat_of(&s, "xl"), vec![-2.4, 2.4]);
+        let svg = matplot::to_svg(f);
+        assert!(svg.contains(">90&#176;<") && svg.matches("<ellipse").count() == 4, "{svg}");
+        // compass: arrows from the origin; feather: arrows along x, with
+        // limits that take in the arrow tips.
+        s.run("figure; compass([3 0], [0 1]); figure; feather([1 0], [0 2]); yl = ylim;").unwrap();
+        assert_eq!(s.figures()[1].polar.map(|p| p.0), Some(3.0));
+        assert!(mat_of(&s, "yl")[1] >= 2.0);
+        // gscatter: one marker series per group, legend of group names,
+        // numeric groups ascending.
+        s.run("figure; gscatter([1 2 3 4], [1 2 3 4], [2 1 2 1]);").unwrap();
+        let g = &s.figures()[3];
+        assert_eq!(g.legend, vec!["1".to_string(), "2".to_string()]);
+        assert_eq!((g.series[0].x.clone(), g.series[0].spec.dash), (vec![2.0, 4.0], matplot::DashStyle::None));
+        assert!(matplot::to_svg(g).contains("<circle"));
+        // bubblechart maps sizes onto 5-20 point diameters.
+        s.run("figure; bubblechart([1 2], [1 2], [10 1000]);").unwrap();
+        assert_eq!(s.figures()[4].series[0].sizes, vec![25.0, 400.0]);
+        // alpha, camlight, material.
+        s.run("figure; surf(peaks(4)); alpha(0.3); camlight; material dull;").unwrap();
+        assert_eq!((s.figures()[5].series[0].face.alpha, s.figures()[5].lighting), (Some(0.3), true));
+        assert!(s.run("material sparkly").is_err());
     }
 
     #[test]

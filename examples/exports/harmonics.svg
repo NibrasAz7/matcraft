@@ -169,5 +169,6 @@
 <line x1="533.00" y1="86.00" x2="559.00" y2="86.00" stroke="#ff0000" stroke-width="2"/>
 <text x="565.00" y="90.00" font-size="11">cos t</text>
 <line x1="533.00" y1="104.00" x2="559.00" y2="104.00" stroke="#00ff00" stroke-width="2"/>
+<circle cx="546.00" cy="104.00" r="3.60" fill="none" stroke="#00ff00" stroke-width="1.2"/>
 <text x="565.00" y="108.00" font-size="11">0.4 sin 3t</text>
 </svg>

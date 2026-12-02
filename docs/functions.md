@@ -57,7 +57,7 @@ files or depend on the host platform use a descriptive output.
 - [image io](#image-io) — 4 functions
 - [workspace/env](#workspace-env) — 38 functions
 - [files/path](#files-path) — 21 functions
-- [plotting](#plotting) — 115 functions
+- [plotting](#plotting) — 123 functions
 
 ## construction
 
@@ -1137,6 +1137,14 @@ files or depend on the host platform use a descriptive output.
 | **`pcolor`** <code>pcolor(C) &#124; pcolor(X,Y,C)</code> | Pseudocolor grid: each cell between grid points coloured by C at its lower-left corner, with black grid lines until `shading flat`. | <code>clf; pcolor(magic(3)); r = caxis;</code> | <code>[1 9]</code> |
 | **`line`** <code>line(x,y[,z],Name,Value)</code> | Add lines to the current axes without clearing them, in the first default colour unless `'Color'` is given. | <code>clf; plot(1:3); line([1 3],[3 1]); r = ishold;</code> | <code>[0]</code> |
 | **`fplot`** <code>fplot(f[,[a b]],spec) &#124; fplot(xt,yt[,[a b]])</code> | Plot a function handle over an interval (default [-5 5]), or a parametric curve. | <code>clf; fplot(@sin,[0 pi]); r = xlim;</code> | <code>[0 3.1416]</code> |
+| **`polarplot`** <code>polarplot(theta,rho[,spec]) &#124; polarplot(rho)</code> | Plot on polar axes (angles in radians): rings on round radii, spokes every 30 degrees. | <code>clf; polarplot([0 pi/2 pi],[1 2 1]); r = xlim;</code> | <code>[-2.4 2.4]</code> |
+| **`compass`** <code>compass(u,v) &#124; compass(z)</code> | Arrows from the origin on polar axes. | <code>clf; compass([1 0],[0 2]); r = ylim;</code> | <code>[-2.4 2.4]</code> |
+| **`feather`** <code>feather(u,v) &#124; feather(z)</code> | Arrows from equally spaced points along the x axis. | <code>clf; feather([1 -1],[1 1]); r = gcf;</code> | <code>[1]</code> |
+| **`bubblechart`** <code>bubblechart(x,y,sz[,c])</code> | Filled bubbles whose diameters run from 5 to 20 points over the range of sz. | <code>clf; bubblechart(1:3,[2 1 3],[1 5 10]); r = gcf;</code> | <code>[1]</code> |
+| **`gscatter`** <code>gscatter(x,y,g[,clr,sym,siz])</code> | Scatter plot with one colour per group and a legend of the groups. | <code>clf; gscatter([1 2 3],[1 2 3],{'a','b','a'}); r = gcf;</code> | <code>[1]</code> |
+| **`alpha`** <code>alpha(a)</code> | Face opacity of the surfaces, patches and bars in the current axes. | <code>clf; surf(peaks(5)); alpha(0.5); r = gcf;</code> | <code>[1]</code> |
+| **`camlight`** <code>camlight([pos])</code> | Light the surfaces in the current axes. | <code>clf; surf(peaks(5)); camlight; r = gcf;</code> | <code>[1]</code> |
+| **`material`** <code>material(style)</code> | Accepted for compatibility; the lighting reflectance is fixed. | <code>clf; surf(peaks(5)); material dull; r = gcf;</code> | <code>[1]</code> |
 | **`area`** <code>area(x,y)</code> | Filled area plot. | <code>clf; area(1:3,[1 3 2]); r = gcf;</code> | <code>[1]</code> |
 | **`stairs`** <code>stairs(x,y)</code> | Stair-step plot. | <code>clf; stairs(1:3,[1 3 2]); r = gcf;</code> | <code>[1]</code> |
 | **`errorbar`** <code>errorbar(x,y,e)</code> | Line plot with error bars. | <code>clf; errorbar(1:3,[1 2 3],[0.1 0.1 0.1]); r = gcf;</code> | <code>[1]</code> |
