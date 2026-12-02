@@ -8403,6 +8403,24 @@ impl Session {
         Ok(Some(Value::Num(self.cur_fig as f64)))
     }
 
+    /// `fplot` samples: the function at every `t`, called once on the whole
+    /// vector when it handles one, else point by point.
+    fn fplot_sample(&mut self, f: &Value, t: &[f64]) -> Result<Vec<f64>, LangError> {
+        if let Ok(out) = self.call_feval_target(f, vec![Value::Mat(Matrix::row_vector(t.to_vec()))], 1) {
+            if let Some(Ok(m)) = out.first().map(|v| v.to_matrix()) {
+                if m.numel() == t.len() {
+                    return Ok(m.data().to_vec());
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(t.len());
+        for &x in t {
+            let y = self.call_feval_target(f, vec![Value::Num(x)], 1)?;
+            out.push(y.first().map(|v| v.scalar()).transpose()?.unwrap_or(f64::NAN));
+        }
+        Ok(out)
+    }
+
     fn clustergram_value(&mut self, argv: &[Value]) -> Result<Option<Value>, LangError> {
         let x = argv.first().ok_or_else(|| LangError::new("clustergram needs data", 0))?.to_numeric()?;
         if x.rows() < 2 || x.cols() < 2 {
@@ -9057,25 +9075,149 @@ impl Session {
                 Ok(Some(Value::Num(n)))
             }
             "histogram" => {
-                let v = self.eval_args(args)?;
-                let m = v.first().ok_or_else(|| LangError::new("histogram needs data", 0))?.to_matrix()?;
-                let nb = if v.len() > 1 { v.scalar_at(1)? as usize } else { 10 };
-                check_elems(nb)?;
-                let (counts, edges) = histcounts(&m, nb);
-                let centres: Vec<f64> = edges.windows(2).map(|w| (w[0] + w[1]) / 2.0).collect();
+                let mut v = self.eval_args(args)?;
+                if v.is_empty() {
+                    return Err(LangError::new("histogram needs data", 0));
+                }
+                let m = v.remove(0).to_matrix()?;
+                let (mut face, face_color) = take_face_props(&mut v, "histogram")?;
+                let opts = hist_options(&mut v, "histogram")?;
+                if let Some(extra) = v.first() {
+                    return Err(LangError::new(format!("histogram: unexpected argument {}", fmt_value(extra, false)), 0));
+                }
+                let (counts, edges, _) = hist_bins(m.data(), &opts)?;
+                let values = hist_normalize(&counts, &edges, m.numel(), &opts.norm)?;
                 if !self.figure_mut().hold {
                     self.figure_mut().reset_axes();
                 }
                 // MATLAB's histogram: touching bars, a translucent face and
                 // dark-grey edges.
+                face.alpha = face.alpha.or(Some(0.6));
+                face.edge = face.edge.or(Some(matplot::Rgb(38, 38, 38)));
+                let mut spec = matplot::LineSpec::new();
+                spec.color = face_color;
+                let widths: Vec<f64> = edges.windows(2).map(|w| w[1] - w[0]).collect();
+                let uniform = widths.iter().all(|w| (w - widths[0]).abs() <= 1e-9 * widths[0].abs().max(1.0));
                 let fig = self.figure_mut();
-                fig.push(SeriesKind::Bar, centres, counts, matplot::LineSpec::new());
-                if let Some(s) = fig.series.last_mut() {
-                    s.bar.width = Some(1.0);
-                    s.face.alpha = Some(0.6);
-                    s.face.edge = Some(matplot::Rgb(38, 38, 38));
+                if uniform {
+                    let centres: Vec<f64> = edges.windows(2).map(|w| (w[0] + w[1]) / 2.0).collect();
+                    fig.push(SeriesKind::Bar, centres, values, spec);
+                    if let Some(s) = fig.series.last_mut() {
+                        s.bar.width = Some(1.0);
+                        s.face = face;
+                    }
+                } else {
+                    // Uneven bins: one outline polygon over the bin tops.
+                    let (mut px, mut py) = (vec![edges[0]], vec![0.0]);
+                    for (k, val) in values.iter().enumerate() {
+                        px.extend([edges[k], edges[k + 1]]);
+                        py.extend([*val, *val]);
+                    }
+                    px.push(edges[edges.len() - 1]);
+                    py.push(0.0);
+                    fig.push_err(SeriesKind::Patch, px, py, None, spec);
+                    if let Some(s) = fig.series.last_mut() {
+                        s.face = face;
+                    }
                 }
                 Ok(None)
+            }
+            "pcolor" => {
+                // pcolor(C) | pcolor(X, Y, C): cells between grid points,
+                // each coloured by C at its lower-left corner, so the last
+                // row and column of C set no colour. Y runs upward.
+                let v = self.eval_args(args)?;
+                let (xs, ys, c) = match v.len() {
+                    1 => {
+                        let c = v[0].to_matrix()?;
+                        ((1..=c.cols()).map(|k| k as f64).collect(), (1..=c.rows()).map(|k| k as f64).collect(), c)
+                    }
+                    3 => {
+                        let c = v[2].to_matrix()?;
+                        (pcolor_axis(&v[0].to_matrix()?, c.cols(), true)?, pcolor_axis(&v[1].to_matrix()?, c.rows(), false)?, c)
+                    }
+                    _ => return Err(LangError::new("pcolor needs (C) or (X, Y, C)", 0)),
+                };
+                let (rows, cols) = c.shape();
+                if rows < 2 || cols < 2 {
+                    return Err(LangError::new("pcolor needs at least a 2-by-2 matrix", 0));
+                }
+                check_elems(rows.saturating_mul(cols))?;
+                let mut cells = Vec::with_capacity((rows - 1) * (cols - 1));
+                for col in 0..cols - 1 {
+                    for row in 0..rows - 1 {
+                        cells.push(c.get(row, col).unwrap_or(f64::NAN));
+                    }
+                }
+                if !self.figure_mut().hold {
+                    self.figure_mut().reset_axes();
+                }
+                // The colour axis spans all of C, shown or not.
+                let range =
+                    c.data().iter().copied().filter(|v| v.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(v), b.max(v)));
+                let fig = self.figure_mut();
+                fig.yrev = false;
+                fig.push_grid(SeriesKind::Image, xs, ys, cells, rows - 1, cols - 1, vec![range.0, range.1], matplot::LineSpec::new());
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
+            "line" => {
+                // line(x, y[, z], Name, Value): adds to the current axes
+                // without clearing them (whatever `hold` says), in the
+                // first default colour unless 'Color' is given.
+                let v = self.eval_args(args)?;
+                let nnum = v.iter().take_while(|a| matches!(a, Value::Mat(_) | Value::Num(_))).count();
+                if nnum < 2 {
+                    return Err(LangError::new("line needs x and y data", 0));
+                }
+                let coloured = v.iter().skip(nnum).any(|a| matches!(a, Value::Str(s) if s.eq_ignore_ascii_case("color")));
+                let fig = self.figure_mut();
+                let (held, before) = (fig.hold, fig.series.len());
+                fig.hold = true;
+                let out = self.builtin_values(if nnum >= 3 { "plot3" } else { "plot" }, v, 1);
+                let fig = self.figure_mut();
+                fig.hold = held;
+                out?;
+                if !coloured {
+                    for s in fig.series.iter_mut().skip(before) {
+                        s.spec.color = Some(matplot::Rgb(0x00, 0x72, 0xBD));
+                    }
+                }
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
+            "fplot" => {
+                // fplot(f[, [a b]][, spec / Name, Value]) or the parametric
+                // fplot(xt, yt[, [a b]]...): samples over [-5, 5] by default
+                // and sets the x limits to the interval.
+                let v = self.eval_args(args)?;
+                let nfun = v.iter().take_while(|a| matches!(a, Value::Func(_))).count();
+                if nfun == 0 {
+                    return Err(LangError::new("fplot needs a function handle", 0));
+                }
+                let mut rest: Vec<Value> = v[nfun..].to_vec();
+                let (mut a, mut b) = (-5.0, 5.0);
+                if let Some(Value::Mat(lim)) = rest.first() {
+                    if lim.numel() == 2 {
+                        a = lim.get_linear(0).unwrap_or(a);
+                        b = lim.get_linear(1).unwrap_or(b);
+                        rest.remove(0);
+                    }
+                }
+                if !(a.is_finite() && b.is_finite() && a < b) {
+                    return Err(LangError::new("fplot: the interval must be [a b] with a < b", 0));
+                }
+                let n = 1001;
+                let t: Vec<f64> = (0..n).map(|k| a + (b - a) * k as f64 / (n - 1) as f64).collect();
+                let f0 = v[0].clone();
+                let first = self.fplot_sample(&f0, &t)?;
+                let (xs, ys) = if nfun >= 2 { (first, self.fplot_sample(&v[1], &t)?) } else { (t, first) };
+                let held = self.figure_mut().hold;
+                let mut argv = vec![Value::Mat(Matrix::row_vector(xs)), Value::Mat(Matrix::row_vector(ys))];
+                argv.extend(rest);
+                self.builtin_values("plot", argv, 1)?;
+                if nfun == 1 && !held {
+                    self.figure_mut().xlim = Some((a, b));
+                }
+                Ok(Some(Value::Num(self.cur_fig as f64)))
             }
             "xscale" | "yscale" => {
                 let v = self.eval_args(args)?;
@@ -9358,8 +9500,18 @@ impl Session {
             "caxis" | "clim" => {
                 let v = self.eval_args(args)?;
                 if v.is_empty() {
-                    let (a, b) = self.figure_mut().clim.unwrap_or((f64::NAN, f64::NAN));
+                    // The limits in use, set or automatic.
+                    let (a, b) = matplot::caxis(self.figure_mut());
                     return Ok(Some(Value::Mat(Matrix::row_vector(vec![a, b]))));
+                }
+                if let Value::Str(mode) = &v[0] {
+                    let fig = self.figure_mut();
+                    match mode.trim().to_ascii_lowercase().as_str() {
+                        "auto" => fig.clim = None,
+                        "manual" => fig.clim = Some(matplot::caxis(fig)),
+                        other => return Err(LangError::new(format!("{name}: unknown mode '{other}'"), 0)),
+                    }
+                    return Ok(None);
                 }
                 let m = v[0].to_matrix()?;
                 let d = m.data();
@@ -10482,34 +10634,10 @@ impl Session {
     fn bar_options(v: &mut Vec<Value>) -> Result<BarOptions, LangError> {
         let mut stacked = false;
         let mut width = None;
-        let mut face = matplot::FaceStyle::default();
-        let mut face_color = None;
+        let (face, face_color) = take_face_props(v, "bar")?;
         let mut i = 0;
         while i < v.len() {
             match v.get(i) {
-                Some(Value::Str(s)) if matches!(s.to_ascii_lowercase().as_str(), "facecolor" | "edgecolor" | "facealpha" | "linewidth") => {
-                    let key = s.to_ascii_lowercase();
-                    let val = v.get(i + 1).cloned().ok_or_else(|| LangError::new(format!("bar: '{s}' needs a value"), 0))?;
-                    let word = match &val {
-                        Value::Str(w) => w.trim().to_ascii_lowercase(),
-                        _ => String::new(),
-                    };
-                    match key.as_str() {
-                        // 'flat' is the default: the series colour.
-                        "facecolor" if word == "flat" => {}
-                        "facecolor" => match color_value(&val, "bar")? {
-                            Some(c) => face_color = Some(c),
-                            None => face.no_face = true,
-                        },
-                        "edgecolor" => match color_value(&val, "bar")? {
-                            Some(c) => face.edge = Some(c),
-                            None => face.no_edge = true,
-                        },
-                        "facealpha" => face.alpha = Some(val.scalar()?.clamp(0.0, 1.0)),
-                        _ => {}
-                    }
-                    v.drain(i..(i + 2).min(v.len()));
-                }
                 Some(Value::Str(s)) if matches!(s.to_ascii_lowercase().as_str(), "grouped" | "stacked" | "hist" | "histc") => {
                     stacked |= s.eq_ignore_ascii_case("stacked");
                     v.remove(i);
@@ -10645,7 +10773,27 @@ impl Session {
             let (yr, yc) = y.shape();
             let yd = y.data();
             let xs: Vec<f64> = x.data().to_vec();
-            if x.numel() == yr {
+            let (xr, xc) = x.shape();
+            if xr > 1 && xc > 1 {
+                // A matrix X pairs its columns with Y's columns (same
+                // size), or each of its columns (rows) with a vector Y.
+                let col = |m: &Matrix, c: usize| -> Vec<f64> { (0..m.rows()).map(|r| m.get(r, c).unwrap_or(f64::NAN)).collect() };
+                let row = |m: &Matrix, r: usize| -> Vec<f64> { (0..m.cols()).map(|c| m.get(r, c).unwrap_or(f64::NAN)).collect() };
+                let yv = y.numel() == yr.max(yc) && yr.min(yc) == 1;
+                let pairs: Vec<(Vec<f64>, Vec<f64>)> = if (xr, xc) == (yr, yc) {
+                    (0..xc).map(|c| (col(&x, c), col(&y, c))).collect()
+                } else if yv && y.numel() == xr {
+                    (0..xc).map(|c| (col(&x, c), yd.to_vec())).collect()
+                } else if yv && y.numel() == xc {
+                    (0..xr).map(|r| (row(&x, r), yd.to_vec())).collect()
+                } else {
+                    return Err(LangError::new(format!("plot: X is {xr}x{xc} but Y is {yr}x{yc}"), 0));
+                };
+                for (px, py) in pairs {
+                    self.figure_mut().push(kind, px, py, spec.clone());
+                    added += 1;
+                }
+            } else if x.numel() == yr {
                 // length(x) == rows(y): each column is a series (the
                 // vector case is the yc==1 specialisation).
                 for c in 0..yc {
@@ -11835,12 +11983,20 @@ impl Session {
                 vec![Value::Mat(l), Value::Mat(u), Value::Mat(p)]
             }
             "histcounts" => {
-                let v = self.eval_args(args)?;
-                let m = v.first().ok_or_else(|| LangError::new("histcounts needs data", 0))?.to_matrix()?;
-                let nb = if v.len() > 1 { v.scalar_at(1)? as usize } else { 10 };
-                check_elems(nb)?;
-                let (counts, edges) = histcounts(&m, nb);
-                vec![Value::Mat(Matrix::row_vector(counts)), Value::Mat(Matrix::row_vector(edges))]
+                // [N, edges, bin] = histcounts(X[, nbins | edges], Name, Value)
+                let mut v = self.eval_args(args)?;
+                if v.is_empty() {
+                    return Err(LangError::new("histcounts needs data", 0));
+                }
+                let m = v.remove(0).to_matrix()?;
+                let opts = hist_options(&mut v, "histcounts")?;
+                if let Some(extra) = v.first() {
+                    return Err(LangError::new(format!("histcounts: unexpected argument {}", fmt_value(extra, false)), 0));
+                }
+                let (counts, edges, bins) = hist_bins(m.data(), &opts)?;
+                let values = hist_normalize(&counts, &edges, m.numel(), &opts.norm)?;
+                let bins = Matrix::from_col_major_nd(m.dims(), bins).map_err(lang)?;
+                vec![Value::Mat(Matrix::row_vector(values)), Value::Mat(Matrix::row_vector(edges)), Value::Mat(bins)]
             }
             "filter" => {
                 let (y, zf) = self.dsp_filter(args)?;
@@ -17888,39 +18044,269 @@ fn rgba_from_matrix(m: &Matrix, range: Option<(f64, f64)>) -> Result<(usize, usi
     Ok((h, w, rgba))
 }
 
-fn histcounts(m: &Matrix, nb: usize) -> (Vec<f64>, Vec<f64>) {
-    let nb = nb.max(1);
-    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    for &v in m.data() {
-        if v.is_finite() {
-            lo = lo.min(v);
-            hi = hi.max(v);
+/// How `histogram` and `histcounts` choose their bins and scale counts.
+#[derive(Default)]
+struct HistOptions {
+    edges: Option<Vec<f64>>,
+    nbins: Option<usize>,
+    width: Option<f64>,
+    limits: Option<(f64, f64)>,
+    method: String,
+    norm: String,
+}
+
+/// Take the bin arguments after the data: a bin count or edge vector,
+/// then 'NumBins', 'BinWidth', 'BinEdges', 'BinLimits', 'BinMethod' and
+/// 'Normalization' pairs. Anything else is left in `v`.
+fn hist_options(v: &mut Vec<Value>, who: &str) -> Result<HistOptions, LangError> {
+    let mut o = HistOptions { method: "auto".into(), norm: "count".into(), ..HistOptions::default() };
+    if let Some(Value::Mat(_) | Value::Num(_)) = v.first() {
+        let m = v.remove(0).to_matrix()?;
+        if m.numel() == 1 {
+            o.nbins = Some(m.get_linear(0).unwrap_or(1.0).max(1.0) as usize);
+        } else {
+            o.edges = Some(m.data().to_vec());
         }
     }
-    if !lo.is_finite() {
-        return (vec![0.0; nb], (0..=nb).map(|i| i as f64).collect());
-    }
-    if hi == lo {
-        hi = lo + 1.0;
-    }
-    let w = (hi - lo) / nb as f64;
-    let mut counts = vec![0.0; nb];
-    for &v in m.data() {
-        if !v.is_finite() {
+    let mut i = 0;
+    while i + 1 < v.len() {
+        let Value::Str(key) = &v[i] else {
+            i += 1;
             continue;
+        };
+        let key = key.to_ascii_lowercase();
+        let val = v[i + 1].clone();
+        let word = || match &val {
+            Value::Str(s) => Ok(s.trim().to_ascii_lowercase()),
+            _ => Err(LangError::new(format!("{who}: '{key}' needs a text value"), 0)),
+        };
+        match key.as_str() {
+            "numbins" => o.nbins = Some(val.scalar()?.max(1.0) as usize),
+            "binwidth" => o.width = Some(val.scalar()?),
+            "binedges" => o.edges = Some(val.to_matrix()?.data().to_vec()),
+            "binlimits" => {
+                let l = val.to_matrix()?;
+                o.limits = Some((l.get_linear(0).unwrap_or(0.0), l.get_linear(1).unwrap_or(1.0)));
+            }
+            "binmethod" => o.method = word()?,
+            "normalization" => o.norm = word()?,
+            _ => {
+                i += 1;
+                continue;
+            }
         }
-        let b = ((v - lo) / w).floor() as usize;
-        let b = b.min(nb - 1);
-        if let Some(c) = counts.get_mut(b) {
+        v.drain(i..i + 2);
+    }
+    if let Some(n) = o.nbins {
+        check_elems(n)?;
+    }
+    if o.width.is_some_and(|w| !(w.is_finite() && w > 0.0)) {
+        return Err(LangError::new(format!("{who}: 'BinWidth' must be positive"), 0));
+    }
+    Ok(o)
+}
+
+/// Round a bin width to 1, 2 or 5 times a power of ten.
+fn nice_width(w: f64) -> f64 {
+    let p = 10f64.powf(w.log10().floor());
+    let m = w / p;
+    p * if m < 1.5 {
+        1.0
+    } else if m < 3.5 {
+        2.0
+    } else if m < 7.5 {
+        5.0
+    } else {
+        10.0
+    }
+}
+
+/// Bin counts, bin edges and each value's bin number.
+type Binned = (Vec<f64>, Vec<f64>, Vec<f64>);
+
+/// Bin edges, counts and each value's bin (0 outside). Every bin holds its
+/// left edge; the last also holds its right edge. The automatic rule gives
+/// integer data one bin per integer and otherwise a Scott's-rule width
+/// rounded to a round number, edges on multiples of the width.
+fn hist_bins(data: &[f64], o: &HistOptions) -> Result<Binned, LangError> {
+    let finite: Vec<f64> = data.iter().copied().filter(|v| v.is_finite()).collect();
+    let (dlo, dhi) = finite.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)));
+    let (lo, hi) = o.limits.unwrap_or(if dlo.is_finite() { (dlo, dhi) } else { (0.0, 1.0) });
+    let n = finite.len().max(1) as f64;
+    let linear = |k: usize| -> Vec<f64> {
+        let (lo, hi) = if hi > lo { (lo, hi) } else { (lo - 0.5, lo + 0.5) };
+        (0..=k).map(|i| lo + (hi - lo) * i as f64 / k as f64).collect()
+    };
+    let aligned = |w: f64| -> Vec<f64> {
+        let start = (lo / w).floor() * w;
+        let mut k = ((hi - start) / w).ceil().max(1.0) as usize;
+        if start + k as f64 * w < hi {
+            k += 1;
+        }
+        (0..=k).map(|i| start + w * i as f64).collect()
+    };
+    let std = {
+        let mean = finite.iter().sum::<f64>() / n;
+        (finite.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1.0).max(1.0)).sqrt()
+    };
+    let edges: Vec<f64> = if let Some(e) = &o.edges {
+        if e.len() < 2 || e.windows(2).any(|w| w[1].partial_cmp(&w[0]) != Some(std::cmp::Ordering::Greater)) {
+            return Err(LangError::new("bin edges must be an increasing vector of at least two values", 0));
+        }
+        e.clone()
+    } else if let Some(k) = o.nbins {
+        linear(k)
+    } else if let Some(w) = o.width {
+        let e = aligned(w);
+        check_elems(e.len())?;
+        e
+    } else {
+        let integers = !finite.is_empty() && finite.iter().all(|v| v.fract() == 0.0);
+        match o.method.as_str() {
+            "integers" => {
+                let (a, b) = ((lo + 0.5).floor() - 0.5, (hi - 0.5).ceil() + 0.5);
+                let k = (b - a).round().max(1.0) as usize;
+                check_elems(k)?;
+                (0..=k).map(|i| a + i as f64).collect()
+            }
+            "sturges" => linear((n.log2() + 1.0).ceil().max(1.0) as usize),
+            "sqrt" => linear(n.sqrt().ceil().max(1.0) as usize),
+            "scott" | "fd" | "auto" => {
+                if o.method == "auto" && integers && hi - lo < 100.0 {
+                    let k = (hi - lo).round() as usize + 1;
+                    (0..=k).map(|i| lo - 0.5 + i as f64).collect()
+                } else {
+                    let spread = if o.method == "fd" {
+                        let mut s = finite.clone();
+                        s.sort_by(|a, b| a.total_cmp(b));
+                        let q = |p: f64| s.get(((s.len() as f64 - 1.0) * p).round() as usize).copied().unwrap_or(0.0);
+                        2.0 * (q(0.75) - q(0.25))
+                    } else {
+                        3.5 * std
+                    };
+                    let w = spread / n.cbrt();
+                    if !(w.is_finite() && w > 0.0) {
+                        linear(1)
+                    } else if o.method == "auto" {
+                        let w = nice_width(w);
+                        let e = aligned(w);
+                        check_elems(e.len())?;
+                        e
+                    } else {
+                        let k = ((hi - lo) / w).ceil().max(1.0) as usize;
+                        check_elems(k)?;
+                        (0..=k).map(|i| lo + w * i as f64).collect()
+                    }
+                }
+            }
+            other => return Err(LangError::new(format!("unknown 'BinMethod' '{other}'"), 0)),
+        }
+    };
+    let k = edges.len() - 1;
+    let (first, last) = (edges[0], edges[k]);
+    let mut counts = vec![0.0; k];
+    let mut bins = Vec::with_capacity(data.len());
+    for &v in data {
+        let b = if !(v >= first && v <= last) {
+            0
+        } else if v == last {
+            k
+        } else {
+            edges.partition_point(|&e| e <= v).min(k)
+        };
+        if let Some(c) = counts.get_mut(b.wrapping_sub(1)) {
             *c += 1.0;
         }
+        bins.push(b as f64);
     }
-    let edges: Vec<f64> = (0..=nb).map(|i| lo + w * i as f64).collect();
-    (counts, edges)
+    Ok((counts, edges, bins))
+}
+
+/// Scale bin counts by the documented 'Normalization' rules; `total` is
+/// the number of data elements.
+fn hist_normalize(counts: &[f64], edges: &[f64], total: usize, norm: &str) -> Result<Vec<f64>, LangError> {
+    let n = total.max(1) as f64;
+    let width = |k: usize| edges.get(k + 1).zip(edges.get(k)).map(|(b, a)| b - a).unwrap_or(1.0);
+    let cum = |scale: f64| {
+        let mut acc = 0.0;
+        counts
+            .iter()
+            .map(|c| {
+                acc += c / scale;
+                acc
+            })
+            .collect::<Vec<f64>>()
+    };
+    Ok(match norm {
+        "count" => counts.to_vec(),
+        "probability" => counts.iter().map(|c| c / n).collect(),
+        "percentage" => counts.iter().map(|c| 100.0 * c / n).collect(),
+        "countdensity" => counts.iter().enumerate().map(|(k, c)| c / width(k)).collect(),
+        "pdf" => counts.iter().enumerate().map(|(k, c)| c / (n * width(k))).collect(),
+        "cumcount" => cum(1.0),
+        "cdf" => cum(n),
+        other => return Err(LangError::new(format!("unknown 'Normalization' '{other}'"), 0)),
+    })
+}
+
+/// `pcolor` grid coordinates: a vector of `n` values, or a meshgrid-style
+/// matrix whose rows (for X) or columns (for Y) repeat.
+fn pcolor_axis(m: &Matrix, n: usize, along_rows: bool) -> Result<Vec<f64>, LangError> {
+    if m.numel() == n && (m.rows() == 1 || m.cols() == 1) {
+        return Ok(m.data().to_vec());
+    }
+    let line: Vec<f64> = if along_rows {
+        (0..m.cols()).map(|c| m.get(0, c).unwrap_or(0.0)).collect()
+    } else {
+        (0..m.rows()).map(|r| m.get(r, 0).unwrap_or(0.0)).collect()
+    };
+    let rectangular = (0..m.rows()).all(|r| (0..m.cols()).all(|c| m.get(r, c) == line.get(if along_rows { c } else { r }).copied()));
+    if line.len() != n || !rectangular {
+        return Err(LangError::new("pcolor: X and Y must be vectors or meshgrid matrices matching C (curved grids are not supported)", 0));
+    }
+    Ok(line)
 }
 
 /// Every name `builtin()` recognises — used by `exist` and by the engine's
 /// function catalogue. Keep in sync with the `match` above.
+/// Take `'FaceColor'`, `'EdgeColor'`, `'FaceAlpha'` and `'LineWidth'`
+/// pairs out of `v` for a filled chart (`bar`, `histogram`): the face
+/// style and an explicit face colour ('flat', the default, keeps the
+/// series colour).
+fn take_face_props(v: &mut Vec<Value>, who: &str) -> Result<(matplot::FaceStyle, Option<matplot::Rgb>), LangError> {
+    let mut face = matplot::FaceStyle::default();
+    let mut face_color = None;
+    let mut i = 0;
+    while i < v.len() {
+        let key = match v.get(i) {
+            Some(Value::Str(s)) if matches!(s.to_ascii_lowercase().as_str(), "facecolor" | "edgecolor" | "facealpha" | "linewidth") => {
+                s.to_ascii_lowercase()
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let val = v.get(i + 1).cloned().ok_or_else(|| LangError::new(format!("{who}: '{key}' needs a value"), 0))?;
+        let flat = matches!(&val, Value::Str(w) if w.trim().eq_ignore_ascii_case("flat"));
+        match key.as_str() {
+            "facecolor" if flat => {}
+            "facecolor" => match color_value(&val, who)? {
+                Some(c) => face_color = Some(c),
+                None => face.no_face = true,
+            },
+            "edgecolor" => match color_value(&val, who)? {
+                Some(c) => face.edge = Some(c),
+                None => face.no_edge = true,
+            },
+            "facealpha" => face.alpha = Some(val.scalar()?.clamp(0.0, 1.0)),
+            _ => {}
+        }
+        v.drain(i..(i + 2).min(v.len()));
+    }
+    Ok((face, face_color))
+}
+
 /// `bar`/`barh` options beyond the data: stacking, `BarWidth` and the
 /// face/edge properties.
 struct BarOptions {
@@ -17948,6 +18334,9 @@ const QUIET_AS_STATEMENT: &[&str] = &[
     "gplot",
     "annotation",
     "waitbar",
+    "pcolor",
+    "line",
+    "fplot",
 ];
 
 pub const BUILTIN_NAMES: &[&str] = &[
@@ -18596,6 +18985,9 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "meshgrid",
     "errorbar",
     "histogram",
+    "pcolor",
+    "line",
+    "fplot",
     "semilogx",
     "semilogy",
     "loglog",
@@ -20469,6 +20861,50 @@ mod tests {
         let rows = f.yticklabels.clone().unwrap_or_default();
         assert_eq!(rows.len(), 4);
         assert!(rows.iter().any(|r| r == "4") && f.title.is_none(), "{rows:?}");
+    }
+
+    #[test]
+    fn pcolor_line_fplot_and_histogram_bins() {
+        let mut s = Session::new();
+        // pcolor: cells between grid points, coloured from C's lower-left
+        // corners, with the colour axis spanning all of C; y runs upward.
+        s.run("[X, Y] = meshgrid([1 2 4], [0 1]); pcolor(X, Y, [1 2 3; 4 5 12]); cl = caxis;").unwrap();
+        let f = &s.figures()[0];
+        assert_eq!((f.series[0].zshape, f.series[0].z.clone()), ((1, 2), vec![1.0, 2.0]));
+        assert_eq!(f.series[0].x, vec![1.0, 2.0, 4.0]);
+        assert!(!f.yrev && matplot::image_has_edges(&f.series[0]));
+        assert_eq!(mat_of(&s, "cl"), vec![1.0, 12.0]);
+        assert!(matplot::to_svg(f).contains("stroke=\"#000000\""));
+        assert!(s.run("pcolor([1 2; 3 4; 5 6], [1 2; 2 1; 1 1], magic(3))").is_err());
+        // line adds without clearing, in the first colour unless told;
+        // plot pairs the columns of two same-size matrices.
+        s.run("figure; plot(1:3, 'r'); line([1 3], [3 1]); line([0 1; 0 1], [0 0; 1 1], 'Color', 'g'); h = ishold;").unwrap();
+        let f = &s.figures()[1];
+        assert_eq!(f.series.len(), 4);
+        assert_eq!(f.series[1].spec.color, Some(matplot::Rgb(0x00, 0x72, 0xBD)));
+        assert_eq!(f.series[2].spec.color, Some(matplot::Rgb(0, 255, 0)));
+        assert_eq!(f.series[2].y, vec![0.0, 1.0]);
+        assert_eq!(mat_of(&s, "h"), vec![0.0]);
+        // fplot samples the handle over the interval and fixes the x limits;
+        // a function that is not vectorised is called point by point.
+        s.run("figure; fplot(@(x) x.^2, [0 2]); xl = xlim; figure; fplot(@(x) max(x, 0)); figure; fplot(@cos, @sin, [0 pi]);").unwrap();
+        assert_eq!(mat_of(&s, "xl"), vec![0.0, 2.0]);
+        let sq = &s.figures()[2].series[0];
+        assert!((sq.y.last().copied().unwrap_or(0.0) - 4.0).abs() < 1e-12 && sq.y.len() > 100);
+        assert_eq!(s.figures()[3].series[0].y.first().copied(), Some(0.0));
+        assert!((s.figures()[4].series[0].x.last().copied().unwrap_or(0.0) + 1.0).abs() < 1e-12);
+        // Bin rules: given edges (left edge in, last bin closed), widths,
+        // normalisation, one bin per integer for integer data.
+        s.run("[N, E, B] = histcounts([1 2 2 3 5], [0 2 4 6]); N2 = histcounts([1 2 2 3 5], 'BinWidth', 2); P = histcounts([1 2 2 3 5], 2, 'Normalization', 'probability'); [Ni, Ei] = histcounts([1 1 2 4]); C = histcounts([1 2 2 3], 'Normalization', 'cdf', 'NumBins', 3);").unwrap();
+        assert_eq!((mat_of(&s, "N"), mat_of(&s, "B")), (vec![1.0, 3.0, 1.0], vec![1.0, 2.0, 2.0, 2.0, 3.0]));
+        assert_eq!(mat_of(&s, "N2"), vec![1.0, 3.0, 1.0]);
+        assert_eq!(mat_of(&s, "P"), vec![0.6, 0.4]);
+        assert_eq!((mat_of(&s, "Ni"), mat_of(&s, "Ei")), (vec![2.0, 1.0, 0.0, 1.0], vec![0.5, 1.5, 2.5, 3.5, 4.5]));
+        assert_eq!(mat_of(&s, "C"), vec![0.25, 0.75, 1.0]);
+        // Uneven histogram bins draw one outline; options are honoured.
+        s.run("figure; histogram([1 2 3 7], [0 1 4 8], 'FaceColor', 'r', 'FaceAlpha', 0.3);").unwrap();
+        let hs = &s.figures()[5].series[0];
+        assert_eq!((hs.kind, hs.spec.color, hs.face.alpha), (matplot::SeriesKind::Patch, Some(matplot::Rgb(255, 0, 0)), Some(0.3)));
     }
 
     #[test]

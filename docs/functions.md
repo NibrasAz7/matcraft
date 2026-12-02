@@ -57,7 +57,7 @@ files or depend on the host platform use a descriptive output.
 - [image io](#image-io) — 4 functions
 - [workspace/env](#workspace-env) — 38 functions
 - [files/path](#files-path) — 21 functions
-- [plotting](#plotting) — 112 functions
+- [plotting](#plotting) — 115 functions
 
 ## construction
 
@@ -398,7 +398,7 @@ files or depend on the host platform use a descriptive output.
 | **`deconv`** <code>deconv(a,b)</code> | Polynomial division. | <code>r = deconv([1 5 6],[1 2]);</code> | <code>[1 3]</code> |
 | **`interp1`** <code>interp1(x,y,xi)</code> | One-dimensional interpolation. | <code>r = interp1([1 2],[10 20],1.5);</code> | <code>[15]</code> |
 | **`trapz`** <code>trapz(x,y)</code> | Trapezoidal integration. | <code>r = trapz([1 2 3],[1 4 9]);</code> | <code>[9]</code> |
-| **`histcounts`** <code>histcounts(x,n&#124;edges)</code> | Histogram bin counts. | <code>[n,e] = histcounts([1 2 2 3],2); r = n;</code> | <code>[1 3]</code> |
+| **`histcounts`** <code>[N,edges,bin] = histcounts(x[,n&#124;edges],Name,Value)</code> | Histogram bin counts; takes `'NumBins'`, `'BinWidth'`, `'BinEdges'`, `'BinLimits'`, `'BinMethod'` and `'Normalization'`. Each bin holds its left edge, the last also its right edge. | <code>[n,e] = histcounts([1 2 2 3],2); r = n;</code> | <code>[1 3]</code> |
 
 ## dsp
 
@@ -1133,7 +1133,10 @@ files or depend on the host platform use a descriptive output.
 | **`scatter`** <code>scatter(x,y[,spec])</code> | Scatter plot. | <code>clf; scatter(1:3,[3 1 2]); r = gcf;</code> | <code>[1]</code> |
 | **`stem`** <code>stem(x,y)</code> | Stem plot. | <code>clf; stem(1:3,[3 1 2]); r = gcf;</code> | <code>[1]</code> |
 | **`bar`** <code>bar(y) &#124; bar(x,y)</code> | Vertical bar chart; accepts `'FaceColor'`, `'EdgeColor'`, `'FaceAlpha'`, `'BarWidth'` and `'stacked'`. | <code>clf; bar([3 1 2]); r = gcf;</code> | <code>[1]</code> |
-| **`histogram`** <code>histogram(x[,n])</code> | Histogram plot: touching bars with a translucent face. | <code>clf; histogram([1 2 2 3]); r = gcf;</code> | <code>[1]</code> |
+| **`histogram`** <code>histogram(x[,n&#124;edges],Name,Value)</code> | Histogram plot: touching bars with a translucent face. Bins as for `histcounts` (automatically one per integer for integer data, else a round width from Scott's rule), plus `'FaceColor'`, `'EdgeColor'` and `'FaceAlpha'`. | <code>clf; histogram([1 2 2 3]); r = gcf;</code> | <code>[1]</code> |
+| **`pcolor`** <code>pcolor(C) &#124; pcolor(X,Y,C)</code> | Pseudocolor grid: each cell between grid points coloured by C at its lower-left corner, with black grid lines until `shading flat`. | <code>clf; pcolor(magic(3)); r = caxis;</code> | <code>[1 9]</code> |
+| **`line`** <code>line(x,y[,z],Name,Value)</code> | Add lines to the current axes without clearing them, in the first default colour unless `'Color'` is given. | <code>clf; plot(1:3); line([1 3],[3 1]); r = ishold;</code> | <code>[0]</code> |
+| **`fplot`** <code>fplot(f[,[a b]],spec) &#124; fplot(xt,yt[,[a b]])</code> | Plot a function handle over an interval (default [-5 5]), or a parametric curve. | <code>clf; fplot(@sin,[0 pi]); r = xlim;</code> | <code>[0 3.1416]</code> |
 | **`area`** <code>area(x,y)</code> | Filled area plot. | <code>clf; area(1:3,[1 3 2]); r = gcf;</code> | <code>[1]</code> |
 | **`stairs`** <code>stairs(x,y)</code> | Stair-step plot. | <code>clf; stairs(1:3,[1 3 2]); r = gcf;</code> | <code>[1]</code> |
 | **`errorbar`** <code>errorbar(x,y,e)</code> | Line plot with error bars. | <code>clf; errorbar(1:3,[1 2 3],[0.1 0.1 0.1]); r = gcf;</code> | <code>[1]</code> |
@@ -1171,7 +1174,7 @@ files or depend on the host platform use a descriptive output.
 | **`streamslice`** <code>streamslice(X,Y,U,V)</code> | Streamlines on a slice of a 2-D vector field. | <code>clf; [X,Y] = meshgrid(1:3,1:3); streamslice(X,Y,ones(3),ones(3)); r = gcf;</code> | <code>[1]</code> |
 | **`heatmap`** <code>heatmap(C)</code> | Heatmap with colorbar. | <code>clf; heatmap(magic(3)); r = gcf;</code> | <code>[1]</code> |
 | **`validatecolor`** <code>validatecolor(c)</code> | Validate or normalize a color specification. | <code>r = validatecolor([1 0 0]);</code> | <code>[1 0 0]</code> |
-| **`caxis`** <code>caxis([lo hi])</code> | Set the color limits. | <code>clf; imagesc(magic(3)); caxis([0 10]); r = caxis;</code> | <code>[0 10]</code> |
+| **`caxis`** <code>caxis([lo hi]&#124;'auto'&#124;'manual')</code> | Set or read the color limits (reads the automatic limits too). | <code>clf; imagesc(magic(3)); caxis([0 10]); r = caxis;</code> | <code>[0 10]</code> |
 | **`clim`** <code>clim([lo hi])</code> | Set the color limits. | <code>clf; imagesc(magic(3)); clim([0 10]); r = clim;</code> | <code>[0 10]</code> |
 | **`axis`** <code>axis([x0 x1 y0 y1])</code> | Set axis limits and modes. | <code>clf; plot(1:3); axis([0 4 0 4]); r = axis;</code> | <code>[0 4 0 4]</code> |
 | **`box`** <code>box on&#124;off</code> | Toggle the axes box. | <code>clf; plot(1:2); box on; r = 'box on';</code> | <code>box on</code> |

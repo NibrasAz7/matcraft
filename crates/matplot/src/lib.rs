@@ -1250,7 +1250,12 @@ fn view2d(fig: &Figure) -> (f64, f64, f64, f64) {
     for s in &fig.series {
         // Image grids: coordinate vectors hold cell centres — extend the
         // range by half a cell so the image edge lands on the axis limit.
-        let (xpad, ypad) = if matches!(s.kind, SeriesKind::Image | SeriesKind::ImageRgb) { (half_step(&s.x), half_step(&s.y)) } else { (0.0, 0.0) };
+        // (`pcolor` grids already hold cell edges.)
+        let (xpad, ypad) = if matches!(s.kind, SeriesKind::Image | SeriesKind::ImageRgb) && !image_has_edges(s) {
+            (half_step(&s.x), half_step(&s.y))
+        } else {
+            (0.0, 0.0)
+        };
         for &v in &s.x {
             let t = tx(v);
             if t.is_finite() {
@@ -1721,6 +1726,10 @@ fill=\"none\" stroke=\"{tick_col}\" stroke-width=\"1.2\"/>\n"
                 // Subsample stride so the SVG stays a reasonable size.
                 let stride = ((rows.saturating_mul(cols)) as f64 / 40_000.0).sqrt().ceil().max(1.0) as usize;
                 let (dx, dy) = (half_step(&s.x), half_step(&s.y));
+                // `pcolor` cells run between given edges and, shaded
+                // faceted (the default), show black grid lines.
+                let edged = image_has_edges(s);
+                let grid = edged && fig.shading == Shading::Faceted;
                 for r in (0..rows).step_by(stride) {
                     for c in (0..cols).step_by(stride) {
                         let Some(&zv) = s.z.get(c * rows + r) else { continue };
@@ -1730,16 +1739,22 @@ fill=\"none\" stroke=\"{tick_col}\" stroke-width=\"1.2\"/>\n"
                         let (Some(&xc), Some(&yc)) = (s.x.get(c), s.y.get(r)) else { continue };
                         let fill = fig.cmap.map((zv - cl) / cspan).hex();
                         // Cell spans `stride` cells on each side (subsampling merges them).
-                        let (xa, xb) = (xc - dx * stride as f64, xc + dx * stride as f64);
-                        let (ya, yb) = (yc - dy * stride as f64, yc + dy * stride as f64);
+                        let (xa, xb, ya, yb) = if edged {
+                            let xe = s.x.get((c + stride).min(cols)).copied().unwrap_or(xc);
+                            let ye = s.y.get((r + stride).min(rows)).copied().unwrap_or(yc);
+                            (xc, xe, yc, ye)
+                        } else {
+                            (xc - dx * stride as f64, xc + dx * stride as f64, yc - dy * stride as f64, yc + dy * stride as f64)
+                        };
                         let (px0, px1) = (sx(xa), sx(xb));
                         let (py0, py1) = (sy(ya), sy(yb));
                         let (rx, rw) = (px0.min(px1), (px1 - px0).abs());
                         let (ry, rh) = (py0.min(py1), (py1 - py0).abs());
                         // A same-colour hairline closes the anti-aliasing
                         // seams that otherwise show as a faint grid.
+                        let edge = if grid { "#000000".to_string() } else { fill.clone() };
                         o.push_str(&format!(
-                            "<rect x=\"{rx:.2}\" y=\"{ry:.2}\" width=\"{rw:.2}\" height=\"{rh:.2}\" fill=\"{fill}\" stroke=\"{fill}\" stroke-width=\"0.5\"/>\n"
+                            "<rect x=\"{rx:.2}\" y=\"{ry:.2}\" width=\"{rw:.2}\" height=\"{rh:.2}\" fill=\"{fill}\" stroke=\"{edge}\" stroke-width=\"0.5\"/>\n"
                         ));
                     }
                 }
@@ -2234,6 +2249,12 @@ fn bar_geom(s: &Series, pos: &[f64]) -> (f64, f64) {
     }
 }
 
+/// True for a colour grid whose coordinates are cell edges (one more than
+/// the cells in each direction), as `pcolor` stores them.
+pub fn image_has_edges(s: &Series) -> bool {
+    s.kind == SeriesKind::Image && s.x.len() == s.zshape.1 + 1 && s.y.len() == s.zshape.0 + 1
+}
+
 fn half_step(v: &[f64]) -> f64 {
     if v.len() < 2 {
         return 0.5;
@@ -2259,7 +2280,10 @@ pub fn caxis(fig: &Figure) -> (f64, f64) {
     let mut hi = f64::NEG_INFINITY;
     for s in &fig.series {
         if s.zshape != (0, 0) {
-            for &v in &s.z {
+            // A `pcolor` grid also counts the colour values its cells do
+            // not show (the last row and column), kept in `levels`.
+            let extra = if image_has_edges(s) { s.levels.as_slice() } else { &[] };
+            for &v in s.z.iter().chain(extra) {
                 if v.is_finite() {
                     lo = lo.min(v);
                     hi = hi.max(v);
