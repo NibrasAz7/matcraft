@@ -57,7 +57,7 @@ files or depend on the host platform use a descriptive output.
 - [image io](#image-io) — 4 functions
 - [workspace/env](#workspace-env) — 38 functions
 - [files/path](#files-path) — 21 functions
-- [plotting](#plotting) — 110 functions
+- [plotting](#plotting) — 112 functions
 
 ## construction
 
@@ -1178,6 +1178,8 @@ files or depend on the host platform use a descriptive output.
 | **`text`** <code>text(x,y,str)</code> | Add a text label. | <code>clf; plot(1:2); text(1,1,'a'); r = 'text added';</code> | <code>text added</code> |
 | **`rectangle`** <code>rectangle('Position',[x y w h])</code> | Draw a rectangle. | <code>clf; rectangle('Position',[0 0 1 1]); r = 'rectangle added';</code> | <code>rectangle added</code> |
 | **`fill`** <code>fill(x,y,c)</code> | Draw filled polygons (one per column of a matrix). | <code>clf; fill([0 1 1],[0 0 1],'r'); r = 'fill added';</code> | <code>fill added</code> |
+| **`scatter3`** <code>scatter3(x,y,z,sz,c)</code> | 3-D scatter plot; sizes and colours per point, `'filled'` markers. | <code>clf; scatter3([1 2 3],[1 2 3],[1 4 9]); r = 'scatter3 added';</code> | <code>scatter3 added</code> |
+| **`shading`** <code>shading(mode)</code> | Surface shading: `faceted` (default, dark edges), `flat` (no edges) or `interp` (colours blended across faces). | <code>clf; surf(peaks(5)); shading interp; r = 'shading set';</code> | <code>shading set</code> |
 | **`patch`** <code>patch(x,y,c)</code> | Draw a filled polygon. | <code>clf; patch([0 1 1],[0 0 1],'b'); r = 'patch added';</code> | <code>patch added</code> |
 | **`axes`** <code>axes([left bottom width height])</code> | Create or select axes. | <code>clf; r = axes;</code> | <code>[1]</code> |
 | **`boxplot`** <code>boxplot(x[,groups])</code> | Box-and-whisker plot. | <code>clf; boxplot([1 2 3 4]); r = gcf;</code> | <code>[1]</code> |

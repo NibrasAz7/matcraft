@@ -34,8 +34,11 @@ pub struct Series {
     pub vectors: Vec<(f64, f64, f64)>,
     /// `bar`/`barh` layout: grouping, stacking base and width.
     pub bar: BarLayout,
-    /// `patch`/`fill` face and edge styling.
+    /// `patch`/`fill` face and edge styling; marker faces for point kinds.
     pub face: FaceStyle,
+    /// Per-point marker areas in points² (`scatter`'s size data); empty =
+    /// the series marker size.
+    pub sizes: Vec<f64>,
     pub spec: LineSpec,
 }
 
@@ -51,6 +54,9 @@ pub struct FaceStyle {
     pub edge: Option<Rgb>,
     /// `FaceAlpha` in [0, 1] (default opaque).
     pub alpha: Option<f64>,
+    /// Markers are filled with their own colour (`scatter(..., 'filled')`);
+    /// MATLAB draws them hollow by default.
+    pub marker_fill: bool,
 }
 
 /// How a `bar`/`barh` series sits in its slot.
@@ -129,6 +135,17 @@ pub enum SeriesKind {
     Patch,
 }
 
+/// `shading` mode for `surf`: MATLAB's default `faceted` draws dark edges
+/// around flat-coloured faces, `flat` drops the edges, `interp` blends the
+/// colour across each face from its corners.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Shading {
+    #[default]
+    Faceted,
+    Flat,
+    Interp,
+}
+
 /// Dash pattern from a line spec like `'r--o'`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DashStyle {
@@ -193,6 +210,8 @@ pub struct LineSpec {
     /// `'FontSize'` value in px — consumed by `Text` series today;
     /// reserved as the `'MarkerSize'` carrier for point kinds.
     pub size: Option<f64>,
+    /// `'MarkerFaceColor'`: fills the markers (MATLAB draws them hollow).
+    pub marker_face: Option<Rgb>,
 }
 
 impl Default for LineSpec {
@@ -203,12 +222,12 @@ impl Default for LineSpec {
 
 impl LineSpec {
     pub fn new() -> Self {
-        LineSpec { color: None, dash: DashStyle::Solid, marker: None, size: None }
+        LineSpec { color: None, dash: DashStyle::Solid, marker: None, size: None, marker_face: None }
     }
 
     /// Parse a MATLAB-style spec string. Unknown characters are ignored.
     pub fn parse(s: &str) -> Self {
-        let mut out = LineSpec { color: None, dash: DashStyle::Solid, marker: None, size: None };
+        let mut out = LineSpec { color: None, dash: DashStyle::Solid, marker: None, size: None, marker_face: None };
         let mut saw_dash = false;
         let cs: Vec<char> = s.chars().collect();
         let mut i = 0;
@@ -291,6 +310,8 @@ pub struct Axes {
     pub colorbar: bool,
     /// `lighting flat|gouraud` — Lambert-shade surf faces.
     pub lighting: bool,
+    /// `shading faceted|flat|interp` — how surf faces and edges are coloured.
+    pub shading: Shading,
     /// `axis ij`/`imagesc`/`ylim([hi lo])` — y axis increases downward.
     pub yrev: bool,
     /// `xlim([hi lo])` — x axis increases leftward.
@@ -332,6 +353,7 @@ impl Axes {
         f.clim = self.clim;
         f.colorbar = self.colorbar;
         f.lighting = self.lighting;
+        f.shading = self.shading;
         f.yrev = self.yrev;
         f.xrev = self.xrev;
         f.boxed = self.boxed;
@@ -369,6 +391,7 @@ impl Default for Axes {
             clim: None,
             colorbar: false,
             lighting: false,
+            shading: Shading::Faceted,
             yrev: false,
             xrev: false,
             boxed: true,
@@ -434,6 +457,8 @@ pub struct Figure {
     pub colorbar: bool,
     /// `lighting flat|gouraud` — Lambert-shade surf faces.
     pub lighting: bool,
+    /// `shading faceted|flat|interp` — how surf faces and edges are coloured.
+    pub shading: Shading,
     /// `imagesc`/`axis ij`/`ylim([hi lo])` — y axis increases downward.
     pub yrev: bool,
     /// `xlim([hi lo])` — x axis increases leftward.
@@ -611,6 +636,7 @@ impl Figure {
             clim: None,
             colorbar: false,
             lighting: false,
+            shading: Shading::Faceted,
             yrev: false,
             xrev: false,
             boxed: true,
@@ -667,6 +693,7 @@ impl Figure {
             clim: self.clim,
             colorbar: self.colorbar,
             lighting: self.lighting,
+            shading: self.shading,
             yrev: self.yrev,
             xrev: self.xrev,
             boxed: self.boxed,
@@ -815,15 +842,14 @@ impl Figure {
         }
         // Non-line kinds default to no connecting dash; stairs and area do
         // draw their outline so they keep the solid default.
-        if matches!(kind, SeriesKind::Scatter | SeriesKind::Stem | SeriesKind::Bar | SeriesKind::BarH | SeriesKind::ErrorBar)
-            && spec.dash == DashStyle::Solid
-        {
+        if matches!(kind, SeriesKind::Scatter | SeriesKind::Stem | SeriesKind::Bar | SeriesKind::BarH) && spec.dash == DashStyle::Solid {
             spec.dash = DashStyle::None;
         }
         self.series.push(Series {
             kind,
             bar: BarLayout::default(),
             face: FaceStyle::default(),
+            sizes: Vec::new(),
             x,
             y,
             z: Vec::new(),
@@ -847,6 +873,7 @@ impl Figure {
             kind: SeriesKind::Line3,
             bar: BarLayout::default(),
             face: FaceStyle::default(),
+            sizes: Vec::new(),
             x,
             y,
             z,
@@ -883,6 +910,7 @@ impl Figure {
             kind,
             bar: BarLayout::default(),
             face: FaceStyle::default(),
+            sizes: Vec::new(),
             x,
             y,
             z,
@@ -913,6 +941,7 @@ impl Figure {
             kind: SeriesKind::Dendrogram,
             bar: BarLayout::default(),
             face: FaceStyle::default(),
+            sizes: Vec::new(),
             x,
             y,
             z,
@@ -936,6 +965,7 @@ impl Figure {
             kind,
             bar: BarLayout::default(),
             face: FaceStyle::default(),
+            sizes: Vec::new(),
             x,
             y,
             z,
@@ -958,6 +988,7 @@ impl Figure {
             kind: SeriesKind::Venn,
             bar: BarLayout::default(),
             face: FaceStyle::default(),
+            sizes: Vec::new(),
             x: vec![-1.2, 1.2],
             y: vec![-1.2, 1.2],
             z: counts,
@@ -981,6 +1012,7 @@ impl Figure {
             kind: SeriesKind::Graph,
             bar: BarLayout::default(),
             face: FaceStyle::default(),
+            sizes: Vec::new(),
             x,
             y,
             z: adjacency,
@@ -1003,6 +1035,7 @@ impl Figure {
             kind: SeriesKind::Pie,
             bar: BarLayout::default(),
             face: FaceStyle::default(),
+            sizes: Vec::new(),
             x: Vec::new(),
             y: values,
             z: Vec::new(),
@@ -1028,6 +1061,7 @@ impl Figure {
             kind: SeriesKind::Text,
             bar: BarLayout::default(),
             face: FaceStyle::default(),
+            sizes: Vec::new(),
             x: vec![x],
             y: vec![y],
             z: Vec::new(),
@@ -1050,6 +1084,7 @@ impl Figure {
             kind: SeriesKind::ImageRgb,
             bar: BarLayout::default(),
             face: FaceStyle::default(),
+            sizes: Vec::new(),
             x,
             y,
             z: Vec::new(),
@@ -1573,10 +1608,11 @@ fill=\"{col}\" fill-opacity=\"0.75\" stroke=\"{col}\" stroke-width=\"1\"/>\n",
                 }
             }
             SeriesKind::ErrorBar => {
-                // Vertical bar y±e with caps, plus a centre marker.
+                // Vertical bar y±e with caps; the connecting line and any
+                // markers come from the common line/marker pass below.
                 let cap = 4.0;
                 for i in 0..n {
-                    if let Some((x, y)) = pt(i) {
+                    if let Some((x, _)) = pt(i) {
                         if let Some(err) = &s.err {
                             if let Some(&e) = err.get(i) {
                                 let (lo, hi) = (sy(s.y[i] - e), sy(s.y[i] + e));
@@ -1593,7 +1629,6 @@ fill=\"{col}\" fill-opacity=\"0.75\" stroke=\"{col}\" stroke-width=\"1\"/>\n",
                                 }
                             }
                         }
-                        draw_marker(o, s.spec.marker.unwrap_or(Marker::Circle), x, y, &col);
                     }
                 }
             }
@@ -1928,7 +1963,7 @@ preserveAspectRatio=\"none\" href=\"data:image/png;base64,{}\"/>\n",
         }
         // The line itself — Line and Stairs both draw a polyline (stairs
         // inserts the horizontal-then-vertical elbow at each step).
-        let draw_line = matches!(s.kind, SeriesKind::Line | SeriesKind::Stairs) && s.spec.dash != DashStyle::None;
+        let draw_line = matches!(s.kind, SeriesKind::Line | SeriesKind::Stairs | SeriesKind::ErrorBar) && s.spec.dash != DashStyle::None;
         if draw_line && n > 1 {
             let dash = match s.spec.dash {
                 DashStyle::Dashed => " stroke-dasharray=\"8,4\"",
@@ -1963,14 +1998,12 @@ preserveAspectRatio=\"none\" href=\"data:image/png;base64,{}\"/>\n",
         // Markers.
         let marker = match s.kind {
             SeriesKind::Scatter | SeriesKind::Stem => Some(s.spec.marker.unwrap_or(Marker::Circle)),
-            SeriesKind::ErrorBar => None, // drawn with the bars above
             _ => s.spec.marker,
         };
         if let Some(mk) = marker {
             for i in 0..n {
                 if let Some((x, y)) = pt(i) {
-                    let point_color = s.colors.get(i).map(|c| c.hex()).unwrap_or_else(|| col.clone());
-                    draw_marker(o, mk, x, y, &point_color);
+                    draw_marker(o, mk, x, y, &marker_style(s, i));
                 }
             }
         }
@@ -2165,13 +2198,21 @@ pub fn contour_levels(s: &Series, lo: f64, hi: f64) -> Vec<f64> {
 }
 
 /// Marching squares over the series grid at `lv` — returns line segments in
-/// data coordinates. `z` is column-major `rows × cols`; `x`/`y` hold the
-/// column/row coordinates.
-/// Marching-squares segments for a contour level over the series grid.
+/// data coordinates. `z` is column-major `rows × cols`; `x`/`y` hold either
+/// the column/row coordinates (`contour`) or one position per grid vertex,
+/// column-major like `z` (`surfc`, whose X/Y may be any meshgrid).
 pub fn contour_segments(s: &Series, lv: f64) -> Vec<((f64, f64), (f64, f64))> {
     let (rows, cols) = s.zshape;
     let mut out = Vec::new();
     let z = |r: usize, c: usize| s.z.get(c * rows + r).copied().unwrap_or(f64::NAN);
+    let per_vertex = rows > 1 && s.x.len() == rows * cols && s.y.len() == rows * cols;
+    let pos = |r: usize, c: usize| -> Option<(f64, f64)> {
+        if per_vertex {
+            Some((*s.x.get(c * rows + r)?, *s.y.get(c * rows + r)?))
+        } else {
+            Some((*s.x.get(c)?, *s.y.get(r)?))
+        }
+    };
     for r in 0..rows.saturating_sub(1) {
         for c in 0..cols.saturating_sub(1) {
             let (bl, br) = (z(r, c), z(r, c + 1)); // bottom-left, bottom-right
@@ -2179,13 +2220,14 @@ pub fn contour_segments(s: &Series, lv: f64) -> Vec<((f64, f64), (f64, f64))> {
             if ![bl, br, tl, tr].iter().all(|v| v.is_finite()) {
                 continue;
             }
-            let (Some(&x0), Some(&x1), Some(&y0), Some(&y1)) = (s.x.get(c), s.x.get(c + 1), s.y.get(r), s.y.get(r + 1)) else { continue };
+            let (Some(pbl), Some(pbr), Some(ptl), Some(ptr)) = (pos(r, c), pos(r, c + 1), pos(r + 1, c), pos(r + 1, c + 1)) else { continue };
             // Edge crossing points (data coords): 0 = top, 1 = right, 2 = bottom, 3 = left.
             let lerp = |va: f64, vb: f64| if (vb - va).abs() < f64::EPSILON { 0.5 } else { (lv - va) / (vb - va) };
-            let top = (x0 + lerp(tl, tr) * (x1 - x0), y1);
-            let right = (x1, y0 + lerp(br, tr) * (y1 - y0));
-            let bottom = (x0 + lerp(bl, br) * (x1 - x0), y0);
-            let left = (x0, y0 + lerp(bl, tl) * (y1 - y0));
+            let at = |a: (f64, f64), b: (f64, f64), t: f64| (a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1));
+            let top = at(ptl, ptr, lerp(tl, tr));
+            let right = at(pbr, ptr, lerp(br, tr));
+            let bottom = at(pbl, pbr, lerp(bl, br));
+            let left = at(pbl, ptl, lerp(bl, tl));
             // Corner bits: bit0 = tl, bit1 = tr, bit2 = br, bit3 = bl.
             let idx = (usize::from(tl > lv)) | (usize::from(tr > lv) << 1) | (usize::from(br > lv) << 2) | (usize::from(bl > lv) << 3);
             match idx {
@@ -2588,13 +2630,15 @@ fn draw_axes3d(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64,
                     d.push_str(&format!("{}{:.2},{:.2}", if started { "L" } else { "M" }, p.0, p.1));
                     started = true;
                 }
-                o.push_str(&format!("<path d=\"{d}\" fill=\"none\" stroke=\"{col}\" stroke-width=\"1.6\"/>\n"));
+                if s.spec.dash != DashStyle::None {
+                    o.push_str(&format!("<path d=\"{d}\" fill=\"none\" stroke=\"{col}\" stroke-width=\"1.6\"/>\n"));
+                }
                 if let Some(mk) = s.spec.marker {
                     for i in 0..s.x.len().min(s.y.len()).min(s.z.len()) {
                         if let (Some(&x), Some(&y), Some(&z)) = (s.x.get(i), s.y.get(i), s.z.get(i)) {
                             if x.is_finite() && y.is_finite() && z.is_finite() {
                                 let p = px(prj(x, y, z));
-                                draw_marker(o, mk, p.0, p.1, &col);
+                                draw_marker(o, mk, p.0, p.1, &marker_style(s, i));
                             }
                         }
                     }
@@ -2607,10 +2651,27 @@ fn draw_axes3d(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64,
                     let p0 = px(prj(s.x[i], s.y[i], s.z[i]));
                     let p1 = px(prj(s.x[i] + u, s.y[i] + v, s.z[i] + w));
                     if [p0.0, p0.1, p1.0, p1.1].iter().all(|v| v.is_finite()) {
-                        o.push_str(&format!(
-                            "<path d=\"M{:.2},{:.2}L{:.2},{:.2}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"1.3\"/>\n",
-                            p0.0, p0.1, p1.0, p1.1
-                        ));
+                        // Shaft plus a head drawn in screen space, sized to
+                        // the projected arrow (at most 7 px).
+                        let (dx, dy) = (p1.0 - p0.0, p1.1 - p0.1);
+                        let len = (dx * dx + dy * dy).sqrt();
+                        let mut d = format!("M{:.2},{:.2}L{:.2},{:.2}", p0.0, p0.1, p1.0, p1.1);
+                        if len > 1e-6 {
+                            let (ux, uy) = (dx / len, dy / len);
+                            let head = (0.3 * len).min(7.0);
+                            let hw = head * 3.0 / 7.0;
+                            let (bx, by) = (p1.0 - head * ux, p1.1 - head * uy);
+                            d.push_str(&format!(
+                                "M{:.2},{:.2}L{:.2},{:.2}L{:.2},{:.2}",
+                                bx - hw * uy,
+                                by + hw * ux,
+                                p1.0,
+                                p1.1,
+                                bx + hw * uy,
+                                by - hw * ux
+                            ));
+                        }
+                        o.push_str(&format!("<path d=\"{d}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"1.3\"/>\n"));
                     }
                 }
             }
@@ -2619,11 +2680,12 @@ fn draw_axes3d(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64,
                 if rows < 2 || cols < 2 {
                     continue;
                 }
+                // Each level takes its colormap colour, like `contour`.
                 let base = z0 + 0.01 * (z1 - z0).max(f64::EPSILON);
-                let col = s.spec.color.unwrap_or(CYCLE[0]).hex();
-                let mut d = String::new();
                 for lv in contour_levels(s, cl, ch) {
+                    let col = fig.cmap.map((lv - cl) / cspan).hex();
                     let z = if s.kind == SeriesKind::Contour3 { lv } else { base };
+                    let mut d = String::new();
                     for (a, b) in contour_segments(s, lv) {
                         let pa = px(prj(a.0, a.1, z));
                         let pb = px(prj(b.0, b.1, z));
@@ -2631,8 +2693,10 @@ fn draw_axes3d(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64,
                             d.push_str(&format!("M{:.2},{:.2}L{:.2},{:.2}", pa.0, pa.1, pb.0, pb.1));
                         }
                     }
+                    if !d.is_empty() {
+                        o.push_str(&format!("<path d=\"{d}\" fill=\"none\" stroke=\"{col}\" stroke-width=\"1.1\"/>\n"));
+                    }
                 }
-                o.push_str(&format!("<path d=\"{d}\" fill=\"none\" stroke=\"{col}\" stroke-width=\"1.1\"/>\n"));
             }
             SeriesKind::Mesh | SeriesKind::Surf => {
                 let (rows, cols) = s.zshape;
@@ -2709,7 +2773,15 @@ fn draw_axes3d(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64,
                             }
                         }
                         let fill = color.hex();
-                        o.push_str(&format!("<path d=\"{d}\" fill=\"{fill}\" stroke=\"#333333\" stroke-width=\"0.4\" stroke-opacity=\"0.5\"/>\n"));
+                        // Faceted faces get dark edges; flat/interp faces are
+                        // stroked in their own colour so no seams show.
+                        if fig.shading == Shading::Faceted {
+                            o.push_str(&format!(
+                                "<path d=\"{d}\" fill=\"{fill}\" stroke=\"#333333\" stroke-width=\"0.4\" stroke-opacity=\"0.5\"/>\n"
+                            ));
+                        } else {
+                            o.push_str(&format!("<path d=\"{d}\" fill=\"{fill}\" stroke=\"{fill}\" stroke-width=\"0.5\"/>\n"));
+                        }
                     }
                 }
             }
@@ -2836,17 +2908,45 @@ pub fn to_pdf(fig: &Figure) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn draw_marker(o: &mut String, mk: Marker, x: f64, y: f64, col: &str) {
+/// How one marker is drawn: its colour, radius in px and face.
+pub struct MarkerStyle {
+    pub color: Rgb,
+    pub radius: f64,
+    /// `None` = hollow (MATLAB's default face).
+    pub face: Option<Rgb>,
+}
+
+/// The marker style for point `i` of a series: per-point colour and size
+/// when given (`scatter`), else the series colour and `MarkerSize`
+/// (default 6 pt, about a 3.6 px radius).
+pub fn marker_style(s: &Series, i: usize) -> MarkerStyle {
+    let color = s.colors.get(i).copied().or(s.spec.color).unwrap_or(CYCLE[0]);
+    // MarkerSize is a diameter in points; scatter sizes are areas in points².
+    let radius = match s.sizes.get(i).or(s.sizes.first()) {
+        Some(&area) if area.is_finite() && area > 0.0 => 0.6 * area.sqrt(),
+        _ => 0.6 * s.spec.size.filter(|m| m.is_finite() && *m > 0.0 && s.kind != SeriesKind::Text).unwrap_or(6.0),
+    };
+    let face = s.spec.marker_face.or((s.face.marker_fill || s.spec.marker == Some(Marker::Point)).then_some(color));
+    MarkerStyle { color, radius, face }
+}
+
+fn draw_marker(o: &mut String, mk: Marker, x: f64, y: f64, st: &MarkerStyle) {
+    let col = st.color.hex();
     let r = match mk {
-        Marker::Point => 1.6,
-        _ => 3.6,
+        Marker::Point => st.radius * 0.45,
+        _ => st.radius,
+    };
+    // Closed shapes are hollow unless filled; the outline keeps the colour.
+    let paint = match st.face {
+        Some(f) => format!("fill=\"{}\" stroke=\"{col}\" stroke-width=\"1\"", f.hex()),
+        None => format!("fill=\"none\" stroke=\"{col}\" stroke-width=\"1.2\""),
     };
     match mk {
         Marker::Circle | Marker::Point => {
-            o.push_str(&format!("<circle cx=\"{x:.2}\" cy=\"{y:.2}\" r=\"{r:.2}\" fill=\"{col}\"/>\n"));
+            o.push_str(&format!("<circle cx=\"{x:.2}\" cy=\"{y:.2}\" r=\"{r:.2}\" {paint}/>\n"));
         }
         Marker::Square => {
-            o.push_str(&format!("<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" fill=\"{col}\"/>\n", x - r, y - r, r * 2.0, r * 2.0));
+            o.push_str(&format!("<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" {paint}/>\n", x - r, y - r, r * 2.0, r * 2.0));
         }
         Marker::Plus | Marker::Cross => {
             let (d1, d2) = if mk == Marker::Plus {
@@ -2879,7 +2979,7 @@ fn draw_marker(o: &mut String, mk: Marker, x: f64, y: f64, col: &str) {
                 .map(|(i, (dx, dy))| format!("{}{:.2},{:.2}", if i == 0 { "M" } else { "L" }, x + dx, y + dy))
                 .collect::<Vec<_>>()
                 .join("");
-            o.push_str(&format!("<path d=\"{d}Z\" fill=\"{col}\"/>\n"));
+            o.push_str(&format!("<path d=\"{d}Z\" {paint}/>\n"));
         }
     }
 }

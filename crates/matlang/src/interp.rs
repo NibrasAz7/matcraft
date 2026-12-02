@@ -8629,19 +8629,32 @@ impl Session {
             // Shrink (or grow) every arrow by one factor so the longest
             // reaches 0.9 of the grid step in each direction — arrows on
             // a grid then never overlap.
-            let step = |c: &[f64]| -> f64 {
+            // Per axis: (span, step). The step is the grid spacing when the
+            // coordinate repeats (a grid axis), else NaN — a surface's Z or
+            // scattered points are not a grid along that axis.
+            let axis = |c: &[f64]| -> (f64, f64) {
                 let mut u: Vec<f64> = c.iter().copied().filter(|v| v.is_finite()).collect();
                 u.sort_by(f64::total_cmp);
                 u.dedup_by(|a, b| (*a - *b).abs() <= 1e-12 * b.abs().max(1.0));
                 match (u.first(), u.last()) {
-                    (Some(lo), Some(hi)) if u.len() > 1 => (hi - lo) / (u.len() - 1) as f64,
-                    _ => f64::NAN,
+                    (Some(lo), Some(hi)) if u.len() > 1 => {
+                        let span = hi - lo;
+                        (span, if 2 * u.len() <= n { span / (u.len() - 1) as f64 } else { f64::NAN })
+                    }
+                    _ => (0.0, f64::NAN),
                 }
             };
-            let steps = [step(&x), step(&y), if three_d { step(&z) } else { f64::NAN }];
-            // A single row or column has no step across it: use the other.
-            let fallback = steps.iter().copied().filter(|s| s.is_finite() && *s > 0.0).fold(f64::NAN, f64::min);
-            let steps = steps.map(|s| if s.is_finite() && s > 0.0 { s } else { fallback });
+            let axes = [axis(&x), axis(&y), if three_d { axis(&z) } else { (0.0, f64::NAN) }];
+            // Axes off the grid take the grid's finest step; with no grid
+            // at all, the typical spacing (spanned volume / n)^(1/dims).
+            let grid = axes.iter().map(|a| a.1).filter(|s| s.is_finite() && *s > 0.0).fold(f64::NAN, f64::min);
+            let fallback = if grid.is_finite() {
+                grid
+            } else {
+                let spans: Vec<f64> = axes.iter().map(|a| a.0).filter(|s| *s > 0.0).collect();
+                spans.iter().product::<f64>().powf(1.0 / spans.len().max(1) as f64) / (n as f64).powf(1.0 / spans.len().max(1) as f64)
+            };
+            let steps = axes.map(|a| if a.1.is_finite() && a.1 > 0.0 { a.1 } else { fallback });
             let reach = vectors
                 .iter()
                 .map(|&(a, b, c)| {
@@ -8662,6 +8675,117 @@ impl Session {
         }
         self.figure_mut().push_quiver(if three_d { matplot::SeriesKind::Quiver3 } else { matplot::SeriesKind::Quiver }, x, y, z, vectors, spec);
         Ok(Some(Value::Num(self.cur_fig as f64)))
+    }
+
+    /// `scatter(x, y[, sz[, c]])` / `scatter3(x, y, z[, sz[, c]])`, then
+    /// `'filled'`, a marker, and name/value pairs. `sz` is the marker area
+    /// in points² (scalar or one per point, `[]` = 36); `c` is a colour
+    /// name, an RGB triplet, one RGB row per point, or one value per point
+    /// mapped through the colormap.
+    fn scatter_value(&mut self, v: Vec<Value>, three_d: bool) -> Result<Option<Value>, LangError> {
+        let who = if three_d { "scatter3" } else { "scatter" };
+        let ncoord = if three_d { 3 } else { 2 };
+        let nnum = v.iter().take_while(|a| !matches!(a, Value::Str(_) | Value::Cell(_))).count();
+        if nnum < ncoord {
+            return Err(LangError::new(format!("{who} needs {} coordinate vectors", if three_d { "x, y and z" } else { "x and y" }), 0));
+        }
+        let coords: Vec<Vec<f64>> = v.iter().take(ncoord).map(|a| a.to_matrix().map(|m| m.data().to_vec())).collect::<Result<_, _>>()?;
+        let n = coords[0].len();
+        if coords.iter().any(|c| c.len() != n) || n == 0 {
+            return Err(LangError::new(format!("{who}: the coordinate vectors must have the same length"), 0));
+        }
+        let mut spec = matplot::LineSpec::new();
+        spec.marker = Some(matplot::Marker::Circle);
+        spec.dash = matplot::DashStyle::None;
+        let mut sizes: Vec<f64> = Vec::new();
+        let mut colors: Vec<matplot::Rgb> = Vec::new();
+        let mut cdata: Option<Matrix> = None;
+        if let Some(sz) = v.get(ncoord).filter(|_| nnum > ncoord) {
+            let m = sz.to_matrix()?;
+            if m.numel() != 0 && m.numel() != 1 && m.numel() != n {
+                return Err(LangError::new(format!("{who}: the size must be a scalar or one value per point"), 0));
+            }
+            if m.data().iter().any(|a| !(a.is_finite() && *a > 0.0)) {
+                return Err(LangError::new(format!("{who}: sizes must be positive"), 0));
+            }
+            sizes = m.data().to_vec();
+        }
+        if let Some(c) = v.get(ncoord + 1).filter(|_| nnum > ncoord + 1) {
+            cdata = Some(c.to_matrix()?);
+        }
+        let mut filled = false;
+        let mut rest = &v[nnum..];
+        // A colour given by name where `c` goes: scatter(x, y, sz, 'r').
+        while let Some(Value::Str(word)) = rest.first() {
+            if is_plot_prop(word) || matches!(word.trim().to_ascii_lowercase().as_str(), "sizedata" | "cdata" | "markerfacealpha" | "markeredgealpha")
+            {
+                break;
+            }
+            if word.trim().eq_ignore_ascii_case("filled") {
+                filled = true;
+            } else if let Some(c) = named_rgb(word).filter(|_| word.trim().len() > 1 || !"o+*.xsd^v<>ph".contains(word.trim())) {
+                spec.color = Some(c);
+            } else {
+                let mk = matplot::LineSpec::parse(word);
+                if mk.marker.is_none() && mk.color.is_none() {
+                    return Err(LangError::new(format!("{who}: unknown option '{word}'"), 0));
+                }
+                spec.marker = mk.marker.or(spec.marker);
+                spec.color = mk.color.or(spec.color);
+            }
+            rest = &rest[1..];
+        }
+        for pair in rest.chunks(2) {
+            let (Some(Value::Str(key)), Some(val)) = (pair.first(), pair.get(1)) else {
+                return Err(LangError::new(format!("{who}: options come in name/value pairs"), 0));
+            };
+            match key.trim().to_ascii_lowercase().as_str() {
+                "sizedata" => sizes = val.to_matrix()?.data().to_vec(),
+                "cdata" => cdata = Some(val.to_matrix()?),
+                "markeredgecolor" => {
+                    if let Some(c) = color_value(val, who)? {
+                        spec.color = Some(c);
+                    }
+                }
+                "markerfacecolor" if matches!(val, Value::Str(s) if s.trim().eq_ignore_ascii_case("flat")) => filled = true,
+                _ => apply_plot_prop(&mut spec, key, val)?,
+            }
+        }
+        if let Some(c) = cdata {
+            if c.numel() == 3 && c.rows() == 1 {
+                spec.color = color_triplet(c.data(), who)?;
+            } else if c.rows() == n && c.cols() == 3 {
+                for i in 0..n {
+                    let row: Vec<f64> = (0..3).map(|k| c.get(i, k).unwrap_or(0.0)).collect();
+                    colors.extend(color_triplet(&row, who)?);
+                }
+            } else if c.numel() == n {
+                // Values map linearly through the colormap over their range.
+                let (lo, hi) = c.data().iter().filter(|a| a.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &x| (a.min(x), b.max(x)));
+                let span = if hi > lo { hi - lo } else { 1.0 };
+                let cmap = self.figure_mut().cmap.clone();
+                colors = c.data().iter().map(|&x| cmap.map(if x.is_finite() { (x - lo) / span } else { 0.0 })).collect();
+            } else if c.numel() != 0 {
+                return Err(LangError::new(format!("{who}: the colour must be a triplet, one RGB row per point, or one value per point"), 0));
+            }
+        }
+        let fig = self.figure_mut();
+        if !fig.hold {
+            fig.reset_axes();
+        }
+        let mut coords = coords.into_iter();
+        let (x, y, z) = (coords.next().unwrap_or_default(), coords.next().unwrap_or_default(), coords.next().unwrap_or_default());
+        if three_d {
+            fig.push_xyz(x, y, z, spec);
+        } else {
+            fig.push(matplot::SeriesKind::Scatter, x, y, spec);
+        }
+        if let Some(sr) = fig.series.last_mut() {
+            sr.sizes = sizes;
+            sr.colors = colors;
+            sr.face.marker_fill = filled;
+        }
+        Ok(None)
     }
 
     /// Evaluate args then apply a figure-related command.
@@ -8758,9 +8882,17 @@ impl Session {
                 }
                 Ok(None)
             }
-            "plot" | "scatter" | "stem" | "bar" | "stairs" | "area" | "semilogx" | "semilogy" | "loglog" => {
+            "scatter" | "scatter3" => {
+                let v = self.eval_args(args)?;
+                if let Some(Value::Object(o)) = v.first() {
+                    if o.class_name == "graph" || o.class_name == "digraph" {
+                        return self.plot_graph_object(o);
+                    }
+                }
+                self.scatter_value(v, name == "scatter3")
+            }
+            "plot" | "stem" | "bar" | "stairs" | "area" | "semilogx" | "semilogy" | "loglog" => {
                 let kind = match name {
-                    "scatter" => SeriesKind::Scatter,
                     "stem" => SeriesKind::Stem,
                     "stairs" => SeriesKind::Stairs,
                     "area" => SeriesKind::Area,
@@ -9116,6 +9248,20 @@ impl Session {
             "light" => {
                 let _ = self.eval_args(args)?;
                 self.figure_mut().lighting = true;
+                Ok(None)
+            }
+            "shading" => {
+                // shading faceted|flat|interp (optionally after an axes handle).
+                let v = self.eval_args(args)?;
+                let Some(Value::Str(mode)) = v.iter().rev().find(|a| matches!(a, Value::Str(_))) else {
+                    return Err(LangError::new("shading needs 'faceted', 'flat' or 'interp'", 0));
+                };
+                self.figure_mut().shading = match mode.trim().to_ascii_lowercase().as_str() {
+                    "faceted" => matplot::Shading::Faceted,
+                    "flat" => matplot::Shading::Flat,
+                    "interp" => matplot::Shading::Interp,
+                    other => return Err(LangError::new(format!("shading: unknown mode '{other}'"), 0)),
+                };
                 Ok(None)
             }
             "caxis" | "clim" => {
@@ -16915,8 +17061,15 @@ fn apply_plot_prop(spec: &mut matplot::LineSpec, key: &str, val: &Value) -> Resu
             };
             spec.marker = if s.trim() == "none" { None } else { matplot::LineSpec::parse(s).marker };
         }
-        "fontsize" => {
+        "fontsize" | "markersize" => {
             spec.size = Some(val.scalar()?.max(1.0));
+        }
+        "markerfacecolor" => {
+            spec.marker_face = match val {
+                // 'auto'/'flat' fill with the line's own colour.
+                Value::Str(s) if matches!(s.trim().to_ascii_lowercase().as_str(), "auto" | "flat") => spec.color.or(Some(matplot::CYCLE[0])),
+                other => color_value(other, "plot")?,
+            };
         }
         _ => {} // accepted, no renderer field yet
     }
@@ -18212,6 +18365,8 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "rectangle",
     "patch",
     "fill",
+    "scatter3",
+    "shading",
     "daspect",
     "pie",
     "contour",
@@ -19995,6 +20150,77 @@ mod tests {
     }
 
     #[test]
+    fn scatter_sizes_colours_and_filled_markers() {
+        let mut s = Session::new();
+        // Size and colour arguments style the points instead of adding series.
+        s.run("clf; scatter(1:4, [4 5 6 7], 100, [0 1 2 3], 'filled');").unwrap();
+        let fig = &s.figures()[0];
+        assert_eq!(fig.series.len(), 1);
+        let p = &fig.series[0];
+        assert_eq!((p.sizes.clone(), p.colors.len(), p.face.marker_fill), (vec![100.0], 4, true));
+        // The colour values span the colormap.
+        assert_eq!(p.colors[0], fig.cmap.map(0.0));
+        assert_eq!(p.colors[3], fig.cmap.map(1.0));
+        let svg = matplot::to_svg(fig);
+        assert!(svg.contains("r=\"6.00\""), "{svg}");
+        // Default markers are hollow; a colour name and a marker apply.
+        s.run("clf; scatter(1:3, 1:3, [], 'r', 'd');").unwrap();
+        let p = &s.figures()[0].series[0];
+        assert_eq!((p.spec.color, p.spec.marker, p.face.marker_fill), (Some(matplot::Rgb(255, 0, 0)), Some(matplot::Marker::Diamond), false));
+        assert!(matplot::to_svg(&s.figures()[0]).contains("fill=\"none\" stroke=\"#ff0000\""));
+        // One RGB row per point.
+        s.run("clf; scatter(1:2, 1:2, 36, [1 0 0; 0 0 1]);").unwrap();
+        assert_eq!(s.figures()[0].series[0].colors, vec![matplot::Rgb(255, 0, 0), matplot::Rgb(0, 0, 255)]);
+        assert!(s.run("scatter(1:3, 1:2)").is_err());
+        assert!(s.run("scatter(1:3, 1:3, [1 2])").is_err());
+        // scatter3 is a marker-only 3-D series.
+        s.run("clf; scatter3([1 2 3], [1 2 3], [1 4 9], 'filled');").unwrap();
+        let p = &s.figures()[0].series[0];
+        assert_eq!((p.kind, p.spec.dash, p.spec.marker), (matplot::SeriesKind::Line3, matplot::DashStyle::None, Some(matplot::Marker::Circle)));
+        let svg = matplot::to_svg(&s.figures()[0]);
+        assert_eq!(svg.matches("<circle").count(), 3);
+        // MarkerFaceColor fills plot markers.
+        s.run("clf; plot(1:3, 1:3, 'o', 'MarkerFaceColor', 'g', 'MarkerSize', 10);").unwrap();
+        let svg = matplot::to_svg(&s.figures()[0]);
+        assert!(svg.contains("r=\"6.00\" fill=\"#00ff00\""), "{svg}");
+    }
+
+    #[test]
+    fn errorbar_draws_a_connecting_line_without_markers() {
+        let mut s = Session::new();
+        s.run("clf; errorbar(1:3, [2 3 2], [0.5 0.5 0.5]);").unwrap();
+        let svg = matplot::to_svg(&s.figures()[0]);
+        assert!(svg.contains("stroke-width=\"1.6\""), "no connecting line");
+        assert!(!svg.contains("<circle"));
+        s.run("clf; errorbar(1:3, [2 3 2], [0.5 0.5 0.5], 'o');").unwrap();
+        let svg = matplot::to_svg(&s.figures()[0]);
+        assert_eq!(svg.matches("<circle").count(), 3);
+    }
+
+    #[test]
+    fn surface_contours_and_shading() {
+        let mut s = Session::new();
+        // surfc's base contours follow meshgrid X/Y, not the first column.
+        s.run("clf; [x, y] = meshgrid(-2:0.5:2); surfc(x, y, x.*exp(-x.^2-y.^2));").unwrap();
+        let base = &s.figures()[0].series[1];
+        let segs = matplot::contour_segments(base, 0.1);
+        assert!(!segs.is_empty());
+        assert!(segs.iter().all(|(a, b)| a.0 > 0.0 && b.0 > 0.0), "{segs:?}");
+        // contour3 colours each level from the colormap.
+        s.run("clf; contour3(peaks(10), 4);").unwrap();
+        let svg = matplot::to_svg(&s.figures()[0]);
+        let strokes: std::collections::HashSet<&str> =
+            svg.match_indices("stroke-width=\"1.1\"").map(|(i, _)| &svg[i.saturating_sub(20)..i]).collect();
+        assert!(strokes.len() >= 3, "{strokes:?}");
+        s.run("clf; surf(peaks(5)); shading interp;").unwrap();
+        assert_eq!(s.figures()[0].shading, matplot::Shading::Interp);
+        assert!(!matplot::to_svg(&s.figures()[0]).contains("stroke=\"#333333\""));
+        s.run("shading faceted").unwrap();
+        assert!(matplot::to_svg(&s.figures()[0]).contains("stroke=\"#333333\""));
+        assert!(s.run("shading glossy").is_err());
+    }
+
+    #[test]
     fn percentiles_follow_the_midpoint_rule_per_column() {
         let mut s = Session::new();
         // Sorted values sit at the (i - 0.5)/n quantiles.
@@ -20052,6 +20278,13 @@ mod tests {
         assert_eq!(q.y, vec![1.0, 2.0, 1.0, 2.0]);
         assert_eq!(q.vectors[1].0, 3.0);
         assert!(s.run("quiver([1 2], [1 2 3])").is_err());
+        // quiver3 on a surface: Z is not a grid axis, the X/Y step rules.
+        s.run("clf; [x, y] = meshgrid(0:0.5:1); quiver3(x, y, x.*y + 0.01*rand(3), zeros(3), zeros(3), 2*ones(3));").unwrap();
+        assert!((s.figures()[0].series[0].vectors[0].2 - 0.45).abs() < 1e-12);
+        // Scattered points use the typical spacing: 4 points in a 2x2 square.
+        s.run("clf; quiver([0 1.9 0.1 2], [0 0.1 2.1 2], [1 1 1 1], [0 0 0 0]);").unwrap();
+        let k = s.figures()[0].series[0].vectors[0].0;
+        assert!(k > 0.8 && k < 1.0, "{k}");
     }
 
     #[test]

@@ -15,7 +15,7 @@
 use std::sync::Arc;
 
 use egui_wgpu::wgpu;
-use matplot::{Figure, SeriesKind};
+use matplot::{Figure, SeriesKind, Shading};
 
 /// One vertex: normalized position ([-1,1]³ data space) + RGBA colour.
 #[repr(C)]
@@ -95,11 +95,29 @@ pub fn build_geom(fig: &Figure) -> Geom {
         match s.kind {
             SeriesKind::Line3 => {
                 let col = s.spec.color.unwrap_or(matplot::CYCLE[0]);
-                for i in 1..s.x.len().min(s.y.len()).min(s.z.len()) {
-                    let (px, py, pz) = (s.x[i - 1], s.y[i - 1], s.z[i - 1]);
-                    let (x, y, z) = (s.x[i], s.y[i], s.z[i]);
-                    if [px, py, pz, x, y, z].iter().all(|v| v.is_finite()) {
-                        seg((px, py, pz), (x, y, z), col);
+                let n = s.x.len().min(s.y.len()).min(s.z.len());
+                if s.spec.dash != matplot::DashStyle::None {
+                    for i in 1..n {
+                        let (px, py, pz) = (s.x[i - 1], s.y[i - 1], s.z[i - 1]);
+                        let (x, y, z) = (s.x[i], s.y[i], s.z[i]);
+                        if [px, py, pz, x, y, z].iter().all(|v| v.is_finite()) {
+                            seg((px, py, pz), (x, y, z), col);
+                        }
+                    }
+                }
+                if s.spec.marker.is_some() {
+                    // Markers as small three-axis crosses (1.2% of each
+                    // axis span), so points read from every viewing angle.
+                    let half = [(x1 - x0) * 0.012, (y1 - y0) * 0.012, (z1 - z0) * 0.012];
+                    for i in 0..n {
+                        let (x, y, z) = (s.x[i], s.y[i], s.z[i]);
+                        if ![x, y, z].iter().all(|v| v.is_finite()) {
+                            continue;
+                        }
+                        let c = matplot::marker_style(s, i).color;
+                        seg((x - half[0], y, z), (x + half[0], y, z), c);
+                        seg((x, y - half[1], z), (x, y + half[1], z), c);
+                        seg((x, y, z - half[2]), (x, y, z + half[2]), c);
                     }
                 }
             }
@@ -107,13 +125,30 @@ pub fn build_geom(fig: &Figure) -> Geom {
                 let col = s.spec.color.unwrap_or(matplot::CYCLE[0]);
                 for i in 0..s.x.len().min(s.y.len()).min(s.z.len()).min(s.vectors.len()) {
                     let (u, v, w) = s.vectors[i];
-                    seg((s.x[i], s.y[i], s.z[i]), (s.x[i] + u, s.y[i] + v, s.z[i] + w), col);
+                    let (a, tip) = ((s.x[i], s.y[i], s.z[i]), (s.x[i] + u, s.y[i] + v, s.z[i] + w));
+                    seg(a, tip, col);
+                    // Two head barbs a fifth of the arrow long, in the plane
+                    // of the arrow and the axis it is least aligned with.
+                    let len = (u * u + v * v + w * w).sqrt();
+                    if len > 0.0 && len.is_finite() {
+                        let d = (u / len, v / len, w / len);
+                        let ref_axis = if d.2.abs() < 0.9 { (0.0, 0.0, 1.0) } else { (1.0, 0.0, 0.0) };
+                        let side = (d.1 * ref_axis.2 - d.2 * ref_axis.1, d.2 * ref_axis.0 - d.0 * ref_axis.2, d.0 * ref_axis.1 - d.1 * ref_axis.0);
+                        let sl = (side.0 * side.0 + side.1 * side.1 + side.2 * side.2).sqrt().max(f64::EPSILON);
+                        let (h, wdt) = (0.2 * len, 0.08 * len / sl);
+                        for sign in [-1.0, 1.0] {
+                            let barb =
+                                (tip.0 - h * d.0 + sign * wdt * side.0, tip.1 - h * d.1 + sign * wdt * side.1, tip.2 - h * d.2 + sign * wdt * side.2);
+                            seg(barb, tip, col);
+                        }
+                    }
                 }
             }
             SeriesKind::Contour3 | SeriesKind::Contour3Base => {
                 let base = z0 + 0.01 * (z1 - z0).max(f64::EPSILON);
-                let col = s.spec.color.unwrap_or(matplot::CYCLE[0]);
                 for lv in matplot::contour_levels(s, cl, ch) {
+                    // Each level takes its colormap colour, like `contour`.
+                    let col = fig.cmap.map((lv - cl) / cspan);
                     let z = if s.kind == SeriesKind::Contour3 { lv } else { base };
                     for (a, bq) in matplot::contour_segments(s, lv) {
                         seg((a.0, a.1, z), (bq.0, bq.1, z), col);
@@ -156,6 +191,7 @@ pub fn build_geom(fig: &Figure) -> Geom {
                             let corners: [(f64, f64, f64); 4] = vs.map(|v| v.unwrap_or((0.0, 0.0, 0.0)));
                             let mz = corners.iter().map(|v| v.2).sum::<f64>() / 4.0;
                             let mut color = fig.cmap.map((mz - cl) / cspan);
+                            let mut shade = 1.0;
                             if fig.lighting {
                                 let (a, bq, cq) = (corners[0], corners[1], corners[2]);
                                 let u = (bq.0 - a.0, bq.1 - a.1, bq.2 - a.2);
@@ -165,18 +201,32 @@ pub fn build_geom(fig: &Figure) -> Geom {
                                 let light = (0.4f64, 0.4f64, 0.8f64);
                                 let ll = (light.0 * light.0 + light.1 * light.1 + light.2 * light.2).sqrt();
                                 let d = ((n.0 * light.0 + n.1 * light.1 + n.2 * light.2) / (len * ll)).abs();
-                                color = color.scale(0.45 + 0.55 * d);
+                                shade = 0.45 + 0.55 * d;
+                                color = color.scale(shade);
                             }
-                            for tri in [[0, 1, 2], [0, 2, 3]] {
-                                let ps = tri.map(|k| n3(corners[k]));
-                                tris.push(Tri {
-                                    v: ps.map(|p| vert(p.0, p.1, p.2, color)),
-                                    c: [
-                                        (ps[0].0 + ps[1].0 + ps[2].0) / 3.0,
-                                        (ps[0].1 + ps[1].1 + ps[2].1) / 3.0,
-                                        (ps[0].2 + ps[1].2 + ps[2].2) / 3.0,
-                                    ],
-                                });
+                            // One sort key per quad: the pieces of a face keep
+                            // their push order (the sort is stable), so a
+                            // faceted face's inset fill lands on its edge quad.
+                            let pts = corners.map(n3);
+                            let key = [0, 1, 2].map(|a| pts.iter().map(|p| [p.0, p.1, p.2][a]).sum::<f64>() / 4.0);
+                            let corner_col = |k: usize| match fig.shading {
+                                Shading::Interp => fig.cmap.map((corners[k].2 - cl) / cspan).scale(shade),
+                                _ => color,
+                            };
+                            let mut quad = |p: [(f64, f64, f64); 4], col: [matplot::Rgb; 4]| {
+                                for tri in [[0, 1, 2], [0, 2, 3]] {
+                                    tris.push(Tri { v: tri.map(|k| vert(p[k].0, p[k].1, p[k].2, col[k])), c: key });
+                                }
+                            };
+                            if fig.shading == Shading::Faceted {
+                                // Dark edge quad, then the face inset by 8%:
+                                // edges that the painter order hides correctly.
+                                quad(pts, [color.scale(0.45); 4]);
+                                let inset =
+                                    pts.map(|p| (key[0] + (p.0 - key[0]) * 0.92, key[1] + (p.1 - key[1]) * 0.92, key[2] + (p.2 - key[2]) * 0.92));
+                                quad(inset, [color; 4]);
+                            } else {
+                                quad(pts, [0, 1, 2, 3].map(corner_col));
                             }
                         }
                     }
@@ -488,8 +538,13 @@ mod tests {
         f.push_xyz(vec![0.0, 1.0], vec![0.0, 1.0], vec![0.0, 1.0], matplot::LineSpec::new());
         assert!(matplot::is_3d_view(&f));
         let g = build_geom(&f);
-        assert_eq!(g.tris.len(), 2);
+        // Faceted (the default): an edge quad and the inset face, two
+        // triangles each, sharing one sort key per quad.
+        assert_eq!(g.tris.len(), 4);
+        assert!(g.tris.windows(2).all(|w| w[0].c == w[1].c));
         assert_eq!(g.lines.len(), 24 + 2);
+        f.shading = matplot::Shading::Flat;
+        assert_eq!(build_geom(&f).tris.len(), 2);
     }
 
     #[test]
