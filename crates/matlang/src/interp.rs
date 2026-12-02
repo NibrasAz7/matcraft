@@ -22582,6 +22582,35 @@ mod tests {
     }
 
     #[test]
+    fn graph_layouts_layered_force_and_circle() {
+        let mut s = Session::new();
+        // A directed acyclic graph lays out in layers: sources on top, each
+        // node one layer below its furthest predecessor.
+        s.run("T = digraph([1 1 2 2 3 3 4 5], [2 3 4 5 6 7 8 8]); plot(T);").unwrap();
+        let g = &s.figures()[0].series[0];
+        assert_eq!(g.y, vec![0.0, -1.0, -1.0, -2.0, -2.0, -2.0, -2.0, -3.0]);
+        // Within a layer, children sit under their parents: 4 and 5 (of 2)
+        // left of 6 and 7 (of 3).
+        assert!(g.x[3].max(g.x[4]) < g.x[5].min(g.x[6]), "{:?}", g.x);
+        // An undirected grid: force-directed, no folds, even edge lengths.
+        s.run("s = []; t = []; for r = 1:4, for c = 1:4, k = (r-1)*4 + c; if c < 4, s(end+1) = k; t(end+1) = k+1; end; if r < 4, s(end+1) = k; t(end+1) = k+4; end; end; end; figure; plot(graph(s, t));").unwrap();
+        let g = &s.figures()[1].series[0];
+        let (ss, tt) = (mat_of(&s, "s"), mat_of(&s, "t"));
+        let len: Vec<f64> = ss
+            .iter()
+            .zip(&tt)
+            .map(|(&a, &b)| ((g.x[a as usize - 1] - g.x[b as usize - 1]).powi(2) + (g.y[a as usize - 1] - g.y[b as usize - 1]).powi(2)).sqrt())
+            .collect();
+        let (lo, hi) = len.iter().fold((f64::INFINITY, 0.0f64), |(a, b), &l| (a.min(l), b.max(l)));
+        assert!(hi / lo < 1.6, "edge lengths {lo}..{hi}");
+        // 'Layout','circle' puts the nodes on the unit circle.
+        s.run("figure; plot(graph([1 2], [2 3]), 'Layout', 'circle');").unwrap();
+        let g = &s.figures()[2].series[0];
+        assert!(g.x.iter().zip(&g.y).all(|(a, b)| (a * a + b * b - 1.0).abs() < 1e-12));
+        assert!(s.run("plot(graph([1 2], [2 3]), 'Layout', 'spiral')").is_err());
+    }
+
+    #[test]
     fn graph_plots_take_labels_positions_and_colours() {
         let mut s = Session::new();
         // Edge labels go in G.Edges order: (1,2) (1,3) (1,4) (2,3) (3,4).
@@ -22609,7 +22638,7 @@ mod tests {
         assert!(svg.contains(">5</text>") && svg.contains(">7</text>"));
         assert!(!svg.contains("font-size=\"10\" fill=\"#262626\">1</text>"), "node labels are off");
         assert!(s.run("plot(D, 'EdgeLabel', {'x'})").is_err());
-        assert!(s.run("plot(D, 'Layout', 'force')").is_err());
+        assert!(s.run("plot(D, 'Layout', 'spiral')").is_err());
         assert!(s.run("plot(D, 'Wobble', 1)").is_err());
     }
 

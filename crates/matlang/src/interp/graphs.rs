@@ -364,21 +364,17 @@ fn dijkstra(a: &Matrix, start: usize, directed: bool) -> (Vec<f64>, Vec<usize>) 
 }
 
 impl Session {
-    /// `plot(G, Name, Value)`: nodes on a circle (or at 'XData'/'YData'),
-    /// labelled by name or number. Takes 'NodeLabel', 'EdgeLabel' (one per
-    /// edge, in the order of `G.Edges`), 'NodeColor', 'EdgeColor' and
-    /// 'Layout','circle'; line width, marker and font size options are
-    /// accepted and ignored.
+    /// `plot(G, Name, Value)`: nodes laid out automatically (layered for a
+    /// directed acyclic graph, force-directed otherwise) or by 'Layout'
+    /// ('force', 'layered', 'circle'), or at 'XData'/'YData'; labelled by
+    /// name or number. Takes 'NodeLabel', 'EdgeLabel' (one per edge, in the
+    /// order of `G.Edges`), 'NodeColor' and 'EdgeColor'; line width, marker
+    /// and font size options are accepted and ignored.
     pub(super) fn plot_graph_object(&mut self, o: &MObject, opts: &[Value]) -> Result<Option<Value>, LangError> {
         let (a, names, directed) = graph_parts(&Value::Object(o.clone()))?;
         let n = a.rows();
-        let mut x = Vec::with_capacity(n);
-        let mut y = Vec::with_capacity(n);
-        for i in 0..n {
-            let angle = std::f64::consts::TAU * i as f64 / n.max(1) as f64;
-            x.push(angle.cos());
-            y.push(angle.sin());
-        }
+        let (mut x, mut y) = (Vec::new(), Vec::new());
+        let mut layout = "auto".to_string();
         // Edges in the order G.Edges lists them: by source, then target
         // (each undirected edge once, self-loops included).
         let nedges =
@@ -462,12 +458,30 @@ impl Session {
                 }
                 "edgecolor" => edge_color = Some(color_value(val, "plot")?.unwrap_or(matplot::Rgb(255, 255, 255))),
                 "layout" => match val {
-                    Value::Str(t) if t.eq_ignore_ascii_case("circle") => {}
-                    _ => return Err(LangError::new("plot: only the 'circle' graph layout is available", 0)),
+                    Value::Str(t) if matches!(t.to_ascii_lowercase().as_str(), "auto" | "circle" | "force" | "layered") => {
+                        layout = t.to_ascii_lowercase()
+                    }
+                    _ => return Err(LangError::new("plot: graph layouts are 'auto', 'force', 'layered' and 'circle'", 0)),
                 },
                 "linewidth" | "markersize" | "arrowsize" | "edgealpha" | "nodefontsize" | "edgefontsize" | "marker" | "linestyle"
                 | "arrowposition" => {}
                 other => return Err(LangError::new(format!("plot: unknown graph option '{other}'"), 0)),
+            }
+        }
+        // Positions not given come from the layout.
+        if x.is_empty() || y.is_empty() {
+            let (lx, ly) = match layout.as_str() {
+                "circle" => layout_circle(n),
+                "layered" => layout_layered(&a, directed),
+                "force" => layout_force(&a),
+                _ if directed && is_acyclic(&a) => layout_layered(&a, directed),
+                _ => layout_force(&a),
+            };
+            if x.is_empty() {
+                x = lx;
+            }
+            if y.is_empty() {
+                y = ly;
             }
         }
         if !self.figure_mut().hold {
@@ -795,4 +809,231 @@ impl Session {
             _ => Err(LangError::new(format!("{name}: not a graph builtin"), 0)),
         }
     }
+}
+
+/// Nodes evenly on the unit circle, counter-clockwise from (1, 0).
+fn layout_circle(n: usize) -> (Vec<f64>, Vec<f64>) {
+    (0..n).map(|i| std::f64::consts::TAU * i as f64 / n.max(1) as f64).map(|t| (t.cos(), t.sin())).unzip()
+}
+
+/// Each node's neighbours, ignoring direction, weights and self-loops.
+fn undirected_neighbours(a: &Matrix) -> Vec<Vec<usize>> {
+    let n = a.rows();
+    (0..n).map(|i| (0..n).filter(|&j| j != i && (a.get(i, j).unwrap_or(0.0) != 0.0 || a.get(j, i).unwrap_or(0.0) != 0.0)).collect()).collect()
+}
+
+/// A spectral starting layout: the two lowest non-trivial eigenvectors of
+/// the graph Laplacian, which lay out meshes and rings without folds.
+/// Up to 200 nodes; `None` when the graph gives no two such vectors.
+fn spectral_start(nb: &[Vec<usize>]) -> Option<(Vec<f64>, Vec<f64>)> {
+    let n = nb.len();
+    if !(3..=200).contains(&n) {
+        return None;
+    }
+    let mut lap = Matrix::zeros(n, n);
+    for (i, row) in nb.iter().enumerate() {
+        let _ = lap.set(i, i, row.len() as f64);
+        for &j in row {
+            let _ = lap.set(i, j, -1.0);
+        }
+    }
+    let (vals, vecs) = matcore::eig_symmetric(&lap).ok()?;
+    let mut cols = (0..n).filter(|&k| vals[k] > 1e-9);
+    let (c1, c2) = (cols.next()?, cols.next()?);
+    let column = |c: usize| {
+        let v: Vec<f64> = (0..n).map(|r| vecs.get(r, c).unwrap_or(0.0)).collect();
+        let m = v.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+        (m > 1e-12).then(|| v.iter().map(|x| x / m).collect::<Vec<f64>>())
+    };
+    Some((column(c1)?, column(c2)?))
+}
+
+/// Force-directed layout (Fruchterman-Reingold): connected nodes pull
+/// together, all nodes push apart, a weak pull to the centre keeps
+/// separate components near. Deterministic: starts from the spectral
+/// layout (or the circle) and cools step by step.
+fn layout_force(a: &Matrix) -> (Vec<f64>, Vec<f64>) {
+    let n = a.rows();
+    let nb = undirected_neighbours(a);
+    let (mut x, mut y) = spectral_start(&nb).unwrap_or_else(|| layout_circle(n));
+    if n < 2 {
+        return (x, y);
+    }
+    let k = (1.0 / n as f64).sqrt();
+    let iters = if n > 400 { 60 } else { 300 };
+    for it in 0..iters {
+        let temp = 0.1 * (1.0 - it as f64 / iters as f64) + 1e-3;
+        let (mut dx, mut dy) = (vec![0.0; n], vec![0.0; n]);
+        for i in 0..n {
+            for j in i + 1..n {
+                let (ex, ey) = (x[i] - x[j], y[i] - y[j]);
+                let f = k * k / (ex * ex + ey * ey).max(1e-9);
+                dx[i] += ex * f;
+                dy[i] += ey * f;
+                dx[j] -= ex * f;
+                dy[j] -= ey * f;
+            }
+            for &j in nb[i].iter().filter(|&&j| j > i) {
+                let (ex, ey) = (x[i] - x[j], y[i] - y[j]);
+                let f = (ex * ex + ey * ey).sqrt() / k;
+                dx[i] -= ex * f;
+                dy[i] -= ey * f;
+                dx[j] += ex * f;
+                dy[j] += ey * f;
+            }
+            dx[i] -= x[i] * k;
+            dy[i] -= y[i] * k;
+        }
+        for i in 0..n {
+            let len = (dx[i] * dx[i] + dy[i] * dy[i]).sqrt();
+            if len > 0.0 {
+                let step = len.min(temp) / len;
+                x[i] += dx[i] * step;
+                y[i] += dy[i] * step;
+            }
+        }
+    }
+    (x, y)
+}
+
+/// Whether a directed graph has no cycles (self-loops aside).
+fn is_acyclic(a: &Matrix) -> bool {
+    let n = a.rows();
+    let edge = |i: usize, j: usize| i != j && a.get(i, j).unwrap_or(0.0) != 0.0;
+    let mut indeg: Vec<usize> = (0..n).map(|j| (0..n).filter(|&i| edge(i, j)).count()).collect();
+    let mut queue: Vec<usize> = (0..n).filter(|&v| indeg[v] == 0).collect();
+    let mut seen = 0;
+    while let Some(v) = queue.pop() {
+        seen += 1;
+        for (j, d) in indeg.iter_mut().enumerate() {
+            if edge(v, j) {
+                *d -= 1;
+                if *d == 0 {
+                    queue.push(j);
+                }
+            }
+        }
+    }
+    seen == n
+}
+
+/// Layered layout: sources on top and each node one layer below its
+/// furthest predecessor (directed; edges closing a cycle are set aside),
+/// or by distance from the lowest-numbered node of its component
+/// (undirected). Within a layer, nodes move toward the mean position of
+/// their neighbours in the layer above, then below, a few times over.
+fn layout_layered(a: &Matrix, directed: bool) -> (Vec<f64>, Vec<f64>) {
+    let n = a.rows();
+    let nb = undirected_neighbours(a);
+    let mut layer = vec![0usize; n];
+    if directed {
+        // Depth-first search marks the edges that close cycles.
+        let mut state = vec![0u8; n];
+        let mut keep = vec![Vec::new(); n];
+        for root in 0..n {
+            if state[root] != 0 {
+                continue;
+            }
+            let mut stack = vec![(root, 0usize)];
+            state[root] = 1;
+            while let Some(&mut (v, ref mut next)) = stack.last_mut() {
+                let mut pushed = false;
+                while *next < n {
+                    let j = *next;
+                    *next += 1;
+                    if j == v || a.get(v, j).unwrap_or(0.0) == 0.0 {
+                        continue;
+                    }
+                    if state[j] == 1 {
+                        continue; // closes a cycle
+                    }
+                    keep[v].push(j);
+                    if state[j] == 0 {
+                        state[j] = 1;
+                        stack.push((j, 0));
+                        pushed = true;
+                        break;
+                    }
+                }
+                if !pushed {
+                    state[v] = 2;
+                    stack.pop();
+                }
+            }
+        }
+        // Longest path over the kept edges, in topological order.
+        let mut indeg = vec![0usize; n];
+        for &j in keep.iter().flatten() {
+            indeg[j] += 1;
+        }
+        let mut queue: std::collections::VecDeque<usize> = (0..n).filter(|&v| indeg[v] == 0).collect();
+        while let Some(v) = queue.pop_front() {
+            for &j in &keep[v] {
+                layer[j] = layer[j].max(layer[v] + 1);
+                indeg[j] -= 1;
+                if indeg[j] == 0 {
+                    queue.push_back(j);
+                }
+            }
+        }
+    } else {
+        let mut seen = vec![false; n];
+        for root in 0..n {
+            if seen[root] {
+                continue;
+            }
+            seen[root] = true;
+            let mut queue = std::collections::VecDeque::from([root]);
+            while let Some(v) = queue.pop_front() {
+                for &j in &nb[v] {
+                    if !seen[j] {
+                        seen[j] = true;
+                        layer[j] = layer[v] + 1;
+                        queue.push_back(j);
+                    }
+                }
+            }
+        }
+    }
+    let depth = layer.iter().copied().max().map_or(0, |m| m + 1);
+    let mut rows: Vec<Vec<usize>> = vec![Vec::new(); depth];
+    for v in 0..n {
+        rows[layer[v]].push(v);
+    }
+    let mut pos = vec![0.0; n];
+    let place = |rows: &Vec<Vec<usize>>, pos: &mut Vec<f64>| {
+        for row in rows {
+            for (k, &v) in row.iter().enumerate() {
+                pos[v] = k as f64;
+            }
+        }
+    };
+    place(&rows, &mut pos);
+    for _ in 0..4 {
+        for (down, range) in [(true, (1..depth).collect::<Vec<_>>()), (false, (0..depth.saturating_sub(1)).rev().collect())] {
+            for l in range {
+                let other = if down { l - 1 } else { l + 1 };
+                let mut keyed: Vec<(f64, usize)> = rows[l]
+                    .iter()
+                    .map(|&v| {
+                        let near: Vec<f64> = nb[v].iter().filter(|&&j| layer[j] == other).map(|&j| pos[j]).collect();
+                        (if near.is_empty() { pos[v] } else { near.iter().sum::<f64>() / near.len() as f64 }, v)
+                    })
+                    .collect();
+                keyed.sort_by(|p, q| p.0.total_cmp(&q.0));
+                rows[l] = keyed.into_iter().map(|(_, v)| v).collect();
+                place(&rows, &mut pos);
+            }
+        }
+    }
+    let mut x = vec![0.0; n];
+    let mut y = vec![0.0; n];
+    for (l, row) in rows.iter().enumerate() {
+        let half = (row.len() as f64 - 1.0) / 2.0;
+        for (k, &v) in row.iter().enumerate() {
+            x[v] = k as f64 - half;
+            y[v] = -(l as f64);
+        }
+    }
+    (x, y)
 }

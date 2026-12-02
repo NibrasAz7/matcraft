@@ -1131,7 +1131,7 @@ files or depend on the host platform use a descriptive output.
 | **`clf`** <code>clf</code> | Clear the current figure. | <code>clf; r = 'cleared';</code> | <code>cleared</code> |
 | **`close`** <code>close([handle&#124;all])</code> | Close figures. | <code>close all; r = 'closed';</code> | <code>closed</code> |
 | **`subplot`** <code>subplot(m,n,p)</code> | Select an axes tile. | <code>clf; r = subplot(1,2,1);</code> | <code>[1]</code> |
-| **`plot`** <code>plot(x,y[,spec]) &#124; plot(G,Name,Value)</code> | Line plot; for a graph, nodes on a circle with 'NodeLabel', 'EdgeLabel', 'NodeColor', 'EdgeColor', 'XData' and 'YData'. | <code>clf; plot(1:3); r = gcf;</code> | <code>[1]</code> |
+| **`plot`** <code>plot(x,y[,spec]) &#124; plot(G,Name,Value)</code> | Line plot; for a graph, nodes laid out automatically (layered for directed acyclic graphs, force-directed otherwise) or by 'Layout' ('force', 'layered', 'circle'), with 'NodeLabel', 'EdgeLabel', 'NodeColor', 'EdgeColor', 'XData' and 'YData'. | <code>clf; plot(1:3); r = gcf;</code> | <code>[1]</code> |
 | **`scatter`** <code>scatter(x,y[,spec])</code> | Scatter plot. | <code>clf; scatter(1:3,[3 1 2]); r = gcf;</code> | <code>[1]</code> |
 | **`stem`** <code>stem(x,y)</code> | Stem plot. | <code>clf; stem(1:3,[3 1 2]); r = gcf;</code> | <code>[1]</code> |
 | **`bar`** <code>bar(y) &#124; bar(x,y)</code> | Vertical bar chart; accepts `'FaceColor'`, `'EdgeColor'`, `'FaceAlpha'`, `'BarWidth'` and `'stacked'`. | <code>clf; bar([3 1 2]); r = gcf;</code> | <code>[1]</code> |
