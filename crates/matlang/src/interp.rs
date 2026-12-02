@@ -2077,6 +2077,10 @@ impl Session {
                 // `hist(...)` with no output draws the histogram, bars
                 // touching, one colour per column of a matrix.
                 if let Expr::CallOrIndex(n, a) = e {
+                    if n == "isosurface" && self.var_get(n).is_none() {
+                        self.builtin_multi("isosurface", a, 0)?;
+                        return Ok(Flow::Normal);
+                    }
                     if n == "hist" && self.var_get(n).is_none() {
                         let mut got = self.builtin_multi("hist", a, 2)?.unwrap_or_default().into_iter();
                         let (Some(counts), Some(centres)) = (got.next(), got.next()) else {
@@ -8096,7 +8100,7 @@ impl Session {
             "pause" => Ok(None),
             // Multi-output-only builtins called with one target return the
             // first output (meshgrid → X, histcounts → counts).
-            "meshgrid" | "histcounts" | "histcounts2" => match self.builtin_multi(name, args, 1)? {
+            "meshgrid" | "histcounts" | "histcounts2" | "isosurface" => match self.builtin_multi(name, args, 1)? {
                 Some(mut outs) => Ok(outs.drain(..1).next()),
                 None => Err(LangError::new(format!("'{name}' needs output targets"), 0)),
             },
@@ -8764,6 +8768,155 @@ impl Session {
     /// in points² (scalar or one per point, `[]` = 36); `c` is a colour
     /// name, an RGB triplet, one RGB row per point, or one value per point
     /// mapped through the colormap.
+    /// 3-D polygons: patch(X, Y, Z, C), fill3(X, Y, Z, C, ...), patch(fv)
+    /// and patch('Faces', F, 'Vertices', V, ...). Polygons become triangles
+    /// with only their outlines edged; 'FaceColor', 'EdgeColor',
+    /// 'FaceAlpha' and 'FaceVertexCData' (one value per vertex) apply.
+    fn patch3(&mut self, v: &[Value], who: &str) -> Result<Option<Value>, LangError> {
+        let (mut px, mut py, mut pz) = (Vec::new(), Vec::new(), Vec::new());
+        let mut polys: Vec<Vec<usize>> = Vec::new();
+        let mut cdata: Vec<f64> = Vec::new();
+        let mut face_color: Option<matplot::Rgb> = None;
+        let mut rest: Vec<Value> = Vec::new();
+        let field =
+            |st: &StructArray, k: &str| st.field_names().into_iter().find(|f| f.eq_ignore_ascii_case(k)).and_then(|f| st.field_at(0, &f).cloned());
+        let (mut faces, mut verts): (Option<Matrix>, Option<Matrix>) = (None, None);
+        let mut i = 0;
+        if let Some(Value::Struct(st)) = v.first() {
+            faces = field(st, "faces").map(|f| f.to_matrix()).transpose()?;
+            verts = field(st, "vertices").map(|f| f.to_matrix()).transpose()?;
+            i = 1;
+        }
+        let lead = v[i..].iter().take_while(|a| !matches!(a, Value::Str(_))).count();
+        if faces.is_none() && lead >= 3 {
+            // (X, Y, Z, C) groups: one polygon per column.
+            while i + 2 < v.len() && !v[i..i + 3].iter().any(|a| matches!(a, Value::Str(_))) {
+                let (xm, ym, zm) = (v[i].to_matrix()?, v[i + 1].to_matrix()?, v[i + 2].to_matrix()?);
+                if xm.numel() != ym.numel() || xm.numel() != zm.numel() || xm.numel() == 0 {
+                    return Err(LangError::new(format!("{who}: X, Y and Z must have the same number of elements"), 0));
+                }
+                let (rows, cols) = if xm.rows() == 1 || xm.cols() == 1 { (xm.numel(), 1) } else { xm.shape() };
+                let cval = v.get(i + 3);
+                match cval {
+                    Some(Value::Str(c)) if !is_patch_prop(c) => {
+                        face_color = Some(named_rgb(c).ok_or_else(|| LangError::new(format!("{who}: unknown colour '{c}'"), 0))?);
+                        i += 4;
+                    }
+                    Some(c) if !matches!(c, Value::Str(_)) => {
+                        let m = c.to_matrix()?;
+                        if m.numel() == 3 && xm.numel() != 3 {
+                            face_color = color_triplet(m.data(), who)?;
+                        } else if m.numel() == xm.numel() {
+                            cdata.extend(m.data());
+                        } else if m.numel() == cols {
+                            for c in 0..cols {
+                                cdata.extend(std::iter::repeat_n(m.data()[c], rows));
+                            }
+                        }
+                        i += 4;
+                    }
+                    _ => i += 3,
+                }
+                for c in 0..cols {
+                    let base = px.len();
+                    for r in 0..rows {
+                        let k = c * rows + r;
+                        px.push(xm.data()[k]);
+                        py.push(ym.data()[k]);
+                        pz.push(zm.data()[k]);
+                    }
+                    polys.push((base..base + rows).collect());
+                }
+            }
+        }
+        // Name/value pairs; 'Faces' and 'Vertices' may come here too.
+        while i < v.len() {
+            let Value::Str(key) = &v[i] else {
+                return Err(LangError::new(format!("{who}: expected a property name"), 0));
+            };
+            let val = v.get(i + 1).ok_or_else(|| LangError::new(format!("{who}: '{key}' needs a value"), 0))?;
+            match key.to_ascii_lowercase().as_str() {
+                "faces" => faces = Some(val.to_matrix()?),
+                "vertices" => verts = Some(val.to_matrix()?),
+                "facevertexcdata" => cdata = val.to_matrix()?.data().to_vec(),
+                _ => rest.extend([v[i].clone(), val.clone()]),
+            }
+            i += 2;
+        }
+        if let (Some(f), Some(vm)) = (&faces, &verts) {
+            if vm.cols() < 2 {
+                return Err(LangError::new(format!("{who}: Vertices must have two or three columns"), 0));
+            }
+            for r in 0..vm.rows() {
+                px.push(vm.get(r, 0).unwrap_or(f64::NAN));
+                py.push(vm.get(r, 1).unwrap_or(f64::NAN));
+                pz.push(if vm.cols() >= 3 { vm.get(r, 2).unwrap_or(f64::NAN) } else { 0.0 });
+            }
+            for r in 0..f.rows() {
+                let mut poly = Vec::new();
+                for c in 0..f.cols() {
+                    let k = f.get(r, c).unwrap_or(f64::NAN);
+                    if !k.is_finite() {
+                        break;
+                    }
+                    if k < 1.0 || k > vm.rows() as f64 || k.fract() != 0.0 {
+                        return Err(LangError::new(format!("{who}: face index {k} is not a vertex"), 0));
+                    }
+                    poly.push(k as usize - 1);
+                }
+                if poly.len() >= 3 {
+                    polys.push(poly);
+                }
+            }
+        } else if faces.is_some() || verts.is_some() {
+            return Err(LangError::new(format!("{who}: 'Faces' and 'Vertices' go together"), 0));
+        }
+        if polys.is_empty() {
+            return Err(LangError::new(format!("{who} needs polygons"), 0));
+        }
+        if !cdata.is_empty() && cdata.len() != px.len() {
+            return Err(LangError::new(format!("{who}: colour data needs one value per vertex"), 0));
+        }
+        let (face, fc, interp) = surface_props(&rest, who)?;
+        // Two-column vertices make flat polygons, drawn like 2-D patch.
+        if verts.as_ref().is_some_and(|vm| vm.cols() == 2) {
+            for poly in &polys {
+                let mut sp = matplot::LineSpec::new();
+                sp.color = fc.or(face_color);
+                let fig = self.figure_mut();
+                fig.push_err(matplot::SeriesKind::Patch, poly.iter().map(|&k| px[k]).collect(), poly.iter().map(|&k| py[k]).collect(), None, sp);
+                if let Some(s) = fig.series.last_mut() {
+                    s.face = face.clone();
+                }
+            }
+            return Ok(None);
+        }
+        let (tris, mask) = fan_triangles(&polys);
+        // patch adds to the axes whatever the hold state; fill3 replaces
+        // the plot unless hold is on.
+        if who == "fill3" && !self.figure_mut().hold {
+            self.figure_mut().reset_axes();
+        }
+        let fig = self.figure_mut();
+        fig.push_trimesh(matplot::SeriesKind::TriSurf, px, py, pz, tris, matplot::LineSpec::new());
+        let auto = fig.series.last().and_then(|s| s.spec.color);
+        if let Some(srf) = fig.series.last_mut() {
+            srf.tri_edges = mask;
+            srf.face = face;
+            // A colour, else colour data, else the next default colour;
+            // the outline is black unless set.
+            srf.colors = fc.or(face_color).or(if cdata.is_empty() { auto } else { None }).into_iter().collect();
+            srf.cdata = cdata;
+            if srf.face.edge.is_none() && !srf.face.no_edge {
+                srf.face.edge = Some(matplot::Rgb(0, 0, 0));
+            }
+        }
+        if interp {
+            fig.shading = matplot::Shading::Interp;
+        }
+        Ok(Some(Value::Num(self.cur_fig as f64)))
+    }
+
     fn scatter_value(&mut self, v: Vec<Value>, three_d: bool) -> Result<Option<Value>, LangError> {
         let who = if three_d { "scatter3" } else { "scatter" };
         let ncoord = if three_d { 3 } else { 2 };
@@ -9331,6 +9484,87 @@ impl Session {
                 self.figure_mut().ylim = Some(yl);
                 self.figure_mut().subplot(4, 4, &main);
                 Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
+            "delaunay" => {
+                // T = delaunay(x, y): triangles of the Delaunay triangulation
+                // as rows of 1-based point indices.
+                let v = self.eval_args(args)?;
+                let (x, y) = match v.as_slice() {
+                    [p] => {
+                        let m = p.to_matrix()?;
+                        if m.cols() != 2 {
+                            return Err(LangError::new("delaunay needs x and y, or an n-by-2 matrix", 0));
+                        }
+                        (
+                            (0..m.rows()).map(|r| m.get(r, 0).unwrap_or(f64::NAN)).collect::<Vec<_>>(),
+                            (0..m.rows()).map(|r| m.get(r, 1).unwrap_or(f64::NAN)).collect::<Vec<_>>(),
+                        )
+                    }
+                    [a, b, ..] => (a.to_matrix()?.data().to_vec(), b.to_matrix()?.data().to_vec()),
+                    [] => return Err(LangError::new("delaunay needs x and y", 0)),
+                };
+                if x.len() != y.len() {
+                    return Err(LangError::new("delaunay: x and y must have the same length", 0));
+                }
+                check_elems(x.len().saturating_mul(x.len()))?;
+                let tris = delaunay2(&x, &y);
+                let mut out = Matrix::zeros(tris.len(), 3);
+                for (r, t) in tris.iter().enumerate() {
+                    for (c, &i) in t.iter().enumerate() {
+                        let _ = out.set(r, c, (i + 1) as f64);
+                    }
+                }
+                Ok(Some(Value::Mat(out)))
+            }
+            "trisurf" | "trimesh" => {
+                // trisurf(T, x, y, z[, c], Name, Value): the triangles in the
+                // rows of T (1-based indices into x, y, z), coloured by z or
+                // c like surf; trimesh draws their edges over white faces.
+                let mut v = self.eval_args(args)?;
+                let nnum = v.iter().take_while(|a| matches!(a, Value::Mat(_) | Value::Num(_))).count();
+                if nnum < 4 {
+                    return Err(LangError::new(format!("{name} needs T, x, y and z"), 0));
+                }
+                let props = v.split_off(nnum);
+                let t = v[0].to_matrix()?;
+                let (x, y, z) = (v[1].to_matrix()?.data().to_vec(), v[2].to_matrix()?.data().to_vec(), v[3].to_matrix()?.data().to_vec());
+                let n = x.len();
+                if y.len() != n || z.len() != n {
+                    return Err(LangError::new(format!("{name}: x, y and z must have the same length"), 0));
+                }
+                let tris = tri_rows(&t, n, name)?;
+                let cdata = match v.get(4) {
+                    Some(c) => {
+                        let c = c.to_matrix()?;
+                        if c.numel() != n {
+                            return Err(LangError::new(format!("{name}: C needs one value per point"), 0));
+                        }
+                        c.data().to_vec()
+                    }
+                    None => Vec::new(),
+                };
+                let (face, face_color, interp) = surface_props(&props, name)?;
+                if !self.figure_mut().hold {
+                    self.figure_mut().reset_axes();
+                }
+                let kind = if name == "trisurf" { SeriesKind::TriSurf } else { SeriesKind::TriMesh };
+                let fig = self.figure_mut();
+                fig.push_trimesh(kind, x, y, z, tris, matplot::LineSpec::new());
+                if let Some(srf) = fig.series.last_mut() {
+                    srf.cdata = cdata;
+                    srf.face = face;
+                    srf.colors = face_color.into_iter().collect();
+                }
+                if interp {
+                    fig.shading = matplot::Shading::Interp;
+                }
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
+            "fill3" => {
+                // fill3(X, Y, Z, C, ...): filled 3-D polygons, one per
+                // column of X, Y and Z.
+                let v = self.eval_args(args)?;
+                self.patch3(&v, name)
             }
             "bar3" => {
                 // bar3(Z[, width]): one solid bar per element, columns of Z
@@ -10664,6 +10898,14 @@ impl Session {
                 // filled polygons with a black edge. Matrix X/Y draw one
                 // polygon per column.
                 let v = self.eval_args(args)?;
+                // patch(X, Y, Z, C), patch(fv) and patch('Faces', F,
+                // 'Vertices', V) draw in 3-D (2-D vertices stay flat).
+                let nlead = v.iter().take_while(|a| !matches!(a, Value::Str(_))).count();
+                let fv_form =
+                    matches!(v.first(), Some(Value::Struct(_))) || v.iter().any(|a| matches!(a, Value::Str(k) if k.eq_ignore_ascii_case("faces")));
+                if name == "patch" && (nlead == 4 || fv_form) {
+                    return self.patch3(&v, name);
+                }
                 let mut polys: Vec<(Vec<f64>, Vec<f64>, Option<matplot::Rgb>)> = Vec::new();
                 let mut i = 0;
                 while i + 1 < v.len() && !matches!(v[i], Value::Str(_)) && !matches!(v[i + 1], Value::Str(_)) {
@@ -12716,6 +12958,80 @@ impl Session {
                 need_2d(&m, name)?;
                 let (l, u, p) = matcore::lu(&m).map_err(lang)?;
                 vec![Value::Mat(l), Value::Mat(u), Value::Mat(p)]
+            }
+            "isosurface" => {
+                // isosurface(X, Y, Z, V, iso) | isosurface(V, iso): with no
+                // output, draw the surface V = iso (lit, in the colormap's
+                // colour for iso); fv = isosurface(...) gives a struct with
+                // faces and vertices, [f, v] = isosurface(...) both apart.
+                let v = self.eval_args(args)?;
+                let nnum = v.iter().take_while(|a| matches!(a, Value::Mat(_) | Value::Num(_))).count();
+                let (vol, coords, iso) = match nnum {
+                    1 | 2 => (v[0].to_matrix()?, None, v.get(1).filter(|_| nnum == 2).map(|a| a.scalar()).transpose()?),
+                    4 | 5 => (
+                        v[3].to_matrix()?,
+                        Some((v[0].to_matrix()?, v[1].to_matrix()?, v[2].to_matrix()?)),
+                        v.get(4).filter(|_| nnum == 5).map(|a| a.scalar()).transpose()?,
+                    ),
+                    _ => return Err(LangError::new("isosurface needs (V[, iso]) or (X, Y, Z, V[, iso])", 0)),
+                };
+                let d = vol.dims().to_vec();
+                let (ny, nx, nz) = (d[0], d.get(1).copied().unwrap_or(1), d.get(2).copied().unwrap_or(1));
+                if nx < 2 || ny < 2 || nz < 2 {
+                    return Err(LangError::new("isosurface needs a 3-D volume at least 2 in each direction", 0));
+                }
+                let axis = |m: Option<&Matrix>, n: usize, stride: usize| -> Vec<f64> {
+                    match m {
+                        Some(m) if m.numel() == n => m.data().to_vec(),
+                        Some(m) if m.numel() >= n * stride => (0..n).map(|k| m.data()[k * stride]).collect(),
+                        _ => (1..=n).map(|k| k as f64).collect(),
+                    }
+                };
+                let (xv, yv, zv) = match &coords {
+                    Some((x, y, z)) => (axis(Some(x), nx, ny), axis(Some(y), ny, 1), axis(Some(z), nz, nx * ny)),
+                    None => (axis(None, nx, 1), axis(None, ny, 1), axis(None, nz, 1)),
+                };
+                // No isovalue: the mean of the finite data.
+                let finite: Vec<f64> = vol.data().iter().copied().filter(|a| a.is_finite()).collect();
+                let iso = iso.unwrap_or_else(|| finite.iter().sum::<f64>() / finite.len().max(1) as f64);
+                let (verts, faces) = isosurface_mesh(vol.data(), &xv, &yv, &zv, iso);
+                let to_mat = |rows: usize, f: &dyn Fn(usize, usize) -> f64| {
+                    let mut m = Matrix::zeros(rows, 3);
+                    for r in 0..rows {
+                        for c in 0..3 {
+                            let _ = m.set(r, c, f(r, c));
+                        }
+                    }
+                    Value::Mat(m)
+                };
+                let fm = to_mat(faces.len(), &|r, c| (faces[r][c] + 1) as f64);
+                let vm = to_mat(verts.len(), &|r, c| verts[r][c]);
+                match nout {
+                    0 => {
+                        if !self.figure_mut().hold {
+                            self.figure_mut().reset_axes();
+                        }
+                        let fig = self.figure_mut();
+                        let (lo, hi) = finite.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &x| (a.min(x), b.max(x)));
+                        let colour = fig.cmap.map(if hi > lo { (iso - lo) / (hi - lo) } else { 0.5 });
+                        let (x, y, z) =
+                            (verts.iter().map(|p| p[0]).collect(), verts.iter().map(|p| p[1]).collect(), verts.iter().map(|p| p[2]).collect());
+                        fig.push_trimesh(matplot::SeriesKind::TriSurf, x, y, z, faces, matplot::LineSpec::new());
+                        if let Some(srf) = fig.series.last_mut() {
+                            srf.colors = vec![colour];
+                            srf.face.no_edge = true;
+                        }
+                        fig.lighting = true;
+                        Vec::new()
+                    }
+                    1 => {
+                        let mut st = StructArray::new();
+                        st.set_field(0, "faces", fm)?;
+                        st.set_field(0, "vertices", vm)?;
+                        vec![Value::Struct(st)]
+                    }
+                    _ => vec![fm, vm],
+                }
             }
             "histcounts2" => {
                 // [N, Xedges, Yedges] = histcounts2(x, y[, nbins | Xedges, Yedges], Name, Value)
@@ -19086,6 +19402,156 @@ fn hist2_counts(v: &[Value], who: &str) -> Result<(Matrix, Vec<f64>, Vec<f64>), 
     Ok((n, xe, ye))
 }
 
+/// Triangle rows (1-based indices into `n` points) as 0-based triples.
+fn tri_rows(t: &Matrix, n: usize, who: &str) -> Result<Vec<[usize; 3]>, LangError> {
+    if t.cols() != 3 {
+        return Err(LangError::new(format!("{who}: T must have three columns"), 0));
+    }
+    (0..t.rows())
+        .map(|r| {
+            let mut tri = [0usize; 3];
+            for (c, slot) in tri.iter_mut().enumerate() {
+                let k = t.get(r, c).unwrap_or(f64::NAN);
+                if !(k >= 1.0 && k <= n as f64 && k.fract() == 0.0) {
+                    return Err(LangError::new(format!("{who}: T holds {k}, which is not a point index"), 0));
+                }
+                *slot = k as usize - 1;
+            }
+            Ok(tri)
+        })
+        .collect()
+}
+
+/// 2-D Delaunay triangulation (Bowyer-Watson): 0-based vertex triples,
+/// counter-clockwise. Repeated and non-finite points are skipped.
+fn delaunay2(px: &[f64], py: &[f64]) -> Vec<[usize; 3]> {
+    let n = px.len().min(py.len());
+    let span = |v: &[f64]| v.iter().filter(|a| a.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &x| (a.min(x), b.max(x)));
+    let ((x0, x1), (y0, y1)) = (span(&px[..n]), span(&py[..n]));
+    if n < 3 || !x0.is_finite() || !y0.is_finite() {
+        return Vec::new();
+    }
+    // A unit box keeps the in-circle test well conditioned; a large
+    // triangle around it seeds the triangulation.
+    let sc = (x1 - x0).max(y1 - y0).max(f64::MIN_POSITIVE);
+    let mut pts: Vec<(f64, f64)> = (0..n).map(|i| ((px[i] - x0) / sc, (py[i] - y0) / sc)).collect();
+    pts.extend([(-10.0, -10.0), (30.0, -10.0), (-10.0, 30.0)]);
+    let orient = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+    let in_circle = |a: (f64, f64), b: (f64, f64), c: (f64, f64), p: (f64, f64)| {
+        let (ax, ay, bx, by, cx, cy) = (a.0 - p.0, a.1 - p.1, b.0 - p.0, b.1 - p.1, c.0 - p.0, c.1 - p.1);
+        let det = (ax * ax + ay * ay) * (bx * cy - cx * by) - (bx * bx + by * by) * (ax * cy - cx * ay) + (cx * cx + cy * cy) * (ax * by - bx * ay);
+        if orient(a, b, c) > 0.0 {
+            det > 1e-12
+        } else {
+            det < -1e-12
+        }
+    };
+    let mut tris: Vec<[usize; 3]> = vec![[n, n + 1, n + 2]];
+    let mut seen = std::collections::HashSet::new();
+    for i in 0..n {
+        if !(pts[i].0.is_finite() && pts[i].1.is_finite()) || !seen.insert((pts[i].0.to_bits(), pts[i].1.to_bits())) {
+            continue;
+        }
+        let p = pts[i];
+        let bad: Vec<usize> = (0..tris.len()).filter(|&k| in_circle(pts[tris[k][0]], pts[tris[k][1]], pts[tris[k][2]], p)).collect();
+        // The hole's boundary: edges of exactly one removed triangle.
+        let mut edges: Vec<(usize, usize)> = Vec::new();
+        for &k in &bad {
+            let t = tris[k];
+            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                match edges.iter().position(|&(c, d)| (c == b && d == a) || (c == a && d == b)) {
+                    Some(at) => {
+                        edges.swap_remove(at);
+                    }
+                    None => edges.push((a, b)),
+                }
+            }
+        }
+        for &k in bad.iter().rev() {
+            tris.swap_remove(k);
+        }
+        for (a, b) in edges {
+            tris.push(if orient(pts[a], pts[b], p) >= 0.0 { [a, b, i] } else { [b, a, i] });
+        }
+    }
+    tris.retain(|t| t.iter().all(|&v| v < n) && orient(pts[t[0]], pts[t[1]], pts[t[2]]).abs() > 1e-14);
+    tris
+}
+
+/// The isosurface `V = iso` of a volume on the grid `xv` (columns) by `yv`
+/// (rows) by `zv` (pages): marching tetrahedra, six per grid cell, with
+/// shared vertices welded. Returns vertices and 0-based triangles.
+fn isosurface_mesh(vol: &[f64], xv: &[f64], yv: &[f64], zv: &[f64], iso: f64) -> (Vec<[f64; 3]>, Vec<[usize; 3]>) {
+    let (ny, nx, nz) = (yv.len(), xv.len(), zv.len());
+    let pos = |g: usize| [xv[(g / ny) % nx], yv[g % ny], zv[g / (ny * nx)]];
+    let mut verts: Vec<[f64; 3]> = Vec::new();
+    let mut faces: Vec<[usize; 3]> = Vec::new();
+    let mut welded: std::collections::HashMap<(usize, usize), usize> = std::collections::HashMap::new();
+    // The point where V crosses iso between grid points a (inside) and b.
+    let mut edge = |a: usize, b: usize, fa: f64, fb: f64, verts: &mut Vec<[f64; 3]>| -> usize {
+        let key = if fb == 0.0 { (b, b) } else { (a.min(b), a.max(b)) };
+        *welded.entry(key).or_insert_with(|| {
+            let t = if fa == fb { 0.5 } else { fa / (fa - fb) };
+            let (pa, pb) = (pos(a), pos(b));
+            verts.push([0, 1, 2].map(|k| pa[k] + t * (pb[k] - pa[k])));
+            verts.len() - 1
+        })
+    };
+    const PERMS: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+    for p in 0..nz.saturating_sub(1) {
+        for c in 0..nx.saturating_sub(1) {
+            for r in 0..ny.saturating_sub(1) {
+                for perm in PERMS {
+                    // The tetrahedron walking from the cell's low corner to
+                    // its high corner one axis (x, y, z) at a time.
+                    let mut off = [0usize; 3];
+                    let mut tet = [r + ny * (c + nx * p); 4];
+                    for k in 0..3 {
+                        off[perm[k]] = 1;
+                        tet[k + 1] = (r + off[1]) + ny * ((c + off[0]) + nx * (p + off[2]));
+                    }
+                    let f = tet.map(|g| vol[g] - iso);
+                    if f.iter().any(|v| !v.is_finite()) {
+                        continue;
+                    }
+                    let ins: Vec<usize> = (0..4).filter(|&k| f[k] > 0.0).collect();
+                    let outs: Vec<usize> = (0..4).filter(|&k| f[k] <= 0.0).collect();
+                    let mut e = |a: usize, b: usize| edge(tet[a], tet[b], f[a], f[b], &mut verts);
+                    match (ins.len(), outs.len()) {
+                        (1, 3) => faces.push([e(ins[0], outs[0]), e(ins[0], outs[1]), e(ins[0], outs[2])]),
+                        (3, 1) => {
+                            let tri = [e(ins[0], outs[0]), e(ins[1], outs[0]), e(ins[2], outs[0])];
+                            faces.push(tri);
+                        }
+                        (2, 2) => {
+                            let q = [e(ins[0], outs[0]), e(ins[0], outs[1]), e(ins[1], outs[1]), e(ins[1], outs[0])];
+                            faces.push([q[0], q[1], q[2]]);
+                            faces.push([q[0], q[2], q[3]]);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    faces.retain(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2]);
+    (verts, faces)
+}
+
+/// Polygons to triangles (fans), with a mask of the edges on each polygon's
+/// outline (bits 0, 1, 2: edges 0-1, 1-2, 2-0) so diagonals stay hidden.
+fn fan_triangles(polys: &[Vec<usize>]) -> (Vec<[usize; 3]>, Vec<u8>) {
+    let (mut tris, mut mask) = (Vec::new(), Vec::new());
+    for poly in polys {
+        let k = poly.len();
+        for i in 1..k.saturating_sub(1) {
+            tris.push([poly[0], poly[i], poly[i + 1]]);
+            mask.push(if i == 1 { 1 } else { 0 } | 2 | if i + 2 == k { 4 } else { 0 });
+        }
+    }
+    (tris, mask)
+}
+
 /// The two components for `compass`/`feather`: `(u, v)`, or the real and
 /// imaginary parts of one complex array.
 fn complex_pair(v: &[Value], who: &str) -> Result<(Matrix, Matrix), LangError> {
@@ -19243,6 +19709,9 @@ const QUIET_AS_STATEMENT: &[&str] = &[
     "plotmatrix",
     "scatterhist",
     "pareto",
+    "trisurf",
+    "trimesh",
+    "fill3",
 ];
 
 pub const BUILTIN_NAMES: &[&str] = &[
@@ -19892,6 +20361,11 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "errorbar",
     "histogram",
     "histcounts2",
+    "delaunay",
+    "trisurf",
+    "trimesh",
+    "isosurface",
+    "fill3",
     "yyaxis",
     "pareto",
     "swarmchart",
@@ -21953,6 +22427,66 @@ mod tests {
         let look = matplot::SurfaceLook::of(&s.figures()[3].series[0], matplot::Shading::Faceted);
         let (face, edge) = look.colors(matplot::Rgb(10, 20, 30), 1.0);
         assert_eq!((face, edge), (Some(matplot::Rgb(255, 255, 255)), Some(matplot::Rgb(10, 20, 30))));
+    }
+
+    #[test]
+    fn triangulations_isosurfaces_and_3d_patches() {
+        let mut s = Session::new();
+        // delaunay: no point inside any triangle's circumcircle, triangles
+        // counter-clockwise, 2n - 2 - (hull points) of them.
+        s.run("rng(7); x = rand(40, 1); y = rand(40, 1); T = delaunay(x, y);").unwrap();
+        let (x, y, t) = (mat_of(&s, "x"), mat_of(&s, "y"), s.get("T").unwrap().to_matrix().unwrap());
+        assert_eq!(t.cols(), 3);
+        for r in 0..t.rows() {
+            let [a, b, c] = [0, 1, 2].map(|k| t.get(r, k).unwrap() as usize - 1);
+            let o = (x[b] - x[a]) * (y[c] - y[a]) - (y[b] - y[a]) * (x[c] - x[a]);
+            assert!(o > 0.0, "triangle {r} is not counter-clockwise");
+            for p in 0..x.len() {
+                let (ax, ay, bx, by, cx, cy) = (x[a] - x[p], y[a] - y[p], x[b] - x[p], y[b] - y[p], x[c] - x[p], y[c] - y[p]);
+                let det =
+                    (ax * ax + ay * ay) * (bx * cy - cx * by) - (bx * bx + by * by) * (ax * cy - cx * ay) + (cx * cx + cy * cy) * (ax * by - bx * ay);
+                assert!(det <= 1e-9, "point {p} inside the circumcircle of triangle {r}");
+            }
+        }
+        s.run("S = delaunay([0 1 0 1], [0 0 1 1]);").unwrap();
+        assert_eq!(s.get("S").unwrap().to_matrix().unwrap().rows(), 2);
+        // isosurface of a sphere: every vertex close to the radius.
+        s.run("[X, Y, Z] = meshgrid(-1:0.1:1); fv = isosurface(X, Y, Z, X.^2 + Y.^2 + Z.^2, 0.49); [f, v] = isosurface(X, Y, Z, X.^2 + Y.^2 + Z.^2, 0.49);").unwrap();
+        let v = s.get("v").unwrap().to_matrix().unwrap();
+        let f = s.get("f").unwrap().to_matrix().unwrap();
+        assert!(v.rows() > 100 && v.cols() == 3 && f.cols() == 3);
+        for r in 0..v.rows() {
+            let d = (0..3).map(|c| v.get(r, c).unwrap().powi(2)).sum::<f64>().sqrt();
+            assert!((d - 0.7).abs() < 0.02, "vertex {r} at distance {d}");
+        }
+        assert!(f.data().iter().all(|&k| k >= 1.0 && k <= v.rows() as f64));
+        assert!(matches!(s.get("fv"), Some(Value::Struct(st)) if st.field_at(0, "faces").is_some() && st.field_at(0, "vertices").is_some()));
+        // As a statement it draws one lit, edgeless triangle surface.
+        s.run("isosurface(X, Y, Z, X.^2 + Y.^2 + Z.^2, 0.49)").unwrap();
+        let fig = &s.figures()[0];
+        assert_eq!(fig.series.len(), 1);
+        assert_eq!(fig.series[0].kind, matplot::SeriesKind::TriSurf);
+        assert!(fig.series[0].face.no_edge && fig.lighting);
+        // patch adds a 3-D surface without clearing the axes.
+        s.run("figure; plot3([0 1], [0 1], [0 1]); patch(fv, 'FaceColor', 'r', 'EdgeColor', 'none');").unwrap();
+        let fig = &s.figures()[1];
+        assert_eq!(fig.series.len(), 2);
+        assert_eq!(fig.series[1].colors, vec![matplot::Rgb(255, 0, 0)]);
+        // fill3: a square becomes two triangles with only its outline edged
+        // (no diagonal), in both the export and the 3-D window.
+        s.run("figure; fill3([0 1 1 0], [0 0 1 1], [0 0 0 0], 'c');").unwrap();
+        let fig = &s.figures()[2];
+        assert_eq!((fig.series[0].tris.len(), fig.series[0].tri_edges.iter().map(|m| m.count_ones()).sum::<u32>()), (2, 4));
+        let svg = matplot::to_svg(fig);
+        assert_eq!(svg.matches("stroke=\"#000000\" stroke-width=\"0.8\"").count(), 4);
+        // Two-column vertices make a flat 2-D patch.
+        s.run("figure; patch('Faces', [1 2 3], 'Vertices', [0 0; 1 0; 0 1], 'FaceColor', 'g');").unwrap();
+        assert_eq!(s.figures()[3].series[0].kind, matplot::SeriesKind::Patch);
+        // trisurf / trimesh take T, x, y, z and colour data.
+        s.run("figure; trisurf([1 2 3; 2 4 3], [0 1 0 1], [0 0 1 1], [0 1 1 2], [5 6 7 8]);").unwrap();
+        let ts = &s.figures()[4].series[0];
+        assert_eq!((ts.tris.clone(), ts.cdata.clone()), (vec![[0, 1, 2], [1, 3, 2]], vec![5.0, 6.0, 7.0, 8.0]));
+        assert!(s.run("trimesh([1 2 9], [0 1 0], [0 0 1], [0 0 0])").is_err());
     }
 
     #[test]

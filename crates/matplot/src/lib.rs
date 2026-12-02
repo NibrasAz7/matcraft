@@ -24,6 +24,11 @@ pub struct Series {
     pub kind: SeriesKind,
     /// Drawn against the right-hand y axis (`yyaxis right`).
     pub right: bool,
+    /// Triangle mesh kinds: vertex indices (0-based) of each triangle.
+    pub tris: Vec<[usize; 3]>,
+    /// Polygons split into triangles: per triangle, which edges (bits 0,
+    /// 1, 2 for 0-1, 1-2, 2-0) lie on the polygon's outline; empty = all.
+    pub tri_edges: Vec<u8>,
     /// Point x-coords — or column coordinates for grid kinds (len `zshape.1`).
     pub x: Vec<f64>,
     /// Point y-coords — or row coordinates for grid kinds (len `zshape.0`).
@@ -105,7 +110,14 @@ impl Series {
     pub fn is_3d(&self) -> bool {
         matches!(
             self.kind,
-            SeriesKind::Line3 | SeriesKind::Mesh | SeriesKind::Surf | SeriesKind::Contour3 | SeriesKind::Contour3Base | SeriesKind::Quiver3
+            SeriesKind::Line3
+                | SeriesKind::Mesh
+                | SeriesKind::Surf
+                | SeriesKind::Contour3
+                | SeriesKind::Contour3Base
+                | SeriesKind::Quiver3
+                | SeriesKind::TriSurf
+                | SeriesKind::TriMesh
         )
     }
 }
@@ -161,6 +173,11 @@ pub enum SeriesKind {
     /// `patch`/`fill` — a closed polygon through the points, filled with
     /// the series colour and styled by `face`.
     Patch,
+    /// `trisurf`, `isosurface`, 3-D `patch`: triangles (`tris`) over the
+    /// vertices `x`/`y`/`z`, coloured like `surf`.
+    TriSurf,
+    /// `trimesh`: the triangles' edges over white faces, like `mesh`.
+    TriMesh,
 }
 
 /// `shading` mode for `surf`: MATLAB's default `faceted` draws dark edges
@@ -946,6 +963,8 @@ impl Figure {
         }
         self.add_series(Series {
             right: false,
+            tris: Vec::new(),
+            tri_edges: Vec::new(),
             kind,
             bar: BarLayout::default(),
             face: FaceStyle::default(),
@@ -972,6 +991,8 @@ impl Figure {
         }
         self.add_series(Series {
             right: false,
+            tris: Vec::new(),
+            tri_edges: Vec::new(),
             kind: SeriesKind::Line3,
             bar: BarLayout::default(),
             face: FaceStyle::default(),
@@ -1011,6 +1032,8 @@ impl Figure {
         }
         self.add_series(Series {
             right: false,
+            tris: Vec::new(),
+            tri_edges: Vec::new(),
             kind,
             bar: BarLayout::default(),
             face: FaceStyle::default(),
@@ -1045,6 +1068,8 @@ impl Figure {
         }
         self.add_series(Series {
             right: false,
+            tris: Vec::new(),
+            tri_edges: Vec::new(),
             kind: SeriesKind::Dendrogram,
             bar: BarLayout::default(),
             face: FaceStyle::default(),
@@ -1071,6 +1096,8 @@ impl Figure {
         }
         self.add_series(Series {
             right: false,
+            tris: Vec::new(),
+            tri_edges: Vec::new(),
             kind,
             bar: BarLayout::default(),
             face: FaceStyle::default(),
@@ -1096,6 +1123,8 @@ impl Figure {
         spec.color = Some(CYCLE[0]);
         self.add_series(Series {
             right: false,
+            tris: Vec::new(),
+            tri_edges: Vec::new(),
             kind: SeriesKind::Venn,
             bar: BarLayout::default(),
             face: FaceStyle::default(),
@@ -1117,12 +1146,27 @@ impl Figure {
     }
 
     /// `graph`/`digraph` — node positions plus a column-major adjacency matrix.
+    /// `trisurf`/`trimesh`/`isosurface`: triangles over 3-D vertices. The
+    /// colour values are the heights unless `cdata` is set afterwards.
+    pub fn push_trimesh(&mut self, kind: SeriesKind, x: Vec<f64>, y: Vec<f64>, z: Vec<f64>, tris: Vec<[usize; 3]>, mut spec: LineSpec) {
+        if spec.color.is_none() {
+            spec.color = Some(self.next_color());
+        }
+        let n = x.len();
+        self.push_grid(kind, x, y, z, n, 1, Vec::new(), spec);
+        if let Some(s) = self.series.last_mut() {
+            s.tris = tris.into_iter().filter(|t| t.iter().all(|&i| i < n)).collect();
+        }
+    }
+
     pub fn push_graph(&mut self, x: Vec<f64>, y: Vec<f64>, adjacency: Vec<f64>, labels: Vec<String>, directed: bool, colors: Vec<Rgb>) {
         let n = x.len();
         let mut spec = LineSpec::new();
         spec.color = Some(CYCLE[0]);
         self.add_series(Series {
             right: false,
+            tris: Vec::new(),
+            tri_edges: Vec::new(),
             kind: SeriesKind::Graph,
             bar: BarLayout::default(),
             face: FaceStyle::default(),
@@ -1148,6 +1192,8 @@ impl Figure {
         spec.color = Some(self.next_color());
         self.add_series(Series {
             right: false,
+            tris: Vec::new(),
+            tri_edges: Vec::new(),
             kind: SeriesKind::Pie,
             bar: BarLayout::default(),
             face: FaceStyle::default(),
@@ -1176,6 +1222,8 @@ impl Figure {
         }
         self.add_series(Series {
             right: false,
+            tris: Vec::new(),
+            tri_edges: Vec::new(),
             kind: SeriesKind::Text,
             bar: BarLayout::default(),
             face: FaceStyle::default(),
@@ -1201,6 +1249,8 @@ impl Figure {
     pub fn push_rgba(&mut self, x: Vec<f64>, y: Vec<f64>, rows: usize, cols: usize, rgba: Vec<u8>) {
         self.add_series(Series {
             right: false,
+            tris: Vec::new(),
+            tri_edges: Vec::new(),
             kind: SeriesKind::ImageRgb,
             bar: BarLayout::default(),
             face: FaceStyle::default(),
@@ -3098,7 +3148,7 @@ fn draw_axes3d(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64,
                     }
                 }
             }
-            SeriesKind::Mesh | SeriesKind::Surf => {
+            SeriesKind::Mesh | SeriesKind::Surf | SeriesKind::TriSurf | SeriesKind::TriMesh => {
                 // All surfaces paint together, far to near (painter's
                 // algorithm over every quad of every surface), where the
                 // first one sits in the series order: crossing planes and
@@ -3114,8 +3164,26 @@ fn draw_axes3d(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64,
                         _ => None,
                     }
                 };
+                // (depth, series, row, column) of a grid quad, or
+                // (depth, series, triangle, usize::MAX) of a mesh triangle.
                 let mut quads: Vec<(f64, usize, usize, usize)> = Vec::new();
+                let tri_vtx = |s: &Series, i: usize| -> Option<(f64, f64, f64)> {
+                    match (s.x.get(i), s.y.get(i), s.z.get(i)) {
+                        (Some(&x), Some(&y), Some(&z)) if x.is_finite() && y.is_finite() && z.is_finite() => Some((x, y, z)),
+                        _ => None,
+                    }
+                };
                 for (si, s) in fig.series.iter().enumerate() {
+                    if matches!(s.kind, SeriesKind::TriSurf | SeriesKind::TriMesh) {
+                        for (k, t) in s.tris.iter().enumerate() {
+                            let vs = t.map(|i| tri_vtx(s, i));
+                            if vs.iter().all(Option::is_some) {
+                                let depth: f64 = vs.iter().flatten().map(|v| prj(v.0, v.1, v.2).2).sum::<f64>() / 3.0;
+                                quads.push((depth, si, k, usize::MAX));
+                            }
+                        }
+                        continue;
+                    }
                     if !matches!(s.kind, SeriesKind::Mesh | SeriesKind::Surf) {
                         continue;
                     }
@@ -3136,7 +3204,14 @@ fn draw_axes3d(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64,
                 for (_, si, r, c) in quads {
                     let s = &fig.series[si];
                     let look = &looks[si];
-                    let vs = [vtx(s, r, c), vtx(s, r + 1, c), vtx(s, r + 1, c + 1), vtx(s, r, c + 1)];
+                    let (vs, mc) = if c == usize::MAX {
+                        let t = s.tris[r];
+                        let vals: Vec<f64> = t.iter().filter_map(|&i| s.cval(i)).filter(|v| v.is_finite()).collect();
+                        let mc = if vals.is_empty() { f64::NAN } else { vals.iter().sum::<f64>() / vals.len() as f64 };
+                        (t.iter().map(|&i| tri_vtx(s, i)).collect::<Vec<_>>(), mc)
+                    } else {
+                        (vec![vtx(s, r, c), vtx(s, r + 1, c), vtx(s, r + 1, c + 1), vtx(s, r, c + 1)], quad_cval(s, s.zshape.0, r, c))
+                    };
                     let mut d = String::new();
                     for (k, v) in vs.iter().enumerate() {
                         if let Some(v) = v {
@@ -3145,7 +3220,6 @@ fn draw_axes3d(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64,
                         }
                     }
                     d.push('Z');
-                    let mc = quad_cval(s, s.zshape.0, r, c);
                     let mut shade = 1.0;
                     if fig.lighting {
                         if let (Some(a), Some(b), Some(c)) = (vs[0], vs[1], vs[2]) {
@@ -3160,8 +3234,36 @@ fn draw_axes3d(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64,
                     // Edges show when faceted (or always for a mesh); flat
                     // and interpolated faces are stroked in their own colour
                     // so no seams show.
+                    // Polygon pieces: only the outline edges are stroked.
+                    let outline = if c == usize::MAX { s.tri_edges.get(r).copied() } else { None };
+                    if let Some(mask) = outline {
+                        let fill = match face {
+                            Some(f) if look.alpha >= 1.0 => format!("fill=\"{}\" stroke=\"{}\" stroke-width=\"0.5\"", f.hex(), f.hex()),
+                            Some(f) => format!("fill=\"{}\" fill-opacity=\"{:.2}\" stroke=\"none\"", f.hex(), look.alpha),
+                            None => "fill=\"none\" stroke=\"none\"".to_string(),
+                        };
+                        o.push_str(&format!("<path d=\"{d}\" {fill}/>\n"));
+                        if let Some(e) = edge {
+                            for k in 0..3 {
+                                if mask & (1 << k) != 0 {
+                                    if let (Some(a), Some(b)) = (vs[k], vs[(k + 1) % 3]) {
+                                        let (pa, pb) = (px(prj(a.0, a.1, a.2)), px(prj(b.0, b.1, b.2)));
+                                        o.push_str(&format!(
+                                            "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{}\" stroke-width=\"0.8\"/>\n",
+                                            pa.0,
+                                            pa.1,
+                                            pb.0,
+                                            pb.1,
+                                            e.hex()
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     let stroke = match (edge, face) {
-                        (Some(e), _) if look.fixed_edge || s.kind == SeriesKind::Mesh => format!("stroke=\"{}\" stroke-width=\"0.8\"", e.hex()),
+                        (Some(e), _) if look.fixed_edge || look.mesh => format!("stroke=\"{}\" stroke-width=\"0.8\"", e.hex()),
                         (Some(_), _) => "stroke=\"#333333\" stroke-width=\"0.4\" stroke-opacity=\"0.5\"".to_string(),
                         (None, Some(f)) if look.alpha >= 1.0 => format!("stroke=\"{}\" stroke-width=\"0.5\"", f.hex()),
                         _ => "stroke=\"none\"".to_string(),
@@ -3219,7 +3321,7 @@ pub struct SurfaceLook {
 
 impl SurfaceLook {
     pub fn of(s: &Series, shading: Shading) -> Self {
-        let mesh = s.kind == SeriesKind::Mesh;
+        let mesh = matches!(s.kind, SeriesKind::Mesh | SeriesKind::TriMesh);
         SurfaceLook {
             mesh,
             no_face: s.face.no_face,

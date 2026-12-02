@@ -50,7 +50,7 @@ pub const FUNCTION_GROUPS: &[(&str, &str)] = &[
     ("elementwise", "abs sqrt exp log log10 log2 expm1 log1p sin cos tan asin acos atan atan2 sind cosd tand asind acosd atand atan2d sinh cosh tanh sech csch coth floor ceil round fix sign mod rem hypot nthroot nextpow2 pow2 deg2rad rad2deg db2pow pow2db"),
     ("types/predicates", "isnan isinf isfinite isempty isscalar isvector isrow iscolumn ismatrix isnumeric ischar islogical isreal isa isequal isequaln"),
     ("complex", "complex real imag conj angle"),
-    ("poly/signal", "polyval polyfit roots poly conv deconv interp1 trapz histcounts histcounts2"),
+    ("poly/signal", "polyval polyfit roots poly conv deconv interp1 trapz histcounts histcounts2 delaunay"),
     ("dsp", "fft ifft fft2 ifft2 fftshift ifftshift dftmtx filter xcorr freqz unwrap hamming hann blackman bartlett rectwin triang kaiser gausswin sinc rectpuls tripuls fir1"),
     (
         "solvers",
@@ -107,7 +107,7 @@ pub const FUNCTION_GROUPS: &[(&str, &str)] = &[
         "files/path",
         "save load type addpath rmpath savepath path pwd cd dir ls genpath fullfile fileparts filesep isdir isfile tempdir tempname csvread mkdir",
     ),
-    ("plotting", "figure gcf clf close subplot plot scatter scatter3 stem bar bar3 histogram histogram2 ribbon slice swarmchart plotmatrix scatterhist yyaxis pareto pcolor line fplot polarplot compass feather bubblechart gscatter alpha camlight material area stairs errorbar contourf contour3 semilogx semilogy loglog hold grid title xlabel ylabel zlabel legend xlim ylim zlim xscale yscale view colormap colorbar lighting light shading lines volcano dendrogram clustergram venn venncounts quiver quiver3 streamline streamslice heatmap validatecolor caxis clim axis box daspect imagesc image imshow text rectangle patch fill axes boxplot xticks yticks xticklabels yticklabels xtickangle ytickangle sgtitle tiledlayout nexttile yline barh annotation gobjects isgraphics allchild ancestor getappdata setappdata gcp cla colororder getpixelposition savefig hsv parula cool jet hot gray bone copper pink spring summer autumn winter white pie contour plot3 surf surfl surfc mesh vline xline saveas exportgraphics print"),
+    ("plotting", "figure gcf clf close subplot plot scatter scatter3 stem bar bar3 histogram histogram2 ribbon slice swarmchart plotmatrix scatterhist yyaxis pareto trisurf trimesh isosurface fill3 pcolor line fplot polarplot compass feather bubblechart gscatter alpha camlight material area stairs errorbar contourf contour3 semilogx semilogy loglog hold grid title xlabel ylabel zlabel legend xlim ylim zlim xscale yscale view colormap colorbar lighting light shading lines volcano dendrogram clustergram venn venncounts quiver quiver3 streamline streamslice heatmap validatecolor caxis clim axis box daspect imagesc image imshow text rectangle patch fill axes boxplot xticks yticks xticklabels yticklabels xtickangle ytickangle sgtitle tiledlayout nexttile yline barh annotation gobjects isgraphics allchild ancestor getappdata setappdata gcp cla colororder getpixelposition savefig hsv parula cool jet hot gray bone copper pink spring summer autumn winter white pie contour plot3 surf surfl surfc mesh vline xline saveas exportgraphics print"),
 ];
 
 /// Every builtin name listed in [`FUNCTION_GROUPS`] — used by tests.

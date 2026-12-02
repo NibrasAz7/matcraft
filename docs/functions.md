@@ -30,7 +30,7 @@ files or depend on the host platform use a descriptive output.
 - [elementwise](#elementwise) — 43 functions
 - [types/predicates](#types-predicates) — 16 functions
 - [complex](#complex) — 5 functions
-- [poly/signal](#poly-signal) — 9 functions
+- [poly/signal](#poly-signal) — 11 functions
 - [dsp](#dsp) — 23 functions
 - [solvers](#solvers) — 18 functions
 - [control](#control) — 27 functions
@@ -57,7 +57,7 @@ files or depend on the host platform use a descriptive output.
 - [image io](#image-io) — 4 functions
 - [workspace/env](#workspace-env) — 38 functions
 - [files/path](#files-path) — 21 functions
-- [plotting](#plotting) — 132 functions
+- [plotting](#plotting) — 136 functions
 
 ## construction
 
@@ -400,6 +400,7 @@ files or depend on the host platform use a descriptive output.
 | **`trapz`** <code>trapz(x,y)</code> | Trapezoidal integration. | <code>r = trapz([1 2 3],[1 4 9]);</code> | <code>[9]</code> |
 | **`histcounts`** <code>[N,edges,bin] = histcounts(x[,n&#124;edges],Name,Value)</code> | Histogram bin counts; takes `'NumBins'`, `'BinWidth'`, `'BinEdges'`, `'BinLimits'`, `'BinMethod'` and `'Normalization'`. Each bin holds its left edge, the last also its right edge. | <code>[n,e] = histcounts([1 2 2 3],2); r = n;</code> | <code>[1 3]</code> |
 | **`histcounts2`** <code>[N,Xedges,Yedges] = histcounts2(x,y[,nbins&#124;Xedges,Yedges],Name,Value)</code> | Bivariate bin counts (x bins by y bins); takes `'NumBins'`, `'BinWidth'`, `'XBinEdges'` and `'YBinEdges'`. | <code>N = histcounts2([1 2 2],[1 1 2],[0.5 1.5 2.5],[0.5 1.5 2.5]); r = N;</code> | <code>[1 0;1 1]</code> |
+| **`delaunay`** <code>T = delaunay(x,y)</code> | Delaunay triangulation: one row of 1-based point indices per triangle, counter-clockwise (the triangle order, and the split of points on a common circle, may differ from MATLAB's). | <code>T = delaunay([0 1 0],[0 0 1]); r = size(T);</code> | <code>[1 3]</code> |
 
 ## dsp
 
@@ -1142,6 +1143,10 @@ files or depend on the host platform use a descriptive output.
 | **`histogram2`** <code>histogram2(x,y[,nbins&#124;Xedges,Yedges],Name,Value)</code> | Bivariate histogram drawn as solid bars over the bins (bins as for `histcounts2`). | <code>clf; histogram2([1 2 2],[1 1 2]); r = gcf;</code> | <code>[1]</code> |
 | **`ribbon`** <code>ribbon(Y) &#124; ribbon(x,Y[,width])</code> | Each column of Y as a 3-D strip, coloured by column. | <code>clf; ribbon(magic(3)); r = gcf;</code> | <code>[1]</code> |
 | **`slice`** <code>slice(V,xs,ys,zs) &#124; slice(X,Y,Z,V,xs,ys,zs)</code> | Planes through a volume at given x, y and z values, coloured by the interpolated data. | <code>clf; slice(rand(3,3,3),2,[],[]); r = gcf;</code> | <code>[1]</code> |
+| **`trisurf`** <code>trisurf(T,x,y,z[,c],Name,Value)</code> | Triangulated surface: the rows of T index the points; coloured by z or c, with surf's face and edge options. | <code>clf; trisurf([1 2 3],[0 1 0],[0 0 1],[0 1 2]); r = gcf;</code> | <code>[1]</code> |
+| **`trimesh`** <code>trimesh(T,x,y,z[,c])</code> | Triangle edges over white faces, like mesh. | <code>clf; trimesh([1 2 3],[0 1 0],[0 0 1],[0 1 2]); r = gcf;</code> | <code>[1]</code> |
+| **`isosurface`** <code>isosurface(V,iso) &#124; isosurface(X,Y,Z,V,iso) &#124; fv = isosurface(...) &#124; [f,v] = isosurface(...)</code> | Surface where the volume equals iso (the mean of V when omitted): drawn lit with no output, else faces and vertices for `patch` (its triangles differ from MATLAB's). | <code>[x,y,z] = meshgrid(-1:0.5:1); fv = isosurface(x,y,z,x.^2+y.^2+z.^2,0.5); r = size(fv.vertices,2);</code> | <code>[3]</code> |
+| **`fill3`** <code>fill3(X,Y,Z,C,...)</code> | Filled 3-D polygons, one per column, outlined in black. | <code>clf; fill3([0 1 0],[0 0 1],[0 0 0],'r'); r = gcf;</code> | <code>[1]</code> |
 | **`polarplot`** <code>polarplot(theta,rho[,spec]) &#124; polarplot(rho)</code> | Plot on polar axes (angles in radians): rings on round radii, spokes every 30 degrees. | <code>clf; polarplot([0 pi/2 pi],[1 2 1]); r = xlim;</code> | <code>[-2.4 2.4]</code> |
 | **`compass`** <code>compass(u,v) &#124; compass(z)</code> | Arrows from the origin on polar axes. | <code>clf; compass([1 0],[0 2]); r = ylim;</code> | <code>[-2.4 2.4]</code> |
 | **`feather`** <code>feather(u,v) &#124; feather(z)</code> | Arrows from equally spaced points along the x axis. | <code>clf; feather([1 -1],[1 1]); r = gcf;</code> | <code>[1]</code> |
@@ -1205,7 +1210,7 @@ files or depend on the host platform use a descriptive output.
 | **`fill`** <code>fill(x,y,c)</code> | Draw filled polygons (one per column of a matrix). | <code>clf; fill([0 1 1],[0 0 1],'r'); r = 'fill added';</code> | <code>fill added</code> |
 | **`scatter3`** <code>scatter3(x,y,z,sz,c)</code> | 3-D scatter plot; sizes and colours per point, `'filled'` markers. | <code>clf; scatter3([1 2 3],[1 2 3],[1 4 9]); r = 'scatter3 added';</code> | <code>scatter3 added</code> |
 | **`shading`** <code>shading(mode)</code> | Surface shading: `faceted` (default, dark edges), `flat` (no edges) or `interp` (colours blended across faces). | <code>clf; surf(peaks(5)); shading interp; r = 'shading set';</code> | <code>shading set</code> |
-| **`patch`** <code>patch(x,y,c)</code> | Draw a filled polygon. | <code>clf; patch([0 1 1],[0 0 1],'b'); r = 'patch added';</code> | <code>patch added</code> |
+| **`patch`** <code>patch(x,y,c) &#124; patch(X,Y,Z,C) &#124; patch(fv) &#124; patch('Faces',F,'Vertices',V)</code> | Draw filled polygons; in 3-D with Z or with faces and 3-column vertices. | <code>clf; patch([0 1 1],[0 0 1],'b'); r = 'patch added';</code> | <code>patch added</code> |
 | **`axes`** <code>axes([left bottom width height])</code> | Create or select axes. | <code>clf; r = axes;</code> | <code>[1]</code> |
 | **`boxplot`** <code>boxplot(x[,groups])</code> | Box-and-whisker plot. | <code>clf; boxplot([1 2 3 4]); r = gcf;</code> | <code>[1]</code> |
 | **`xticks`** <code>xticks(values) &#124; t = xticks</code> | Set x ticks, or get the ticks shown (set or automatic). | <code>clf; plot(0:10,0:10); r = xticks;</code> | <code>[0 2 4 6 8 10]</code> |

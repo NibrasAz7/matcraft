@@ -147,6 +147,62 @@ pub fn build_geom(fig: &Figure) -> Geom {
                     }
                 }
             }
+            SeriesKind::TriSurf | SeriesKind::TriMesh => {
+                // Triangle meshes: the same colouring as grid surfaces, with
+                // the edge-underlay trick (or edge lines when see-through).
+                let look = matplot::SurfaceLook::of(s, fig.shading);
+                let cmap = |v: f64| fig.cmap.map((v - cl) / cspan);
+                let at = |i: usize| -> Option<(f64, f64, f64)> {
+                    match (s.x.get(i), s.y.get(i), s.z.get(i)) {
+                        (Some(&x), Some(&y), Some(&z)) if x.is_finite() && y.is_finite() && z.is_finite() => Some((x, y, z)),
+                        _ => None,
+                    }
+                };
+                for (ti, t) in s.tris.iter().enumerate() {
+                    let (Some(a), Some(b), Some(c)) = (at(t[0]), at(t[1]), at(t[2])) else { continue };
+                    let outline = s.tri_edges.get(ti).copied();
+                    let corners = [a, b, c];
+                    let vals: Vec<f64> = t.iter().filter_map(|&i| s.cval(i)).filter(|v| v.is_finite()).collect();
+                    let mean = if vals.is_empty() { f64::NAN } else { vals.iter().sum::<f64>() / vals.len() as f64 };
+                    let shade = if fig.lighting { matplot::lambert(a, b, c) } else { 1.0 };
+                    let (face, edge) = look.colors(cmap(mean), shade);
+                    let Some(face) = face else {
+                        if let Some(e) = edge {
+                            for k in 0..3 {
+                                seg(corners[k], corners[(k + 1) % 3], e);
+                            }
+                        }
+                        continue;
+                    };
+                    let pts = corners.map(n3);
+                    let key = [0, 1, 2].map(|ax| pts.iter().map(|p| [p.0, p.1, p.2][ax]).sum::<f64>() / 3.0);
+                    let corner_col = |k: usize| match s.cval(t[k]).filter(|v| look.interp && v.is_finite()) {
+                        Some(v) => cmap(v).scale(shade),
+                        None => face,
+                    };
+                    let mut tri = |p: [(f64, f64, f64); 3], col: [matplot::Rgb; 3], a: f64| {
+                        tris.push(Tri { v: [0, 1, 2].map(|k| vert_a(p[k].0, p[k].1, p[k].2, col[k], a)), c: key });
+                    };
+                    if look.alpha < 1.0 || outline.is_some() {
+                        // See-through faces, or polygon pieces whose
+                        // diagonals must not show: edges drawn as lines.
+                        tri(pts, [0, 1, 2].map(corner_col), look.alpha);
+                        if let Some(e) = edge {
+                            for k in 0..3 {
+                                if outline.is_none_or(|m| m & (1 << k) != 0) {
+                                    seg(corners[k], corners[(k + 1) % 3], e);
+                                }
+                            }
+                        }
+                    } else if let Some(e) = edge {
+                        tri(pts, [e; 3], 1.0);
+                        let inset = pts.map(|p| (key[0] + (p.0 - key[0]) * 0.88, key[1] + (p.1 - key[1]) * 0.88, key[2] + (p.2 - key[2]) * 0.88));
+                        tri(inset, [face; 3], 1.0);
+                    } else {
+                        tri(pts, [0, 1, 2].map(corner_col), 1.0);
+                    }
+                }
+            }
             SeriesKind::Mesh | SeriesKind::Surf => {
                 let (rows, cols) = s.zshape;
                 let vtx = |r: usize, c: usize| -> Option<(f64, f64, f64)> {
@@ -584,6 +640,20 @@ mod tests {
         let c = colours(&build_geom(&f));
         // The two quads sit at opposite ends of the colormap.
         assert_ne!(c[0], c[c.len() - 1]);
+        // A triangle mesh: an edge underlay and an inset face per triangle;
+        // polygon pieces edge only their outline.
+        let mut f = Figure::new();
+        f.push_trimesh(
+            SeriesKind::TriSurf,
+            vec![0.0, 1.0, 1.0, 0.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0; 4],
+            vec![[0, 1, 2], [0, 2, 3]],
+            matplot::LineSpec::new(),
+        );
+        assert_eq!((build_geom(&f).tris.len(), build_geom(&f).lines.len()), (4, 24));
+        f.series[0].tri_edges = vec![3, 6];
+        assert_eq!((build_geom(&f).tris.len(), build_geom(&f).lines.len()), (2, 2 * 4 + 24));
         // 'FaceAlpha': see-through faces, edges as lines.
         let mut f = quad(SeriesKind::Surf);
         f.series[0].face.alpha = Some(0.4);
