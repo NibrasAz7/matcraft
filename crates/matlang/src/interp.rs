@@ -2074,6 +2074,23 @@ impl Session {
                     Expr::Ident(n) => QUIET_AS_STATEMENT.contains(&n.as_str()) || n == "cd",
                     _ => false,
                 };
+                // `hist(...)` with no output draws the histogram, bars
+                // touching, one colour per column of a matrix.
+                if let Expr::CallOrIndex(n, a) = e {
+                    if n == "hist" && self.var_get(n).is_none() {
+                        let mut got = self.builtin_multi("hist", a, 2)?.unwrap_or_default().into_iter();
+                        let (Some(counts), Some(centres)) = (got.next(), got.next()) else {
+                            return Err(LangError::new("hist: no counts", 0));
+                        };
+                        let counts = counts.to_matrix()?;
+                        let counts = if counts.rows() == 1 { counts.transpose() } else { counts };
+                        let before = if self.figure_mut().hold { self.figure_mut().series.len() } else { 0 };
+                        self.add_series_vals(matplot::SeriesKind::Bar, vec![centres, Value::Mat(counts)])?;
+                        let opts = BarOptions { stacked: false, width: Some(1.0), face: matplot::FaceStyle::default(), face_color: None };
+                        self.layout_bars(before, &opts);
+                        return Ok(Flow::Normal);
+                    }
+                }
                 if quiet {
                     let shown = self.eval_multi(e)?;
                     if let (Expr::Ident(n), Some(Value::Str(dir))) = (e, shown.first()) {
@@ -8943,9 +8960,9 @@ impl Session {
                 // Without `hold`, add_series replaces the axes contents.
                 let before = if self.figure_mut().hold { self.figure_mut().series.len() } else { 0 };
                 let out = self.add_series_vals(kind, v)?;
-                if let Some((stacked, width)) = bar_opts {
+                if let Some(opts) = bar_opts {
                     // One call's columns form side-by-side groups or stacks.
-                    self.layout_bars(before, stacked, width);
+                    self.layout_bars(before, &opts);
                 }
                 {
                     // Set the scale *after* add_series — a `!hold` replace
@@ -9041,7 +9058,15 @@ impl Session {
                 if !self.figure_mut().hold {
                     self.figure_mut().reset_axes();
                 }
-                self.figure_mut().push(SeriesKind::Bar, centres, counts, matplot::LineSpec::new());
+                // MATLAB's histogram: touching bars, a translucent face and
+                // dark-grey edges.
+                let fig = self.figure_mut();
+                fig.push(SeriesKind::Bar, centres, counts, matplot::LineSpec::new());
+                if let Some(s) = fig.series.last_mut() {
+                    s.bar.width = Some(1.0);
+                    s.face.alpha = Some(0.6);
+                    s.face.edge = Some(matplot::Rgb(38, 38, 38));
+                }
                 Ok(None)
             }
             "xscale" | "yscale" => {
@@ -10192,7 +10217,7 @@ impl Session {
             }
             "barh" => {
                 let mut v = self.eval_args(args)?;
-                let (stacked, width) = Self::bar_options(&mut v)?;
+                let opts = Self::bar_options(&mut v)?;
                 let nnum = v.iter().take_while(|a| matches!(a, Value::Mat(_) | Value::Num(_))).count();
                 let (values, positions) = match nnum {
                     1 => (v[0].to_matrix()?, None),
@@ -10223,7 +10248,7 @@ impl Session {
                     let sp = if cols == 1 { spec.clone() } else { matplot::LineSpec::new() };
                     self.figure_mut().push(SeriesKind::BarH, vals, pos.clone(), sp);
                 }
-                self.layout_bars(first, stacked, width);
+                self.layout_bars(first, &opts);
                 Ok(None)
             }
             "annotation" => {
@@ -10444,13 +10469,39 @@ impl Session {
     /// `bar`/`barh` options the generic series path doesn't know: the
     /// `'grouped'`/`'stacked'`/`'hist'`/`'histc'` style word, a trailing
     /// width scalar (`bar(y, 0.5)`, `bar(x, y, 0.5)`) and a `'BarWidth'`
-    /// pair. Removes them from `v`; returns `(stacked, width)`.
-    fn bar_options(v: &mut Vec<Value>) -> Result<(bool, Option<f64>), LangError> {
+    /// pair, plus the `'FaceColor'`, `'EdgeColor'` and `'FaceAlpha'` pairs.
+    /// Removes them from `v`.
+    fn bar_options(v: &mut Vec<Value>) -> Result<BarOptions, LangError> {
         let mut stacked = false;
         let mut width = None;
+        let mut face = matplot::FaceStyle::default();
+        let mut face_color = None;
         let mut i = 0;
         while i < v.len() {
             match v.get(i) {
+                Some(Value::Str(s)) if matches!(s.to_ascii_lowercase().as_str(), "facecolor" | "edgecolor" | "facealpha" | "linewidth") => {
+                    let key = s.to_ascii_lowercase();
+                    let val = v.get(i + 1).cloned().ok_or_else(|| LangError::new(format!("bar: '{s}' needs a value"), 0))?;
+                    let word = match &val {
+                        Value::Str(w) => w.trim().to_ascii_lowercase(),
+                        _ => String::new(),
+                    };
+                    match key.as_str() {
+                        // 'flat' is the default: the series colour.
+                        "facecolor" if word == "flat" => {}
+                        "facecolor" => match color_value(&val, "bar")? {
+                            Some(c) => face_color = Some(c),
+                            None => face.no_face = true,
+                        },
+                        "edgecolor" => match color_value(&val, "bar")? {
+                            Some(c) => face.edge = Some(c),
+                            None => face.no_edge = true,
+                        },
+                        "facealpha" => face.alpha = Some(val.scalar()?.clamp(0.0, 1.0)),
+                        _ => {}
+                    }
+                    v.drain(i..(i + 2).min(v.len()));
+                }
                 Some(Value::Str(s)) if matches!(s.to_ascii_lowercase().as_str(), "grouped" | "stacked" | "hist" | "histc") => {
                     stacked |= s.eq_ignore_ascii_case("stacked");
                     v.remove(i);
@@ -10474,15 +10525,22 @@ impl Session {
                 return Err(LangError::new("bar: width must be a positive number", 0));
             }
         }
-        Ok((stacked, width))
+        Ok(BarOptions { stacked, width, face, face_color })
     }
 
     /// Lay out the bar series a `bar`/`barh` call just added (from index
     /// `first`): side-by-side groups, or cumulative stacks where positive
     /// and negative values stack separately, plus the bar width.
-    fn layout_bars(&mut self, first: usize, stacked: bool, width: Option<f64>) {
+    fn layout_bars(&mut self, first: usize, opts: &BarOptions) {
+        let (stacked, width) = (opts.stacked, opts.width);
         let fig = self.figure_mut();
         let added = fig.series.len().saturating_sub(first);
+        for s in fig.series.iter_mut().skip(first) {
+            s.face = opts.face.clone();
+            if let Some(c) = opts.face_color {
+                s.spec.color = Some(c);
+            }
+        }
         if stacked && added > 0 {
             let n = fig.series.iter().skip(first).map(|s| s.x.len().min(s.y.len())).max().unwrap_or(0);
             let (mut pos, mut neg) = (vec![0.0; n], vec![0.0; n]);
@@ -14278,9 +14336,13 @@ impl Session {
                     nb_or_ctrs.data().to_vec()
                 };
                 let nb = centres.len();
-                let mut counts = vec![0.0; nb];
+                // A matrix is counted column by column over shared bins.
+                let per_column = m.rows() > 1 && m.cols() > 1;
+                let rows = if per_column { m.rows() } else { xs.len().max(1) };
+                let ncols = if per_column { m.cols() } else { 1 };
+                let mut counts = vec![0.0; nb * ncols];
                 let mut bins = Vec::with_capacity(xs.len());
-                for &x in xs {
+                for (k, &x) in xs.iter().enumerate() {
                     // Nearest-centre bin (edges at midpoints).
                     let mut best = 0usize;
                     let mut bd = f64::INFINITY;
@@ -14293,12 +14355,13 @@ impl Session {
                     }
                     bins.push(if x.is_nan() { 0.0 } else { (best + 1) as f64 });
                     if !x.is_nan() {
-                        if let Some(slot) = counts.get_mut(best) {
+                        if let Some(slot) = counts.get_mut((k / rows) * nb + best) {
                             *slot += 1.0;
                         }
                     }
                 }
-                Ok(vec![mat_or_num(Matrix::row_vector(counts)), mat_or_num(Matrix::row_vector(centres)), mat_or_num(Matrix::col_vector(bins))])
+                let counts = if per_column { Matrix::from_col_major(nb, ncols, counts).map_err(lang)? } else { Matrix::row_vector(counts) };
+                Ok(vec![mat_or_num(counts), mat_or_num(Matrix::row_vector(centres)), mat_or_num(Matrix::col_vector(bins))])
             }
             _ => Err(LangError::new(format!("{name}: not implemented"), 0)),
         }
@@ -17852,6 +17915,15 @@ fn histcounts(m: &Matrix, nb: usize) -> (Vec<f64>, Vec<f64>) {
 
 /// Every name `builtin()` recognises — used by `exist` and by the engine's
 /// function catalogue. Keep in sync with the `match` above.
+/// `bar`/`barh` options beyond the data: stacking, `BarWidth` and the
+/// face/edge properties.
+struct BarOptions {
+    stacked: bool,
+    width: Option<f64>,
+    face: matplot::FaceStyle,
+    face_color: Option<matplot::Rgb>,
+}
+
 /// Builtins that return a value (a graphics handle) only when the caller
 /// asks for one: as a bare statement they print nothing and leave `ans`.
 const QUIET_AS_STATEMENT: &[&str] = &[
@@ -20294,6 +20366,32 @@ mod tests {
         let out = s.run("cd(pwd)\nold = cd(pwd);\ncd").unwrap();
         assert!(!out.contains("ans") && out.contains(&here), "{out}");
         assert_eq!(s.get("old").map(|v| matches!(v, Value::Str(d) if *d == here)), Some(true));
+    }
+
+    #[test]
+    fn bars_and_histograms_take_matlab_styles() {
+        let mut s = Session::new();
+        // histogram: touching bars, translucent face, dark-grey edges.
+        s.run("histogram([1 2 2 3 3 3]);").unwrap();
+        let h = s.figures()[0].series[0].clone();
+        assert_eq!((h.bar.width, h.face.alpha, h.face.edge), (Some(1.0), Some(0.6), Some(matplot::Rgb(38, 38, 38))));
+        // bar face and edge properties.
+        s.run("figure; bar(1:3, 'FaceColor', 'r', 'EdgeColor', 'none', 'FaceAlpha', 0.5);").unwrap();
+        let b = s.figures()[1].series[0].clone();
+        assert_eq!(b.spec.color, Some(matplot::Rgb(255, 0, 0)));
+        assert!(b.face.no_edge && b.face.alpha == Some(0.5));
+        let svg = matplot::to_svg(&s.figures()[1]);
+        assert!(svg.contains("fill=\"#ff0000\" fill-opacity=\"0.50\" stroke=\"none\""), "{svg}");
+        // hist counts each column of a matrix over shared bins, and as a
+        // statement draws the bars instead of printing the counts.
+        s.run("n = hist([1 2 2 3; 4 4 5 6]', 2);").unwrap();
+        assert_eq!(mat_of(&s, "n"), vec![4.0, 0.0, 0.0, 4.0]);
+        let out = s.run("figure; hist([1 2 2 3])").unwrap();
+        assert!(!out.contains("ans"), "{out}");
+        let f = &s.figures()[2];
+        assert_eq!(f.series.len(), 1);
+        assert_eq!(f.series[0].y, vec![1.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(f.series[0].bar.width, Some(1.0));
     }
 
     #[test]
@@ -26270,7 +26368,7 @@ end",
         assert!(svg_text.contains("compat title"));
         assert!(svg_text.contains(">A<"));
         assert!(svg_text.matches("stroke-width=\"1.2\"").count() >= 2);
-        assert!(svg_text.contains("fill-opacity=\"0.75\""));
+        assert!(svg_text.contains("fill-opacity=\"1.00\" stroke=\"#000000\""));
 
         // table conversions and editing
         s.run("T=table([1;2;3],{'a';'b';'c'},'VariableNames',{'x','name'}); C=table2cell(T); T2=cell2table(C,'VariableNames',{'x','name'}); S=struct('x',[1;2],'name',{'a';'b'}); T3=struct2table(S); C2=struct2cell(S); D=cell2struct({'a',1;'b',2},{'name','v'},2); T4=addvars(T,[4;5;6],'NewVariableNames',{'z'}); T5=setvartype(T,{'x'},'char'); h2=height(T2); h3=height(T3); w4=width(T4);")

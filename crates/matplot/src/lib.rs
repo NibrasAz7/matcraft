@@ -1623,14 +1623,14 @@ fill=\"none\" stroke=\"{tick_col}\" stroke-width=\"1.2\"/>\n"
                 let bw_px = (bw / xspan * aw).abs().max(1.0);
                 let off_px = off / xspan * aw * if fig.xrev { -1.0 } else { 1.0 };
                 let base0 = sy(0.0);
+                let paint = bar_paint(s, &col);
                 for i in 0..n {
                     if let Some((cx, top)) = pt(i) {
                         // Stacked bars start where the previous series ended.
                         let base = s.bar.base.get(i).map(|&b| sy(b)).filter(|b| b.is_finite()).unwrap_or(base0).clamp(ay, ay + ah);
                         let (yt, hh) = if top <= base { (top, base - top) } else { (base, top - base) };
                         o.push_str(&format!(
-                            "<rect x=\"{:.2}\" y=\"{yt:.2}\" width=\"{bw_px:.2}\" height=\"{hh:.2}\" \
-fill=\"{col}\" fill-opacity=\"0.75\" stroke=\"{col}\" stroke-width=\"1\"/>\n",
+                            "<rect x=\"{:.2}\" y=\"{yt:.2}\" width=\"{bw_px:.2}\" height=\"{hh:.2}\" {paint}/>\n",
                             cx + off_px - bw_px / 2.0
                         ));
                     }
@@ -1642,12 +1642,13 @@ fill=\"{col}\" fill-opacity=\"0.75\" stroke=\"{col}\" stroke-width=\"1\"/>\n",
                 // Screen y grows downward unless the axis is reversed.
                 let off_px = -off / yspan * ah * if fig.yrev { -1.0 } else { 1.0 };
                 let base0 = sx(0.0);
+                let paint = bar_paint(s, &col);
                 for i in 0..n {
                     if let Some((val, pos)) = pt(i) {
                         let base = s.bar.base.get(i).map(|&b| sx(b)).filter(|b| b.is_finite()).unwrap_or(base0).clamp(ax, ax + aw);
                         let (xl, w) = if val <= base { (val, base - val) } else { (base, val - base) };
                         o.push_str(&format!(
-                            "<rect x=\"{xl:.2}\" y=\"{:.2}\" width=\"{w:.2}\" height=\"{bh_px:.2}\" fill=\"{col}\" fill-opacity=\"0.75\" stroke=\"{col}\" stroke-width=\"1\"/>\n",
+                            "<rect x=\"{xl:.2}\" y=\"{:.2}\" width=\"{w:.2}\" height=\"{bh_px:.2}\" {paint}/>\n",
                             pos + off_px - bh_px / 2.0
                         ));
                     }
@@ -2165,8 +2166,9 @@ fill=\"#ffffff\" fill-opacity=\"0.9\" stroke=\"#cccccc\"/>\n"
                 // with the patch's own face and edge.
                 let fill = if s.face.no_face { "none".to_string() } else { col.clone() };
                 let edge = if s.face.no_edge { "none".to_string() } else { s.face.edge.unwrap_or(Rgb(0, 0, 0)).hex() };
+                let alpha = s.face.alpha.filter(|a| a.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0);
                 o.push_str(&format!(
-                    "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"26\" height=\"10\" fill=\"{fill}\" stroke=\"{edge}\" stroke-width=\"0.8\"/>\n",
+                    "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"26\" height=\"10\" fill=\"{fill}\" fill-opacity=\"{alpha:.2}\" stroke=\"{edge}\" stroke-width=\"0.8\"/>\n",
                     lx + 8.0,
                     y - 5.0
                 ));
@@ -2199,6 +2201,16 @@ fn bar_slot(pos: &[f64]) -> f64 {
     } else {
         1.0
     }
+}
+
+/// SVG fill and stroke for a bar: MATLAB's opaque face in the series colour
+/// with a black edge, unless `FaceColor`/`EdgeColor`/`FaceAlpha` (or
+/// `histogram`'s translucent face and dark-grey edge) say otherwise.
+fn bar_paint(s: &Series, col: &str) -> String {
+    let fill = if s.face.no_face { "none" } else { col };
+    let alpha = s.face.alpha.filter(|a| a.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0);
+    let edge = if s.face.no_edge { "none".to_string() } else { s.face.edge.unwrap_or(Rgb(0, 0, 0)).hex() };
+    format!("fill=\"{fill}\" fill-opacity=\"{alpha:.2}\" stroke=\"{edge}\" stroke-width=\"0.8\"")
 }
 
 /// Width of one bar and its offset from the group centre, in data units.

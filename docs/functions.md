@@ -253,7 +253,7 @@ files or depend on the host platform use a descriptive output.
 | **`sortrows`** <code>sortrows(A[,cols])</code> | Sort matrix rows. | <code>r = sortrows([2 1;1 3]);</code> | <code>[1 3;2 1]</code> |
 | **`unique`** <code>unique(A)</code> | Unique values. | <code>r = unique([1 2 2 3]);</code> | <code>[1 2 3]</code> |
 | **`find`** <code>find(A)</code> | Indices of nonzero elements. | <code>r = find([0 1 0 1]);</code> | <code>[2;4]</code> |
-| **`hist`** <code>hist(x[,n&#124;edges])</code> | Histogram counts and centers. | <code>[n,c] = hist([1 2 2 3],2); r = n;</code> | <code>[3 1]</code> |
+| **`hist`** <code>hist(x[,n&#124;edges])</code> | Histogram counts and centers (per column for a matrix); with no output, draws the bars. | <code>[n,c] = hist([1 2 2 3],2); r = n;</code> | <code>[3 1]</code> |
 | **`histc`** <code>histc(x,edges)</code> | Histogram counts with explicit edges. | <code>r = histc([1 2 3],[1 2 3]);</code> | <code>[1 1 1]</code> |
 
 ## sets
@@ -1128,8 +1128,8 @@ files or depend on the host platform use a descriptive output.
 | **`plot`** <code>plot(x,y[,spec])</code> | Line plot. | <code>clf; plot(1:3); r = gcf;</code> | <code>[1]</code> |
 | **`scatter`** <code>scatter(x,y[,spec])</code> | Scatter plot. | <code>clf; scatter(1:3,[3 1 2]); r = gcf;</code> | <code>[1]</code> |
 | **`stem`** <code>stem(x,y)</code> | Stem plot. | <code>clf; stem(1:3,[3 1 2]); r = gcf;</code> | <code>[1]</code> |
-| **`bar`** <code>bar(y) &#124; bar(x,y)</code> | Vertical bar chart. | <code>clf; bar([3 1 2]); r = gcf;</code> | <code>[1]</code> |
-| **`histogram`** <code>histogram(x[,n])</code> | Histogram plot. | <code>clf; histogram([1 2 2 3]); r = gcf;</code> | <code>[1]</code> |
+| **`bar`** <code>bar(y) &#124; bar(x,y)</code> | Vertical bar chart; accepts `'FaceColor'`, `'EdgeColor'`, `'FaceAlpha'`, `'BarWidth'` and `'stacked'`. | <code>clf; bar([3 1 2]); r = gcf;</code> | <code>[1]</code> |
+| **`histogram`** <code>histogram(x[,n])</code> | Histogram plot: touching bars with a translucent face. | <code>clf; histogram([1 2 2 3]); r = gcf;</code> | <code>[1]</code> |
 | **`area`** <code>area(x,y)</code> | Filled area plot. | <code>clf; area(1:3,[1 3 2]); r = gcf;</code> | <code>[1]</code> |
 | **`stairs`** <code>stairs(x,y)</code> | Stair-step plot. | <code>clf; stairs(1:3,[1 3 2]); r = gcf;</code> | <code>[1]</code> |
 | **`errorbar`** <code>errorbar(x,y,e)</code> | Line plot with error bars. | <code>clf; errorbar(1:3,[1 2 3],[0.1 0.1 0.1]); r = gcf;</code> | <code>[1]</code> |
