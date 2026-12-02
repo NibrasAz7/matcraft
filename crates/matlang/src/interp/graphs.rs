@@ -364,7 +364,12 @@ fn dijkstra(a: &Matrix, start: usize, directed: bool) -> (Vec<f64>, Vec<usize>) 
 }
 
 impl Session {
-    pub(super) fn plot_graph_object(&mut self, o: &MObject) -> Result<Option<Value>, LangError> {
+    /// `plot(G, Name, Value)`: nodes on a circle (or at 'XData'/'YData'),
+    /// labelled by name or number. Takes 'NodeLabel', 'EdgeLabel' (one per
+    /// edge, in the order of `G.Edges`), 'NodeColor', 'EdgeColor' and
+    /// 'Layout','circle'; line width, marker and font size options are
+    /// accepted and ignored.
+    pub(super) fn plot_graph_object(&mut self, o: &MObject, opts: &[Value]) -> Result<Option<Value>, LangError> {
         let (a, names, directed) = graph_parts(&Value::Object(o.clone()))?;
         let n = a.rows();
         let mut x = Vec::with_capacity(n);
@@ -374,12 +379,108 @@ impl Session {
             x.push(angle.cos());
             y.push(angle.sin());
         }
+        // Edges in the order G.Edges lists them: by source, then target
+        // (each undirected edge once, self-loops included).
+        let nedges =
+            (0..n).flat_map(|i| (0..n).map(move |j| (i, j))).filter(|&(i, j)| (directed || j >= i) && a.get(i, j).unwrap_or(0.0) != 0.0).count();
+        let texts = |v: &Value, who: &str| -> Result<Vec<String>, LangError> {
+            Ok(match v {
+                Value::Cell(c) => c
+                    .items
+                    .iter()
+                    .map(|it| match it {
+                        Value::Str(t) => t.clone(),
+                        other => fmt_value(other, false).to_string().trim().to_string(),
+                    })
+                    .collect(),
+                Value::Str(t) => vec![t.clone()],
+                other => other
+                    .to_matrix()
+                    .map_err(|_| LangError::new(format!("plot: '{who}' takes text or numbers"), 0))?
+                    .data()
+                    .iter()
+                    .map(|&t| matplot::tick_label(t))
+                    .collect(),
+            })
+        };
+        let mut labels = names;
+        let mut edge_labels: Vec<String> = Vec::new();
+        let mut node_colors: Vec<matplot::Rgb> = Vec::new();
+        let mut edge_color: Option<matplot::Rgb> = None;
+        if !opts.len().is_multiple_of(2) {
+            return Err(LangError::new("plot: graph options come in name/value pairs", 0));
+        }
+        for pair in opts.chunks(2) {
+            let key = match &pair[0] {
+                Value::Str(k) => k.to_ascii_lowercase(),
+                _ => return Err(LangError::new("plot: expected an option name", 0)),
+            };
+            let val = &pair[1];
+            match key.as_str() {
+                "nodelabel" => {
+                    let l = texts(val, "NodeLabel")?;
+                    labels = match l.len() {
+                        0 => vec![String::new(); n],
+                        k if k == n => l,
+                        _ => return Err(LangError::new("plot: 'NodeLabel' needs one label per node", 0)),
+                    };
+                }
+                "edgelabel" => {
+                    edge_labels = texts(val, "EdgeLabel")?;
+                    if !edge_labels.is_empty() && edge_labels.len() != nedges {
+                        return Err(LangError::new(format!("plot: 'EdgeLabel' needs one label per edge ({nedges})"), 0));
+                    }
+                }
+                "xdata" | "ydata" => {
+                    let m = val.to_matrix()?;
+                    if m.numel() != n {
+                        return Err(LangError::new(
+                            format!("plot: '{}' needs one value per node", if key == "xdata" { "XData" } else { "YData" }),
+                            0,
+                        ));
+                    }
+                    if key == "xdata" {
+                        x = m.data().to_vec();
+                    } else {
+                        y = m.data().to_vec();
+                    }
+                }
+                "nodecolor" => {
+                    let m = match val {
+                        Value::Str(_) => None,
+                        other => Some(other.to_matrix()?),
+                    };
+                    node_colors = match m {
+                        Some(m) if m.cols() == 3 && m.rows() == n && n > 1 => (0..n)
+                            .map(|r| {
+                                color_value(&Value::Mat(Matrix::row_vector((0..3).map(|c| m.get(r, c).unwrap_or(0.0)).collect())), "plot")
+                                    .map(|c| c.unwrap_or(matplot::Rgb(255, 255, 255)))
+                            })
+                            .collect::<Result<_, _>>()?,
+                        _ => vec![color_value(val, "plot")?.unwrap_or(matplot::Rgb(255, 255, 255)); n],
+                    };
+                }
+                "edgecolor" => edge_color = Some(color_value(val, "plot")?.unwrap_or(matplot::Rgb(255, 255, 255))),
+                "layout" => match val {
+                    Value::Str(t) if t.eq_ignore_ascii_case("circle") => {}
+                    _ => return Err(LangError::new("plot: only the 'circle' graph layout is available", 0)),
+                },
+                "linewidth" | "markersize" | "arrowsize" | "edgealpha" | "nodefontsize" | "edgefontsize" | "marker" | "linestyle"
+                | "arrowposition" => {}
+                other => return Err(LangError::new(format!("plot: unknown graph option '{other}'"), 0)),
+            }
+        }
         if !self.figure_mut().hold {
             self.figure_mut().series.clear();
         }
         // Every node and edge in the first default colour, as MATLAB's
-        // graph plot draws them.
-        self.figure_mut().push_graph(x, y, a.data().to_vec(), names, directed, Vec::new());
+        // graph plot draws them; edge labels follow the node labels.
+        labels.resize(n, String::new());
+        labels.extend(edge_labels);
+        self.figure_mut().push_graph(x, y, a.data().to_vec(), labels, directed, node_colors);
+        if let (Some(c), Some(s)) = (edge_color, self.figure_mut().series.last_mut()) {
+            s.spec.color = Some(c);
+        }
         Ok(Some(Value::Num(self.cur_fig as f64)))
     }
 

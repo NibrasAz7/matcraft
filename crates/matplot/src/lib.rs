@@ -2205,10 +2205,18 @@ preserveAspectRatio=\"none\"{render} href=\"data:image/png;base64,{}\"/>\n",
                 // midway along directed edges, small filled nodes, labels to
                 // the upper right.
                 let edge_color = s.spec.color.unwrap_or(CYCLE[0]).hex();
+                // Edge labels follow the node labels, one per edge in the
+                // order of the graph's edge table (self-loops count).
+                let mut edge_no = 0usize;
                 for i in 0..n {
                     for j in 0..n {
                         let w = s.z.get(j * n + i).copied().unwrap_or(0.0);
-                        if w == 0.0 || i == j || (!directed && j < i) {
+                        if w == 0.0 || (!directed && j < i) {
+                            continue;
+                        }
+                        let label = s.labels.get(n + edge_no);
+                        edge_no += 1;
+                        if i == j {
                             continue;
                         }
                         let (x0, y0) = (sx(s.x.get(i).copied().unwrap_or(0.0)), sy(s.y.get(i).copied().unwrap_or(0.0)));
@@ -2220,6 +2228,14 @@ preserveAspectRatio=\"none\"{render} href=\"data:image/png;base64,{}\"/>\n",
                             "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{edge_color}\" stroke-opacity=\"0.5\" stroke-width=\"1\"/>\n",
                             x0, y0, x1, y1
                         ));
+                        if let Some(l) = label.filter(|l| !l.is_empty()) {
+                            o.push_str(&format!(
+                                "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"9\" fill=\"#262626\" text-anchor=\"middle\">{}</text>\n",
+                                (x0 + x1) / 2.0,
+                                (y0 + y1) / 2.0 - 3.0,
+                                esc(l)
+                            ));
+                        }
                         if directed {
                             let dx = x1 - x0;
                             let dy = y1 - y0;
@@ -2244,7 +2260,7 @@ preserveAspectRatio=\"none\"{render} href=\"data:image/png;base64,{}\"/>\n",
                     }
                     let color = s.colors.get(i).copied().or(s.spec.color).unwrap_or(CYCLE[0]).hex();
                     o.push_str(&format!("<circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"3\" fill=\"{}\"/>\n", p.0, p.1, color));
-                    if let Some(label) = s.labels.get(i) {
+                    if let Some(label) = s.labels.get(i).filter(|l| !l.is_empty()) {
                         o.push_str(&format!(
                             "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"10\" fill=\"#262626\">{}</text>\n",
                             p.0 + 4.0,

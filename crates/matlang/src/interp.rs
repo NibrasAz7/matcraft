@@ -8968,7 +8968,7 @@ impl Session {
                 let v = self.eval_args(args)?;
                 if let Some(Value::Object(o)) = v.first() {
                     if o.class_name == "graph" || o.class_name == "digraph" {
-                        return self.plot_graph_object(o);
+                        return self.plot_graph_object(o, &v[1..]);
                     }
                 }
                 self.scatter_value(v, name == "scatter3")
@@ -11425,7 +11425,7 @@ impl Session {
     fn add_series_vals(&mut self, kind: matplot::SeriesKind, v: Vec<Value>) -> Result<Option<Value>, LangError> {
         if let Some(Value::Object(o)) = v.first() {
             if o.class_name == "graph" || o.class_name == "digraph" {
-                return self.plot_graph_object(o);
+                return self.plot_graph_object(o, &v[1..]);
             }
         }
         if !self.figure_mut().hold {
@@ -21290,6 +21290,103 @@ fn fmt_cell_item(v: &Value, long: bool) -> String {
     }
 }
 
+/// A number as a table shows it: integers whole, others with up to five
+/// significant digits.
+fn table_num(v: f64) -> String {
+    if v.is_nan() {
+        return "NaN".into();
+    }
+    if v.is_infinite() {
+        return if v > 0.0 { "Inf".into() } else { "-Inf".into() };
+    }
+    if v == v.trunc() && v.abs() < 1e15 {
+        return format!("{}", v as i64);
+    }
+    let mag = v.abs().log10().floor();
+    if !(-4.0..5.0).contains(&mag) {
+        return format!("{v:.4e}");
+    }
+    let decimals = (4.0 - mag).max(0.0) as usize;
+    let t = format!("{v:.decimals$}");
+    if t.contains('.') {
+        t.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        t
+    }
+}
+
+/// MATLAB's table display: the size, then the variable names centred over
+/// underlines, then one line per row (text in a cell as `{'abc'}`).
+fn fmt_table(f: &mut fmt::Formatter<'_>, o: &MObject) -> fmt::Result {
+    let names = table_var_names(o);
+    let props = o.props_map();
+    let cols: Vec<(String, Vec<String>, bool)> = names
+        .iter()
+        .map(|name| {
+            let val = props.field_at(0, name).cloned().unwrap_or(Value::Mat(Matrix::zeros(0, 0)));
+            let (cells, text): (Vec<String>, bool) = match &val {
+                Value::Num(x) => (vec![table_num(*x)], false),
+                Value::Mat(m) => (
+                    (0..m.rows())
+                        .map(|r| (0..m.cols()).map(|c| table_num(m.get(r, c).unwrap_or(f64::NAN))).collect::<Vec<_>>().join("    "))
+                        .collect(),
+                    false,
+                ),
+                Value::Cell(c) => (
+                    c.items
+                        .iter()
+                        .map(|it| match it {
+                            Value::Str(t) => format!("{{'{t}'}}"),
+                            Value::Num(x) => format!("{{[{}]}}", table_num(*x)),
+                            other => format!("{{{}}}", fmt_cell_item(other, false)),
+                        })
+                        .collect(),
+                    true,
+                ),
+                Value::Str(t) => (vec![t.clone()], true),
+                other => (vec![fmt_cell_item(other, false).to_string()], true),
+            };
+            (name.clone(), cells, text)
+        })
+        .collect();
+    let height = cols.first().map(|c| c.1.len()).unwrap_or(0);
+    writeln!(f, "  {}x{} table", height, cols.len())?;
+    if cols.is_empty() {
+        return Ok(());
+    }
+    writeln!(f)?;
+    let widths: Vec<usize> =
+        cols.iter().map(|(n, cells, _)| cells.iter().map(|c| c.chars().count()).chain([n.chars().count()]).max().unwrap_or(0)).collect();
+    let centre = |t: &str, w: usize| {
+        let pad = w.saturating_sub(t.chars().count());
+        format!("{}{}{}", " ".repeat(pad / 2), t, " ".repeat(pad - pad / 2))
+    };
+    let line = |parts: Vec<String>| format!("    {}", parts.join("    ")).trim_end().to_string();
+    writeln!(f, "{}", line(cols.iter().zip(&widths).map(|((n, _, _), &w)| centre(n, w)).collect()))?;
+    writeln!(f, "{}", line(cols.iter().zip(&widths).map(|((n, _, _), &w)| centre(&"_".repeat(n.chars().count()), w)).collect()))?;
+    writeln!(f)?;
+    const MAX_ROWS: usize = 200;
+    for r in 0..height.min(MAX_ROWS) {
+        let parts = cols
+            .iter()
+            .zip(&widths)
+            .map(|((_, cells, text), &w)| {
+                let c = cells.get(r).map(String::as_str).unwrap_or("");
+                if *text {
+                    format!("{c:<w$}")
+                } else {
+                    format!("{c:>w$}")
+                }
+            })
+            .collect();
+        writeln!(f, "{}", line(parts))?;
+    }
+    if height > MAX_ROWS {
+        writeln!(f, "    ... {} more rows", height - MAX_ROWS)?;
+    }
+    Ok(())
+}
+
 pub fn fmt_value(v: &Value, long: bool) -> impl fmt::Display + '_ {
     struct F<'a>(&'a Value, bool);
     impl fmt::Display for F<'_> {
@@ -21325,6 +21422,7 @@ pub fn fmt_value(v: &Value, long: bool) -> impl fmt::Display + '_ {
                     }
                     Ok(())
                 }
+                Value::Object(o) if o.class_name == "table" => fmt_table(f, o),
                 Value::Object(o) => {
                     // `Foo` object with properties: — class tag + field list.
                     let props = o.props_map();
@@ -21855,6 +21953,53 @@ mod tests {
         let look = matplot::SurfaceLook::of(&s.figures()[3].series[0], matplot::Shading::Faceted);
         let (face, edge) = look.colors(matplot::Rgb(10, 20, 30), 1.0);
         assert_eq!((face, edge), (Some(matplot::Rgb(255, 255, 255)), Some(matplot::Rgb(10, 20, 30))));
+    }
+
+    #[test]
+    fn tables_display_their_rows() {
+        let mut s = Session::new();
+        let out = s.run("T = table([1;2], [3.5;4], {'red';'green'}, 'VariableNames', {'a','bvalue','colour'})").unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(lines.contains(&"  2x3 table"), "{out}");
+        assert!(lines.contains(&"    a    bvalue     colour"), "{out}");
+        assert!(lines.contains(&"    _    ______     ______"), "{out}");
+        assert!(lines.contains(&"    1       3.5    {'red'}"), "{out}");
+        assert!(lines.contains(&"    2         4    {'green'}"), "{out}");
+        // A two-column variable shows both values on its row.
+        let out = s.run("G = digraph([1 2], [2 3], [5 7]); E = G.Edges").unwrap();
+        assert!(out.lines().any(|l| l.trim_start().starts_with("1    2") && l.trim_end().ends_with('5')), "{out}");
+    }
+
+    #[test]
+    fn graph_plots_take_labels_positions_and_colours() {
+        let mut s = Session::new();
+        // Edge labels go in G.Edges order: (1,2) (1,3) (1,4) (2,3) (3,4).
+        s.run("H = graph([1 2 3 4 1], [2 3 4 1 3]); plot(H, 'XData', [0 1 1 0], 'YData', [0 0 1 1], 'EdgeLabel', {'a','b','c','d','e'}, 'NodeColor', 'r', 'EdgeColor', [0 0 0], 'LineWidth', 2);").unwrap();
+        let f = &s.figures()[0];
+        let g = &f.series[0];
+        assert_eq!((g.x.clone(), g.y.clone()), (vec![0.0, 1.0, 1.0, 0.0], vec![0.0, 0.0, 1.0, 1.0]));
+        assert_eq!(g.colors, vec![matplot::Rgb(255, 0, 0); 4]);
+        assert_eq!(g.spec.color, Some(matplot::Rgb(0, 0, 0)));
+        let svg = matplot::to_svg(f);
+        // Label 'c' sits on the edge from node 1 (0,0) to node 4 (0,1): at
+        // the left edge, halfway up.
+        let at = |label: &str| {
+            let k = svg.find(&format!(">{label}</text>")).unwrap();
+            let open = svg[..k].rfind("<text").unwrap();
+            let x: f64 = svg[open..k].split("x=\"").nth(1).unwrap().split('"').next().unwrap().parse().unwrap();
+            let y: f64 = svg[open..k].split("y=\"").nth(1).unwrap().split('"').next().unwrap().parse().unwrap();
+            (x, y)
+        };
+        let (c, a, e) = (at("c"), at("a"), at("e"));
+        assert!(c.0 < a.0 && (a.0 - e.0).abs() < 1e-6 && a.1 > c.1 && c.1 > e.1, "{c:?} {a:?} {e:?}");
+        // Numeric edge labels and no node labels.
+        s.run("figure; D = digraph([1 2], [2 3], [5 7]); plot(D, 'EdgeLabel', D.Edges.Weight, 'NodeLabel', {});").unwrap();
+        let svg = matplot::to_svg(&s.figures()[1]);
+        assert!(svg.contains(">5</text>") && svg.contains(">7</text>"));
+        assert!(!svg.contains("font-size=\"10\" fill=\"#262626\">1</text>"), "node labels are off");
+        assert!(s.run("plot(D, 'EdgeLabel', {'x'})").is_err());
+        assert!(s.run("plot(D, 'Layout', 'force')").is_err());
+        assert!(s.run("plot(D, 'Wobble', 1)").is_err());
     }
 
     #[test]
