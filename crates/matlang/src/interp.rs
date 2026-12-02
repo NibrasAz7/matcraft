@@ -9560,6 +9560,74 @@ impl Session {
                 }
                 Ok(Some(Value::Num(self.cur_fig as f64)))
             }
+            "waterfall" => {
+                // waterfall(Z) | waterfall(X, Y, Z[, C]): each row of Z as a
+                // curve along x with a white curtain down to the lowest
+                // value; curves coloured by height (or C), hidden behind
+                // the curtains in front.
+                let v = self.eval_args(args)?;
+                let (xm, ym, zm, cm) = match v.len() {
+                    1 => (None, None, v[0].to_matrix()?, None),
+                    2 => (None, None, v[0].to_matrix()?, Some(v[1].to_matrix()?)),
+                    3 => (Some(v[0].to_matrix()?), Some(v[1].to_matrix()?), v[2].to_matrix()?, None),
+                    4 => (Some(v[0].to_matrix()?), Some(v[1].to_matrix()?), v[2].to_matrix()?, Some(v[3].to_matrix()?)),
+                    _ => return Err(LangError::new("waterfall needs (Z), (Z, C), (X, Y, Z) or (X, Y, Z, C)", 0)),
+                };
+                let (rows, cols) = zm.shape();
+                if rows < 1 || cols < 2 {
+                    return Err(LangError::new("waterfall needs at least two columns", 0));
+                }
+                check_elems(rows.saturating_mul(cols).saturating_mul(4))?;
+                if cm.as_ref().is_some_and(|c| c.numel() != zm.numel()) {
+                    return Err(LangError::new("waterfall: C must be the same size as Z", 0));
+                }
+                let coord = |m: &Option<Matrix>, r: usize, c: usize, along_cols: bool| -> Result<f64, LangError> {
+                    Ok(match m {
+                        None => (if along_cols { c } else { r } + 1) as f64,
+                        Some(m) if m.numel() == rows * cols => m.get(r, c).unwrap_or(f64::NAN),
+                        Some(m) if along_cols && m.numel() == cols => m.data()[c],
+                        Some(m) if !along_cols && m.numel() == rows => m.data()[r],
+                        Some(_) => return Err(LangError::new("waterfall: X and Y must be vectors matching Z or matrices its size", 0)),
+                    })
+                };
+                let zmin = zm.data().iter().copied().filter(|a| a.is_finite()).fold(f64::INFINITY, f64::min);
+                let zmin = if zmin.is_finite() { zmin } else { 0.0 };
+                let (mut px, mut py, mut pz, mut pc) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                let (mut tris, mut mask) = (Vec::new(), Vec::new());
+                for r in 0..rows {
+                    let base = px.len();
+                    // Bottom then top vertex of each column.
+                    for c in 0..cols {
+                        let (x, y, z) = (coord(&xm, r, c, true)?, coord(&ym, r, c, false)?, zm.get(r, c).unwrap_or(f64::NAN));
+                        let col = cm.as_ref().map(|m| m.get(r, c).unwrap_or(f64::NAN)).unwrap_or(z);
+                        px.extend([x, x]);
+                        py.extend([y, y]);
+                        pz.extend([zmin, z]);
+                        pc.extend([col, col]);
+                    }
+                    for c in 0..cols - 1 {
+                        let (b0, t0, b1, t1) = (base + 2 * c, base + 2 * c + 1, base + 2 * c + 2, base + 2 * c + 3);
+                        // Outline: the top curve, the bottom, and the
+                        // curtain's two ends.
+                        tris.push([b0, t0, t1]);
+                        mask.push(2 | if c == 0 { 1 } else { 0 });
+                        tris.push([b0, t1, b1]);
+                        mask.push(4 | if c + 2 == cols { 2 } else { 0 });
+                    }
+                }
+                if !self.figure_mut().hold {
+                    self.figure_mut().reset_axes();
+                }
+                let fig = self.figure_mut();
+                fig.push_trimesh(SeriesKind::TriMesh, px, py, pz, tris, matplot::LineSpec::new());
+                if let Some(srf) = fig.series.last_mut() {
+                    srf.tri_edges = mask;
+                    srf.cdata = pc;
+                    // Curtains paint back to front by their base.
+                    srf.levels = vec![zmin];
+                }
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
             "fill3" => {
                 // fill3(X, Y, Z, C, ...): filled 3-D polygons, one per
                 // column of X, Y and Z.
@@ -19712,6 +19780,7 @@ const QUIET_AS_STATEMENT: &[&str] = &[
     "trisurf",
     "trimesh",
     "fill3",
+    "waterfall",
 ];
 
 pub const BUILTIN_NAMES: &[&str] = &[
@@ -20366,6 +20435,7 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "trimesh",
     "isosurface",
     "fill3",
+    "waterfall",
     "yyaxis",
     "pareto",
     "swarmchart",
@@ -22487,6 +22557,13 @@ mod tests {
         let ts = &s.figures()[4].series[0];
         assert_eq!((ts.tris.clone(), ts.cdata.clone()), (vec![[0, 1, 2], [1, 3, 2]], vec![5.0, 6.0, 7.0, 8.0]));
         assert!(s.run("trimesh([1 2 9], [0 1 0], [0 0 1], [0 0 0])").is_err());
+        // waterfall: one curtain per row, two triangles per column step,
+        // edged along the top curve, the bottom and the two ends only.
+        s.run("figure; waterfall([1 2 3; 2 4 1]);").unwrap();
+        let w = &s.figures()[5].series[0];
+        assert_eq!((w.kind, w.tris.len()), (matplot::SeriesKind::TriMesh, 8));
+        assert_eq!(w.tri_edges.iter().map(|m| m.count_ones()).sum::<u32>(), 2 * (2 + 2 + 2));
+        assert_eq!((w.z.iter().cloned().fold(f64::INFINITY, f64::min), w.levels.clone()), (1.0, vec![1.0]));
     }
 
     #[test]

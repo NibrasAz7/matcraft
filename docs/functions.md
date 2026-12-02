@@ -57,7 +57,7 @@ files or depend on the host platform use a descriptive output.
 - [image io](#image-io) — 4 functions
 - [workspace/env](#workspace-env) — 38 functions
 - [files/path](#files-path) — 21 functions
-- [plotting](#plotting) — 136 functions
+- [plotting](#plotting) — 137 functions
 
 ## construction
 
@@ -1147,6 +1147,7 @@ files or depend on the host platform use a descriptive output.
 | **`trimesh`** <code>trimesh(T,x,y,z[,c])</code> | Triangle edges over white faces, like mesh. | <code>clf; trimesh([1 2 3],[0 1 0],[0 0 1],[0 1 2]); r = gcf;</code> | <code>[1]</code> |
 | **`isosurface`** <code>isosurface(V,iso) &#124; isosurface(X,Y,Z,V,iso) &#124; fv = isosurface(...) &#124; [f,v] = isosurface(...)</code> | Surface where the volume equals iso (the mean of V when omitted): drawn lit with no output, else faces and vertices for `patch` (its triangles differ from MATLAB's). | <code>[x,y,z] = meshgrid(-1:0.5:1); fv = isosurface(x,y,z,x.^2+y.^2+z.^2,0.5); r = size(fv.vertices,2);</code> | <code>[3]</code> |
 | **`fill3`** <code>fill3(X,Y,Z,C,...)</code> | Filled 3-D polygons, one per column, outlined in black. | <code>clf; fill3([0 1 0],[0 0 1],[0 0 0],'r'); r = gcf;</code> | <code>[1]</code> |
+| **`waterfall`** <code>waterfall(Z) &#124; waterfall(X,Y,Z[,C])</code> | Each row of Z as a curve along x over a white curtain down to the lowest value, curves coloured by height (or C); curtains hide the curves behind them. | <code>clf; waterfall(peaks(10)); r = gcf;</code> | <code>[1]</code> |
 | **`polarplot`** <code>polarplot(theta,rho[,spec]) &#124; polarplot(rho)</code> | Plot on polar axes (angles in radians): rings on round radii, spokes every 30 degrees. | <code>clf; polarplot([0 pi/2 pi],[1 2 1]); r = xlim;</code> | <code>[-2.4 2.4]</code> |
 | **`compass`** <code>compass(u,v) &#124; compass(z)</code> | Arrows from the origin on polar axes. | <code>clf; compass([1 0],[0 2]); r = ylim;</code> | <code>[-2.4 2.4]</code> |
 | **`feather`** <code>feather(u,v) &#124; feather(z)</code> | Arrows from equally spaced points along the x axis. | <code>clf; feather([1 -1],[1 1]); r = gcf;</code> | <code>[1]</code> |

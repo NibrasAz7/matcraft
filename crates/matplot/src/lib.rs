@@ -39,7 +39,9 @@ pub struct Series {
     pub z: Vec<f64>,
     /// Grid `(rows, cols)` for `imagesc`/`contour`/`surf`/`mesh`; `(0,0)` otherwise.
     pub zshape: (usize, usize),
-    /// Explicit `contour` levels; empty = auto levels.
+    /// Explicit `contour` levels; empty = auto levels. Triangle meshes:
+    /// `[z]` sorts their triangles for painting as if all at height `z`
+    /// (`waterfall`'s vertical curtains, ordered by their base).
     pub levels: Vec<f64>,
     /// `pie` slice labels.
     pub labels: Vec<String>,
@@ -3178,7 +3180,8 @@ fn draw_axes3d(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64,
                         for (k, t) in s.tris.iter().enumerate() {
                             let vs = t.map(|i| tri_vtx(s, i));
                             if vs.iter().all(Option::is_some) {
-                                let depth: f64 = vs.iter().flatten().map(|v| prj(v.0, v.1, v.2).2).sum::<f64>() / 3.0;
+                                let at = |v: &(f64, f64, f64)| s.levels.first().copied().unwrap_or(v.2);
+                                let depth: f64 = vs.iter().flatten().map(|v| prj(v.0, v.1, at(v)).2).sum::<f64>() / 3.0;
                                 quads.push((depth, si, k, usize::MAX));
                             }
                         }

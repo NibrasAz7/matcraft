@@ -175,7 +175,11 @@ pub fn build_geom(fig: &Figure) -> Geom {
                         continue;
                     };
                     let pts = corners.map(n3);
-                    let key = [0, 1, 2].map(|ax| pts.iter().map(|p| [p.0, p.1, p.2][ax]).sum::<f64>() / 3.0);
+                    let mut key = [0, 1, 2].map(|ax| pts.iter().map(|p| [p.0, p.1, p.2][ax]).sum::<f64>() / 3.0);
+                    // A sort height (waterfall curtains sort by their base).
+                    if let Some(&zs) = s.levels.first() {
+                        key[2] = n3((0.0, 0.0, zs)).2;
+                    }
                     let corner_col = |k: usize| match s.cval(t[k]).filter(|v| look.interp && v.is_finite()) {
                         Some(v) => cmap(v).scale(shade),
                         None => face,
@@ -183,9 +187,8 @@ pub fn build_geom(fig: &Figure) -> Geom {
                     let mut tri = |p: [(f64, f64, f64); 3], col: [matplot::Rgb; 3], a: f64| {
                         tris.push(Tri { v: [0, 1, 2].map(|k| vert_a(p[k].0, p[k].1, p[k].2, col[k], a)), c: key });
                     };
-                    if look.alpha < 1.0 || outline.is_some() {
-                        // See-through faces, or polygon pieces whose
-                        // diagonals must not show: edges drawn as lines.
+                    if look.alpha < 1.0 {
+                        // See-through faces: edges drawn as lines.
                         tri(pts, [0, 1, 2].map(corner_col), look.alpha);
                         if let Some(e) = edge {
                             for k in 0..3 {
@@ -194,9 +197,28 @@ pub fn build_geom(fig: &Figure) -> Geom {
                                 }
                             }
                         }
+                    } else if let (Some(e), Some(mask)) = (edge, outline) {
+                        // Polygon pieces: the underlay shows only along the
+                        // outline edges, the face pulled back from just
+                        // those (in barycentric terms), so hidden edges stay
+                        // hidden and diagonals never show.
+                        tri(pts, [e; 3], 1.0);
+                        let d = |k: usize| if mask & (1 << k) != 0 { 0.08 } else { 0.0 };
+                        // Edge k joins vertices k and k+1, opposite vertex k+2.
+                        let opp = [d(1), d(2), d(0)];
+                        let inner = [0, 1, 2].map(|i| {
+                            let lam = [0, 1, 2].map(|j| if j == i { 1.0 - (0..3).filter(|&q| q != i).map(|q| opp[q]).sum::<f64>() } else { opp[j] });
+                            (
+                                lam[0] * pts[0].0 + lam[1] * pts[1].0 + lam[2] * pts[2].0,
+                                lam[0] * pts[0].1 + lam[1] * pts[1].1 + lam[2] * pts[2].1,
+                                lam[0] * pts[0].2 + lam[1] * pts[1].2 + lam[2] * pts[2].2,
+                            )
+                        });
+                        tri(inner, [face; 3], 1.0);
                     } else if let Some(e) = edge {
                         tri(pts, [e; 3], 1.0);
-                        let inset = pts.map(|p| (key[0] + (p.0 - key[0]) * 0.88, key[1] + (p.1 - key[1]) * 0.88, key[2] + (p.2 - key[2]) * 0.88));
+                        let mid = [0, 1, 2].map(|ax| pts.iter().map(|p| [p.0, p.1, p.2][ax]).sum::<f64>() / 3.0);
+                        let inset = pts.map(|p| (mid[0] + (p.0 - mid[0]) * 0.88, mid[1] + (p.1 - mid[1]) * 0.88, mid[2] + (p.2 - mid[2]) * 0.88));
                         tri(inset, [face; 3], 1.0);
                     } else {
                         tri(pts, [0, 1, 2].map(corner_col), 1.0);
@@ -653,7 +675,14 @@ mod tests {
         );
         assert_eq!((build_geom(&f).tris.len(), build_geom(&f).lines.len()), (4, 24));
         f.series[0].tri_edges = vec![3, 6];
-        assert_eq!((build_geom(&f).tris.len(), build_geom(&f).lines.len()), (2, 2 * 4 + 24));
+        let g = build_geom(&f);
+        assert_eq!((g.tris.len(), g.lines.len()), (4, 24));
+        // The face of the first triangle (outline edges 0-1 and 1-2) keeps
+        // its corner on the diagonal 2-0 side: vertex 0 moves only along
+        // that diagonal, not off it.
+        let face = &g.tris[1].v;
+        let (v0, v2) = (face[0].pos, face[2].pos);
+        assert!((v0[0] - v2[0]).abs() > 1e-6 && (v0[0] - v0[1]).abs() < 1e-6 && (v2[0] - v2[1]).abs() < 1e-6, "{v0:?} {v2:?}");
         // 'FaceAlpha': see-through faces, edges as lines.
         let mut f = quad(SeriesKind::Surf);
         f.series[0].face.alpha = Some(0.4);
