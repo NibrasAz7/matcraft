@@ -155,6 +155,9 @@ pub struct MatApp {
     pub raster: Rasterizer,
     /// `ui.screenshot` requests waiting for a presented frame.
     pub pending_shots: Vec<(ControlRequest, Option<String>)>,
+    /// `ui.input` batches, one frame's events each, fed to egui in order by
+    /// `raw_input_hook` — scripted pointer/wheel/modifier input for tests.
+    pub input_queue: std::collections::VecDeque<Vec<egui::Event>>,
     /// Filled by the `Screenshot` viewport-command callback.
     pub shot_slot: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<egui::ColorImage>>>>,
     control_rx: Option<Receiver<ControlRequest>>,
@@ -190,10 +193,6 @@ pub struct MatApp {
     fig_3d: std::collections::HashMap<usize, gpufig::View3d>,
     /// Cached GPU vertex lists per figure, rebuilt with `figs_dirty`.
     fig_gpu: std::collections::HashMap<usize, std::sync::Arc<gpufig::Geom>>,
-    /// Orbit origin (az, el) captured when a 3-D drag begins.
-    fig_3d_from: Option<(f64, f64)>,
-    /// Pan origin captured when a 3-D pan drag begins.
-    fig_3d_pan_from: Option<[f32; 2]>,
     /// eframe is running on the wgpu backend (G26 viewport available).
     has_wgpu: bool,
     /// View-menu toggles for the docked panels.
@@ -253,6 +252,7 @@ impl MatApp {
             session: matcraft_engine::Session::new(),
             raster: Rasterizer::new(),
             pending_shots: Vec::new(),
+            input_queue: std::collections::VecDeque::new(),
             shot_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
             control_rx: opts.control_rx,
             repl: Repl::new(),
@@ -273,8 +273,6 @@ impl MatApp {
             fig_box_from: None,
             fig_3d: std::collections::HashMap::new(),
             fig_gpu: std::collections::HashMap::new(),
-            fig_3d_from: None,
-            fig_3d_pan_from: None,
             has_wgpu: false,
             show_left: true,
             show_right: true,
@@ -870,33 +868,31 @@ impl MatApp {
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         let cur = self.session.lang().figures().get(idx).map(|f| f.view).unwrap_or((-37.5, 30.0));
         let view3d = *self.fig_3d.entry(idx).or_default();
-        if resp.drag_started_by(egui::PointerButton::Primary) || resp.drag_started_by(egui::PointerButton::Secondary) {
-            self.fig_3d_from = Some((cur.0, cur.1));
-            self.fig_3d_pan_from = Some(view3d.pan);
-        }
-        let mut next_view = cur;
+        // `drag_delta` is this frame's pointer motion, so both gestures add
+        // it to the current state; a resting pointer leaves the view still.
+        let d = resp.drag_delta();
         let shift = ui.input(|i| i.modifiers.shift);
-        if resp.dragged_by(egui::PointerButton::Primary) && !shift {
-            let (az0, el0) = self.fig_3d_from.unwrap_or(cur);
-            let d = resp.drag_delta();
-            next_view = (az0 + f64::from(d.x) * 0.5, (el0 - f64::from(d.y) * 0.5).clamp(-90.0, 90.0));
-        }
-        if (resp.dragged_by(egui::PointerButton::Secondary) || (shift && resp.dragged_by(egui::PointerButton::Primary))) && rect.height() > 0.0 {
-            let d = resp.drag_delta();
-            let base = self.fig_3d_pan_from.unwrap_or(view3d.pan);
-            let pan = [base[0] + d.x * 2.0 / rect.width().max(1.0), base[1] - d.y * 2.0 / rect.height().max(1.0)];
-            self.fig_3d.entry(idx).or_default().pan = pan;
-        }
-        if next_view != cur {
+        let orbit = resp.dragged_by(egui::PointerButton::Primary) && !shift;
+        let pan = resp.dragged_by(egui::PointerButton::Secondary) || (shift && resp.dragged_by(egui::PointerButton::Primary));
+        if orbit && d != egui::Vec2::ZERO {
+            // The scene turns with the pointer, like grabbing it: dragging
+            // right lowers the azimuth, dragging down raises the camera.
+            let next = ((cur.0 - f64::from(d.x) * 0.5) % 360.0, (cur.1 + f64::from(d.y) * 0.5).clamp(-90.0, 90.0));
             if let Some(f) = self.session.lang_mut().figures_mut().get_mut(idx) {
-                f.view = next_view;
+                f.view = next;
             }
+        }
+        if pan && d != egui::Vec2::ZERO && rect.width() > 0.0 && rect.height() > 0.0 {
+            let p = &mut self.fig_3d.entry(idx).or_default().pan;
+            p[0] += d.x * 2.0 / rect.width();
+            p[1] -= d.y * 2.0 / rect.height();
         }
         if resp.hovered() {
             let dy = ui.input(|i| i.smooth_scroll_delta.y);
             if dy != 0.0 {
+                // Exponential so a notch out undoes a notch in (~17 % each).
                 let z = self.fig_3d.entry(idx).or_default();
-                z.zoom = (z.zoom * (1.0 + dy * 0.001)).clamp(0.05, 20.0);
+                z.zoom = (z.zoom * (dy * 0.004).exp()).clamp(0.05, 20.0);
             }
         }
         if zoom_k != 0.0 {
@@ -1310,6 +1306,17 @@ fn route_close_through_platform_quit(ctx: &egui::Context) {
 }
 
 impl eframe::App for MatApp {
+    /// Scripted input from `ui.input`: one queued batch per frame, after the
+    /// real events, so a drag sent as press/move/release spans frames.
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Some(batch) = self.input_queue.pop_front() {
+            raw_input.events.extend(batch);
+        }
+        if !self.input_queue.is_empty() {
+            ctx.request_repaint();
+        }
+    }
+
     /// Non-painting work: control requests, screenshot replies, figure
     /// texture refresh. Runs before `ui`, also while the window is hidden.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
@@ -2102,5 +2109,112 @@ mod tests {
         let links = repl::find_links(&app.repl.scrollback);
         assert!(links.iter().any(|l| l.file.ends_with("matcraft_echo_link_test.m") && l.line == 1));
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    /// Headless driver for the 3-D figure viewport: one egui frame per call,
+    /// with the given input events, 1/60 s apart.
+    struct Drive3d {
+        ctx: egui::Context,
+        t: f64,
+    }
+
+    impl Drive3d {
+        fn new(app: &mut MatApp) -> Self {
+            let _ = app.exec_command("eval.line", json!({"code": "surf(peaks(12))"}));
+            Drive3d { ctx: egui::Context::default(), t: 0.0 }
+        }
+
+        fn frame(&mut self, app: &mut MatApp, events: Vec<egui::Event>) {
+            self.t += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                time: Some(self.t),
+                predicted_dt: 1.0 / 60.0,
+                events,
+                ..Default::default()
+            };
+            let mut out = self.ctx.run_ui(input, |ui| app.figure_3d(ui, 0, 0.0, false));
+            // No renderer here: drop the font-atlas upload on purpose.
+            out.textures_delta.clear();
+        }
+
+        fn press(&mut self, app: &mut MatApp, button: egui::PointerButton, pressed: bool, p: egui::Pos2) {
+            self.frame(app, vec![egui::Event::PointerButton { pos: p, button, pressed, modifiers: egui::Modifiers::NONE }]);
+        }
+    }
+
+    fn view_of(app: &MatApp) -> (f64, f64) {
+        app.session.lang().figures().first().map(|f| f.view).unwrap_or_default()
+    }
+
+    #[test]
+    fn orbit_drag_accumulates_and_holds_when_the_pointer_stops() {
+        let mut app = MatApp::with_options(MatAppOptions::default());
+        let mut d = Drive3d::new(&mut app);
+        let start = view_of(&app);
+        let p0 = egui::pos2(400.0, 300.0);
+        d.frame(&mut app, vec![egui::Event::PointerMoved(p0)]);
+        d.press(&mut app, egui::PointerButton::Primary, true, p0);
+        d.frame(&mut app, vec![egui::Event::PointerMoved(egui::pos2(440.0, 280.0))]);
+        let first = view_of(&app);
+        assert_ne!(first, start, "a 40 px drag must rotate the camera");
+        // The pointer rests: the camera must stay where the drag left it
+        // (it used to snap back to the drag start every still frame).
+        d.frame(&mut app, Vec::new());
+        d.frame(&mut app, Vec::new());
+        assert_eq!(view_of(&app), first);
+        // Further motion keeps going the same way.
+        d.frame(&mut app, vec![egui::Event::PointerMoved(egui::pos2(480.0, 260.0))]);
+        let second = view_of(&app);
+        assert!(second.0 < first.0 && first.0 < start.0, "dragging right turns the scene with the pointer: {start:?} {first:?} {second:?}");
+        assert!(second.1 < first.1 && first.1 < start.1, "dragging up lowers the camera: {start:?} {first:?} {second:?}");
+        d.press(&mut app, egui::PointerButton::Primary, false, egui::pos2(480.0, 260.0));
+        d.frame(&mut app, Vec::new());
+        assert_eq!(view_of(&app), second);
+    }
+
+    #[test]
+    fn pan_drag_accumulates_and_holds_when_the_pointer_stops() {
+        let mut app = MatApp::with_options(MatAppOptions::default());
+        let mut d = Drive3d::new(&mut app);
+        let p0 = egui::pos2(400.0, 300.0);
+        d.frame(&mut app, vec![egui::Event::PointerMoved(p0)]);
+        d.press(&mut app, egui::PointerButton::Secondary, true, p0);
+        d.frame(&mut app, vec![egui::Event::PointerMoved(egui::pos2(440.0, 300.0))]);
+        let first = app.fig_3d.get(&0).copied().unwrap_or_default().pan;
+        assert!(first[0] > 0.0, "dragging right moves the scene right: {first:?}");
+        d.frame(&mut app, Vec::new());
+        assert_eq!(app.fig_3d.get(&0).copied().unwrap_or_default().pan, first);
+        d.frame(&mut app, vec![egui::Event::PointerMoved(egui::pos2(480.0, 340.0))]);
+        let second = app.fig_3d.get(&0).copied().unwrap_or_default().pan;
+        assert!(second[0] > first[0] && second[1] < first[1], "{first:?} -> {second:?}");
+        // Orbiting is the primary button's job; a pan leaves the camera alone.
+        assert_eq!(view_of(&app), (-37.5, 30.0));
+    }
+
+    #[test]
+    fn scroll_zooms_the_3d_viewport() {
+        let mut app = MatApp::with_options(MatAppOptions::default());
+        let mut d = Drive3d::new(&mut app);
+        d.frame(&mut app, vec![egui::Event::PointerMoved(egui::pos2(400.0, 300.0))]);
+        let wheel = |dy: f32| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, dy),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        };
+        d.frame(&mut app, vec![wheel(1.0)]);
+        for _ in 0..30 {
+            d.frame(&mut app, Vec::new());
+        }
+        let zin = app.fig_3d.get(&0).copied().unwrap_or_default().zoom;
+        assert!(zin > 1.05, "one wheel notch up zooms in noticeably: {zin}");
+        d.frame(&mut app, vec![wheel(-1.0)]);
+        for _ in 0..30 {
+            d.frame(&mut app, Vec::new());
+        }
+        let zout = app.fig_3d.get(&0).copied().unwrap_or_default().zoom;
+        assert!((zout - 1.0).abs() < 1e-3, "a notch down undoes a notch up: {zout}");
     }
 }

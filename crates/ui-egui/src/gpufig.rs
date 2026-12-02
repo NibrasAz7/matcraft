@@ -253,8 +253,9 @@ fn view_matrix(az: f64, el: f64, v: View3d, aspect: f32) -> [[f32; 4]; 4] {
     let rows = [
         [view_basis(az, el).0[0] * kx, view_basis(az, el).0[1] * kx, 0.0, f64::from(v.pan[0])],
         {
+            // Clip-space +y is up (SVG's is down, hence no sign flip here).
             let s = view_basis(az, el).1;
-            [-s[0] * ky, -s[1] * ky, -s[2] * ky, f64::from(v.pan[1])]
+            [s[0] * ky, s[1] * ky, s[2] * ky, f64::from(v.pan[1])]
         },
         {
             let c = view_basis(az, el).2;
@@ -501,5 +502,27 @@ mod tests {
         // is +x, so +x projects to +u.
         let (px, _, _) = project(0.0, 0.0, (1.0, 0.0, 0.0));
         assert!(px > 0.0);
+    }
+
+    #[test]
+    fn up_is_up_in_clip_space() {
+        // wgpu clip space has +y up (unlike SVG): the top of the box must
+        // land above its bottom, and +x to the right at view(0,0).
+        for (az, el) in [(-37.5, 30.0), (0.0, 0.0), (120.0, 45.0), (-60.0, -20.0)] {
+            let (_, top) = to_ndc(az, el, View3d::default(), 1.0, (0.0, 0.0, 1.0));
+            let (_, bot) = to_ndc(az, el, View3d::default(), 1.0, (0.0, 0.0, -1.0));
+            assert!(top > bot, "view({az},{el}): top {top} must be above bottom {bot}");
+        }
+        let (xr, _) = to_ndc(0.0, 0.0, View3d::default(), 1.0, (1.0, 0.0, 0.0));
+        let (xl, _) = to_ndc(0.0, 0.0, View3d::default(), 1.0, (-1.0, 0.0, 0.0));
+        assert!(xr > xl);
+    }
+
+    #[test]
+    fn pan_moves_the_scene_in_clip_space() {
+        let v = View3d { zoom: 1.0, pan: [0.25, -0.5] };
+        let (x0, y0) = to_ndc(-37.5, 30.0, View3d::default(), 1.0, (0.0, 0.0, 0.0));
+        let (x1, y1) = to_ndc(-37.5, 30.0, v, 1.0, (0.0, 0.0, 0.0));
+        assert!((x1 - x0 - 0.25).abs() < 1e-6 && (y1 - y0 + 0.5).abs() < 1e-6);
     }
 }

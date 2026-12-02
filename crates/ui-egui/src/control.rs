@@ -11,6 +11,12 @@
 //!   `{ok, bytes, path?, pngBase64}`.
 //! - `ui.screenshot` `{path?}` — PNG of the window once the next frame is
 //!   presented; the request is deferred until the `Screenshot` event lands.
+//! - `ui.input` `{events: [...]}` — queue one frame of scripted input
+//!   (`{type:"move",x,y}`, `{type:"button",button:"primary"|"secondary"|
+//!   "middle",pressed,x,y}`, `{type:"wheel",dx?,dy,unit?:"line"|"point"}`,
+//!   `{type:"modifiers",shift?,ctrl?,alt?}`; positions in points). Each
+//!   request is one frame, so send press, moves and release separately to
+//!   drag. `{ok, queued}`.
 //! - `ping` — `{ok, pong}`.
 //!
 //! Replies are JSON objects carrying `ok` (+ payload) or `error`; the
@@ -109,6 +115,18 @@ pub fn handle(app: &mut MatApp, ctx: &egui::Context, req: ControlRequest) {
             req.reply(json!({"ok": true, "commands": cmds}));
         }
         "ping" => req.reply(json!({"ok": true, "pong": true})),
+        "ui.input" => {
+            let list = params.get("events").and_then(Json::as_array).cloned().unwrap_or_default();
+            match list.iter().map(parse_event).collect::<Result<Vec<_>, _>>() {
+                Ok(batch) => {
+                    let n = batch.len();
+                    app.input_queue.push_back(batch);
+                    ctx.request_repaint();
+                    req.reply(json!({"ok": true, "queued": n}));
+                }
+                Err(e) => req.reply(json!({"ok": false, "error": e})),
+            }
+        }
         "ui.state" => {
             let lang = app.session.lang();
             let vars: Vec<Json> =
@@ -168,6 +186,50 @@ pub fn handle(app: &mut MatApp, ctx: &egui::Context, req: ControlRequest) {
     }
 }
 
+/// One `ui.input` event object → an egui event.
+fn parse_event(v: &Json) -> Result<egui::Event, String> {
+    let num = |k: &str| v.get(k).and_then(Json::as_f64).map(|x| x as f32);
+    let pos = || match (num("x"), num("y")) {
+        (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Ok(egui::pos2(x, y)),
+        _ => Err(format!("ui.input: event needs finite numeric x and y: {v}")),
+    };
+    let flag = |k: &str| v.get(k).and_then(Json::as_bool).unwrap_or(false);
+    match v.get("type").and_then(Json::as_str).unwrap_or("") {
+        "move" => Ok(egui::Event::PointerMoved(pos()?)),
+        "button" => {
+            let button = match v.get("button").and_then(Json::as_str).unwrap_or("primary") {
+                "primary" | "left" => egui::PointerButton::Primary,
+                "secondary" | "right" => egui::PointerButton::Secondary,
+                "middle" => egui::PointerButton::Middle,
+                b => return Err(format!("ui.input: unknown button `{b}`")),
+            };
+            Ok(egui::Event::PointerButton { pos: pos()?, button, pressed: flag("pressed"), modifiers: egui::Modifiers::NONE })
+        }
+        "wheel" => {
+            let unit = match v.get("unit").and_then(Json::as_str).unwrap_or("line") {
+                "line" => egui::MouseWheelUnit::Line,
+                "point" => egui::MouseWheelUnit::Point,
+                u => return Err(format!("ui.input: unknown wheel unit `{u}`")),
+            };
+            let delta = egui::vec2(num("dx").unwrap_or(0.0), num("dy").unwrap_or(0.0));
+            if !delta.is_finite() {
+                return Err("ui.input: wheel delta must be finite".into());
+            }
+            Ok(egui::Event::MouseWheel {
+                unit,
+                delta,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            })
+        }
+        "modifiers" => {
+            Ok(egui::Event::ModifiersChanged(egui::Modifiers { shift: flag("shift"), ctrl: flag("ctrl"), alt: flag("alt"), ..egui::Modifiers::NONE }))
+        }
+        t => Err(format!("ui.input: unknown event type `{t}`")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,6 +254,33 @@ mod tests {
         let bad = dispatch(&mut a, "ui.frobnicate", json!({}));
         assert_eq!(bad["ok"], json!(false));
         assert!(bad["error"].as_str().unwrap_or_default().contains("unknown method"));
+    }
+
+    #[test]
+    fn ui_input_queues_one_batch_per_request() {
+        let mut a = app();
+        let r = dispatch(
+            &mut a,
+            "ui.input",
+            json!({"events": [
+                {"type": "move", "x": 10, "y": 20},
+                {"type": "button", "button": "right", "pressed": true, "x": 10, "y": 20},
+                {"type": "wheel", "dy": -2},
+                {"type": "modifiers", "shift": true}
+            ]}),
+        );
+        assert_eq!(r, json!({"ok": true, "queued": 4}));
+        let _ = dispatch(&mut a, "ui.input", json!({"events": []}));
+        assert_eq!(a.input_queue.len(), 2);
+        let first = a.input_queue.front().cloned().unwrap_or_default();
+        assert!(matches!(first.get(1), Some(egui::Event::PointerButton { button: egui::PointerButton::Secondary, pressed: true, .. })));
+        assert!(matches!(first.get(3), Some(egui::Event::ModifiersChanged(m)) if m.shift));
+        // Bad events reject the whole batch and queue nothing.
+        for bad in [json!({"type": "move", "x": 1}), json!({"type": "teleport"}), json!({"type": "button", "button": "fourth", "x": 0, "y": 0})] {
+            let r = dispatch(&mut a, "ui.input", json!({"events": [bad]}));
+            assert_eq!(r["ok"], json!(false), "{r}");
+        }
+        assert_eq!(a.input_queue.len(), 2);
     }
 
     #[test]
