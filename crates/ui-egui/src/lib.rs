@@ -956,7 +956,10 @@ impl MatApp {
 
         // The axes rectangle in display space: SVG-space rect scaled by the
         // fit factor.
-        let (ax, ay, aw, ah) = matplot::axes_rect();
+        let (ax, ay, aw, ah) = match self.session.lang().figures().get(idx) {
+            Some(f) => matplot::axes_rect(f),
+            None => matplot::axes_rect(&matplot::Figure::new()),
+        };
         let s = img.width() / sw;
         let axr = egui::Rect::from_min_size(img.min + egui::vec2(ax as f32 * s, ay as f32 * s), egui::vec2(aw as f32 * s, ah as f32 * s));
         if axr.width() < 4.0 || axr.height() < 4.0 {

@@ -995,9 +995,26 @@ pub fn svg_size() -> (f64, f64) {
 }
 
 /// The axes rectangle (x, y, w, h) in SVG pixels for the single-axes
-/// layout — interactive viewers map screen positions through it.
-pub fn axes_rect() -> (f64, f64, f64, f64) {
-    axes()
+/// layout of `fig` — interactive viewers map screen positions through it.
+/// A colorbar narrows it, exactly as `to_svg` draws it.
+pub fn axes_rect(fig: &Figure) -> (f64, f64, f64, f64) {
+    let (ax, ay, aw, ah) = axes();
+    (ax, ay, aw - colorbar_room(fig), ah)
+}
+
+/// Whether `colorbar` is on and something is colour-mapped (true-colour
+/// rasters have a grid but no mapped data).
+fn has_colorbar(fig: &Figure) -> bool {
+    fig.colorbar && fig.series.iter().any(|s| s.zshape != (0, 0) && s.kind != SeriesKind::ImageRgb)
+}
+
+/// Width the colorbar strip, its gap and its tick labels take from the axes.
+fn colorbar_room(fig: &Figure) -> f64 {
+    if has_colorbar(fig) {
+        62.0
+    } else {
+        0.0
+    }
 }
 
 /// Whether the figure is a single 2-D axes that supports x/y view
@@ -1268,6 +1285,8 @@ fn tile_rect(cw: f64, ch: f64, rect: (usize, usize, usize, usize)) -> (f64, f64,
 /// Draw one axes (ticks, frame, series, labels, legend) into `o` at the given
 /// pixel rect. `clip_id` must be unique per axes in the document.
 fn draw_axes(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64, clip_id: &str) {
+    // A colorbar takes its strip and labels out of the axes width.
+    let aw = aw - colorbar_room(fig);
     // Specialised paths: all-pie axes draw a centred chart; any 3-D series
     // switches to the projected-axes renderer.
     if !fig.series.is_empty() && fig.series.iter().all(|s| s.kind == SeriesKind::Pie) {
@@ -2125,30 +2144,39 @@ pub fn contour_fill_polys(s: &Series, levels: &[f64]) -> Vec<(Vec<(f64, f64)>, f
     out
 }
 
-/// The `colorbar` strip — a vertical colormap gradient with min/max labels,
-/// drawn right of the axes when `fig.colorbar` and a mapped series exist.
+/// The `colorbar` strip — a vertical colormap gradient with ticks and
+/// labels, drawn in the room [`colorbar_room`] keeps right of the axes
+/// (`aw` is the already-narrowed axes width).
 fn draw_colorbar(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64) {
-    // True-colour rasters have a zshape but no mapped scalar data.
-    let has_mapped = fig.series.iter().any(|s| s.zshape != (0, 0) && s.kind != SeriesKind::ImageRgb);
-    if !fig.colorbar || !has_mapped {
+    if !has_colorbar(fig) {
         return;
     }
     let (cl, ch) = caxis(fig);
-    let bx = ax + aw + 8.0;
+    let span = (ch - cl).abs().max(f64::EPSILON);
+    let bx = ax + aw + 10.0;
     let bw = 14.0;
-    // Gradient: top of the bar is the high end of the scale.
-    let mut defs = String::from("<linearGradient id=\"cb\" x1=\"0\" y1=\"1\" x2=\"0\" y2=\"0\">");
-    for i in 0..=10 {
-        let t = i as f64 / 10.0;
-        defs.push_str(&format!("<stop offset=\"{t:.1}\" stop-color=\"{}\"/>", fig.cmap.map(t).hex()));
+    // Gradient: top of the bar is the high end of the scale. The id is
+    // unique per axes so subplots with colorbars don't share one.
+    let id = format!("cb{}_{}", ax.round() as i64, ay.round() as i64);
+    let mut defs = format!("<linearGradient id=\"{id}\" x1=\"0\" y1=\"1\" x2=\"0\" y2=\"0\">");
+    for i in 0..=20 {
+        let t = i as f64 / 20.0;
+        defs.push_str(&format!("<stop offset=\"{t:.2}\" stop-color=\"{}\"/>", fig.cmap.map(t).hex()));
     }
     defs.push_str("</linearGradient>");
     o.push_str(&format!("<defs>{defs}</defs>\n"));
     o.push_str(&format!(
-        "<rect x=\"{bx:.2}\" y=\"{ay:.2}\" width=\"{bw:.2}\" height=\"{ah:.2}\" fill=\"url(#cb)\" stroke=\"#1a1a1a\" stroke-width=\"0.6\"/>\n"
+        "<rect x=\"{bx:.2}\" y=\"{ay:.2}\" width=\"{bw:.2}\" height=\"{ah:.2}\" fill=\"url(#{id})\" stroke=\"#1a1a1a\" stroke-width=\"0.6\"/>\n"
     ));
-    o.push_str(&format!("<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"10\">{}</text>\n", bx + bw + 4.0, ay + 8.0, tick_label(ch)));
-    o.push_str(&format!("<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"10\">{}</text>\n", bx + bw + 4.0, ay + ah, tick_label(cl)));
+    for tv in ticks(cl, ch, 6) {
+        let y = ay + ah - (tv - cl) / span * ah;
+        o.push_str(&format!(
+            "<line x1=\"{:.2}\" y1=\"{y:.2}\" x2=\"{:.2}\" y2=\"{y:.2}\" stroke=\"#1a1a1a\" stroke-width=\"0.6\"/>\n",
+            bx + bw - 3.0,
+            bx + bw
+        ));
+        o.push_str(&format!("<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"10\" fill=\"#1a1a1a\">{}</text>\n", bx + bw + 4.0, y + 3.5, tick_label(tv)));
+    }
 }
 
 /// Pie chart: wedges proportional to `series.y`, CYCLE colours, labels from
