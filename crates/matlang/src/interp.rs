@@ -14,6 +14,7 @@ use matcore::{CMatrix, CNum, MatError, Matrix};
 
 use crate::ast::{BinOp, Expr, MultiTarget, PathStep, Stmt, UnOp};
 use crate::LangError;
+pub use typed::{NumClass, Typed};
 
 mod anova;
 mod bio;
@@ -35,6 +36,7 @@ mod optim;
 mod stats;
 mod streams;
 mod tsne;
+mod typed;
 mod umap;
 mod vm;
 mod xlsx;
@@ -307,6 +309,9 @@ pub enum Value {
     Object(MObject),
     /// Function handle — `@name` or an anonymous function `@(args) expr`.
     Func(FuncHandle),
+    /// Integer (`int8` … `uint64`) or logical array: a class over its
+    /// numbers (see `typed`).
+    Typed(Typed),
 }
 
 /// A class instance's property store.
@@ -1155,6 +1160,7 @@ impl Value {
         match self {
             Value::Num(v) => Ok(Matrix::scalar(*v)),
             Value::Mat(m) => Ok(m.clone()),
+            Value::Typed(t) => Ok(t.m.clone()),
             // Real-only contexts (`det`, `lu`, real indexing…) take the
             // imaginary part's word for it: all-zero imag drops to real,
             // genuinely complex errors.
@@ -1199,6 +1205,7 @@ impl Value {
     fn dims_vec(&self) -> Vec<usize> {
         match self {
             Value::Mat(m) => m.dims().to_vec(),
+            Value::Typed(t) => t.m.dims().to_vec(),
             _ => {
                 let (r, c) = self.dims();
                 vec![r, c]
@@ -1221,6 +1228,7 @@ impl Value {
         match self {
             Value::Num(_) => (1, 1),
             Value::Mat(m) => m.shape(),
+            Value::Typed(t) => t.m.shape(),
             Value::Cplx(m) => m.shape(),
             Value::Str(s) => {
                 if s.is_empty() {
@@ -1400,6 +1408,8 @@ pub struct Session {
     /// `tiledlayout` grid and next tile index.
     tile_layout: Option<(usize, usize)>,
     tile_next: usize,
+    /// Argument classes of the built-in calls in progress (`typed`).
+    class_frames: Vec<typed::ClassFrame>,
 }
 
 impl Session {
@@ -1448,6 +1458,7 @@ impl Session {
             appdata: HashMap::new(),
             tile_layout: None,
             tile_next: 0,
+            class_frames: Vec::new(),
         }
     }
 
@@ -2053,6 +2064,57 @@ impl Session {
                 }
             }
             Stmt::Expr(e, suppress) => {
+                // A bare variable name displays under its own name and
+                // leaves `ans` alone (`x` echoes `x =`).
+                if let Expr::Ident(name) = e {
+                    if let Some(v) = self.var_get(name) {
+                        if !suppress {
+                            out.push_str(&format!("{name} =\n\n{}\n\n", fmt_value(v, self.fmt_long)));
+                        }
+                        return Ok(Flow::Normal);
+                    }
+                }
+                // Calls that hand back a value only when one is asked for
+                // (graphics handles, `cd(folder)`'s old folder) print
+                // nothing as a statement and leave `ans` alone; a bare `cd`
+                // shows the current folder.
+                let quiet = match e {
+                    Expr::CallOrIndex(n, a) => {
+                        self.var_get(n).is_none() && (QUIET_AS_STATEMENT.contains(&n.as_str()) || (n == "cd" && !a.is_empty()))
+                    }
+                    Expr::Ident(n) => QUIET_AS_STATEMENT.contains(&n.as_str()) || n == "cd",
+                    _ => false,
+                };
+                // `hist(...)` with no output draws the histogram, bars
+                // touching, one colour per column of a matrix.
+                if let Expr::CallOrIndex(n, a) = e {
+                    if n == "isosurface" && self.var_get(n).is_none() {
+                        self.builtin_multi("isosurface", a, 0)?;
+                        return Ok(Flow::Normal);
+                    }
+                    if n == "hist" && self.var_get(n).is_none() {
+                        let mut got = self.builtin_multi("hist", a, 2)?.unwrap_or_default().into_iter();
+                        let (Some(counts), Some(centres)) = (got.next(), got.next()) else {
+                            return Err(LangError::new("hist: no counts", 0));
+                        };
+                        let counts = counts.to_matrix()?;
+                        let counts = if counts.rows() == 1 { counts.transpose() } else { counts };
+                        let before = if self.figure_mut().hold { self.figure_mut().series.len() } else { 0 };
+                        self.add_series_vals(matplot::SeriesKind::Bar, vec![centres, Value::Mat(counts)])?;
+                        let opts = BarOptions { stacked: false, width: Some(1.0), face: matplot::FaceStyle::default(), face_color: None };
+                        self.layout_bars(before, &opts);
+                        return Ok(Flow::Normal);
+                    }
+                }
+                if quiet {
+                    let shown = self.eval_multi(e)?;
+                    if let (Expr::Ident(n), Some(Value::Str(dir))) = (e, shown.first()) {
+                        if n == "cd" && !suppress {
+                            out.push_str(&format!("\n{dir}\n\n"));
+                        }
+                    }
+                    return Ok(Flow::Normal);
+                }
                 // A bare comma-separated list echoes each element through
                 // `ans` in turn, like M-code (`c{1:2}` prints ans twice).
                 for v in self.eval_multi(e)? {
@@ -2173,8 +2235,10 @@ impl Session {
             // is a no-op.
             Stmt::Function { .. } | Stmt::ClassDef { .. } | Stmt::Noop => {}
             Stmt::AssignMany { targets, value, suppress } => {
+                // `[a, b] = f` with a bare function name is the call `f()`.
                 let call = match value {
-                    Expr::CallOrIndex(n, a) => Some((n, a)),
+                    Expr::CallOrIndex(n, a) => Some((n, a.as_slice())),
+                    Expr::Ident(n) if self.var_get(n).is_none() => Some((n, &[][..])),
                     _ => None,
                 };
                 let Some((fname, fargs)) = call else {
@@ -2192,7 +2256,7 @@ impl Session {
                 };
                 // `[a,b] = f(x)` where `f` is a function handle variable.
                 if let Some(Value::Func(h)) = self.var_get(fname).cloned() {
-                    let argv = self.eval_args(fargs)?;
+                    let argv = self.eval_args_raw(fargs)?;
                     let outs = self.call_handle(&h, argv, targets.len())?;
                     self.bind_targets(targets, outs, fname, *suppress, out)?;
                     return Ok(Flow::Normal);
@@ -2200,7 +2264,7 @@ impl Session {
                 // `[a,b] = f(obj)` — a method of the object's class
                 // shadows path functions for a dominant object argument.
                 if self.may_be_method(fname) {
-                    let argv = self.eval_args(fargs)?;
+                    let argv = self.eval_args_raw(fargs)?;
                     if let Some(Value::Object(o)) = argv.iter().find(|v| matches!(v, Value::Object(_))) {
                         if let Some(def) = self.find_method(&o.class_name, fname)? {
                             let outs = self.call_def(fname, &def, argv, targets.len(), None)?;
@@ -2332,8 +2396,18 @@ impl Session {
             return match op {
                 UnOp::Neg => Ok(Some(Value::Sparse(s.map(|x| -x)))),
                 UnOp::Pos => Ok(Some(v)),
-                UnOp::Not => Ok(Some(mat_or_num(s.full().map(|x| if x == 0.0 { 1.0 } else { 0.0 })))),
+                UnOp::Not => Ok(Some(typed::as_logical(mat_or_num(s.full().map(|x| if x == 0.0 { 1.0 } else { 0.0 }))))),
             };
+        }
+        // Integers negate within their class (saturating); `-true` and
+        // `+true` are doubles.
+        if let Value::Typed(t) = &v {
+            if t.class.is_int() && op == UnOp::Neg {
+                return Ok(Some(Value::Typed(Typed::convert(t.class, &t.m.map(|x| -x))?)));
+            }
+            if t.class.is_int() && op == UnOp::Pos {
+                return Ok(Some(v));
+            }
         }
         if let Value::Cplx(m) = &v {
             return match op {
@@ -2346,7 +2420,12 @@ impl Session {
         let out = match op {
             UnOp::Neg => m.map(|x| -x),
             UnOp::Pos => m,
-            UnOp::Not => m.map(|x| if x == 0.0 { 1.0 } else { 0.0 }),
+            UnOp::Not => {
+                if m.data().iter().any(|x| x.is_nan()) {
+                    return Err(LangError::new("NaN's cannot be converted to logicals.", 0));
+                }
+                return Ok(Some(Value::Typed(Typed { class: NumClass::Logical, m: m.map(|x| if x == 0.0 { 1.0 } else { 0.0 }) })));
+            }
         };
         Ok(Some(mat_or_num(out)))
     }
@@ -2562,6 +2641,11 @@ impl Session {
                         (0..out.cols()).filter_map(|i| out.get(0, i)).map(|x| char::from_u32(x.max(0.0) as u32).unwrap_or('\u{FFFD}')).collect();
                     return Ok(Some(Value::Str(s)));
                 }
+                // `[int8(1) 2.6]` is int8, `[true false]` logical.
+                let parts: Vec<&Value> = grid.iter().flatten().collect();
+                if let Some(class) = typed::concat_class(&parts) {
+                    return Ok(Some(Value::Typed(Typed::convert(class, &out)?)));
+                }
                 Ok(Some(Value::Mat(out)))
             }
             Expr::CellMat(rows) => {
@@ -2665,7 +2749,7 @@ impl Session {
                     let root = full.split('.').next().unwrap_or("");
                     if self.var_get(root).is_none() {
                         if let Some((target, method)) = self.resolve_package_call(&full)? {
-                            let argv = self.eval_args(args)?;
+                            let argv = self.eval_args_raw(args)?;
                             if let Some(m) = method {
                                 let def = self
                                     .find_method(&target, &m)?
@@ -2684,7 +2768,7 @@ impl Session {
                     if fname == "Map" {
                         if let Expr::Ident(ns) = b.as_ref() {
                             if ns == "containers" {
-                                let argv = self.eval_args(args)?;
+                                let argv = self.eval_args_plain(args)?;
                                 return Ok(Some(maps::new_from_args(&argv)?));
                             }
                         }
@@ -2693,7 +2777,7 @@ impl Session {
                     if let Value::Object(o) = &base_val {
                         if o.class_name == "COM" {
                             if let Some(session) = o.com_session() {
-                                let argv = self.eval_args(args)?;
+                                let argv = self.eval_args_plain(args)?;
                                 let out = session.borrow_mut().invoke(fname, &argv)?;
                                 return Ok(Some(out));
                             }
@@ -2701,12 +2785,12 @@ impl Session {
                         if o.class_name == "containers.Map" {
                             match fname.as_str() {
                                 "isKey" => {
-                                    let argv = self.eval_args(args)?;
+                                    let argv = self.eval_args_plain(args)?;
                                     let key = argv.first().ok_or_else(|| LangError::new("isKey needs a key", 0))?;
                                     return Ok(Some(Value::Num(if maps::is_key(o, key) { 1.0 } else { 0.0 })));
                                 }
                                 "remove" => {
-                                    let argv = self.eval_args(args)?;
+                                    let argv = self.eval_args_plain(args)?;
                                     let key = argv.first().ok_or_else(|| LangError::new("remove needs a key", 0))?;
                                     let _ = maps::remove(o, key);
                                     return Ok(None);
@@ -2722,7 +2806,7 @@ impl Session {
                     if fname == "findobj" {
                         if let Value::Num(_) = base_val {
                             let mut argv = vec![base_val];
-                            argv.extend(self.eval_args(args)?);
+                            argv.extend(self.eval_args_plain(args)?);
                             return Ok(self.call_named("findobj", argv, 1)?.into_iter().next());
                         }
                     }
@@ -2730,7 +2814,7 @@ impl Session {
                         if o.has_prop(fname) {
                             let v = o.prop(fname).unwrap_or_else(|| Value::Mat(Matrix::zeros(0, 0)));
                             if let Value::Func(h) = v {
-                                let argv = self.eval_args(args)?;
+                                let argv = self.eval_args_raw(args)?;
                                 return Ok(self.call_handle(&h, argv, 1)?.into_iter().next());
                             }
                             return self.index_into(&v, args).map(Some);
@@ -2739,7 +2823,7 @@ impl Session {
                             .find_method(&o.class_name, fname)?
                             .ok_or_else(|| LangError::new(format!("'{fname}' is not a property or method of class '{}'", o.class_name), 0))?;
                         let mut argv = if def.is_static { Vec::new() } else { vec![Value::Object(o.clone())] };
-                        argv.extend(self.eval_args(args)?);
+                        argv.extend(self.eval_args_raw(args)?);
                         return Ok(self.call_def(fname, &def, argv, 1, None)?.into_iter().next());
                     }
                 }
@@ -2748,7 +2832,7 @@ impl Session {
                 // `c{1}(x)` when `c{1}` is a function handle calls it.
                 let v = self.eval(base)?;
                 if let Value::Func(h) = v {
-                    let argv = self.eval_args(args)?;
+                    let argv = self.eval_args_raw(args)?;
                     return Ok(self.call_handle(&h, argv, 1)?.into_iter().next());
                 }
                 self.index_into(&v, args).map(Some)
@@ -2804,9 +2888,10 @@ impl Session {
                     let out = if *conj { m.ctranspose() } else { m.transpose() };
                     return Ok(Some(cmat_or_value(out)));
                 }
+                let class = typed::class_of(&v);
                 let m = v.to_matrix()?;
                 need_2d(&m, if *conj { "ctranspose" } else { "transpose" })?;
-                Ok(Some(mat_or_num(m.transpose())))
+                Ok(Some(typed::keep_class(class, mat_or_num(m.transpose()))))
             }
             Expr::Binary(op, a, b) => {
                 // `&&` / `||` short-circuit: the right side is not evaluated
@@ -2814,17 +2899,17 @@ impl Session {
                 match op {
                     BinOp::ScAnd => {
                         if !self.eval(a)?.truthy()? {
-                            return Ok(Some(Value::Num(0.0)));
+                            return Ok(Some(typed::logical_scalar(false)));
                         }
                         let r = self.eval(b)?.truthy()?;
-                        return Ok(Some(Value::Num(if r { 1.0 } else { 0.0 })));
+                        return Ok(Some(typed::logical_scalar(r)));
                     }
                     BinOp::ScOr => {
                         if self.eval(a)?.truthy()? {
-                            return Ok(Some(Value::Num(1.0)));
+                            return Ok(Some(typed::logical_scalar(true)));
                         }
                         let r = self.eval(b)?.truthy()?;
-                        return Ok(Some(Value::Num(if r { 1.0 } else { 0.0 })));
+                        return Ok(Some(typed::logical_scalar(r)));
                     }
                     _ => {}
                 }
@@ -2838,7 +2923,7 @@ impl Session {
                         // `f(args)` on a function handle calls it — handles
                         // cannot be subscripted.
                         Value::Func(h) => {
-                            let argv = self.eval_args(args)?;
+                            let argv = self.eval_args_raw(args)?;
                             Ok(self.call_handle(&h, argv, 1)?.into_iter().next())
                         }
                         t => self.index_into(&t, args).map(Some),
@@ -2850,7 +2935,7 @@ impl Session {
                     // `may_be_method` gate keeps the common case from a
                     // speculative argument evaluation.
                     if self.may_be_method(name) {
-                        let argv = self.eval_args(args)?;
+                        let argv = self.eval_args_raw(args)?;
                         if let Some(Value::Object(o)) = argv.iter().find(|v| matches!(v, Value::Object(_))) {
                             if let Some(def) = self.find_method(&o.class_name, name)? {
                                 return Ok(self.call_def(name, &def, argv, 1, None)?.into_iter().next());
@@ -3049,6 +3134,9 @@ impl Session {
             Some(t) => t.to_matrix()?,
             None => Matrix::zeros(0, 0),
         };
+        // Integer and logical targets keep their class; an integer value
+        // turns a double target into its class.
+        let class = typed::assign_class(self.vars.get(name), &v);
         // `x(i) = 'a'` — chars promote to code points when written into
         // a numeric array.
         let rhs = v.to_numeric()?;
@@ -3056,11 +3144,16 @@ impl Session {
         // `A(i) = []` — deletion on a matrix (`A(:,j)`, `A(i,:)` too).
         if rhs.numel() == 0 {
             let kept = matrix_delete(&target, &specs)?;
-            self.vars.insert(name.to_string(), Value::Mat(kept));
+            let class = self.vars.get(name).and_then(typed::class_of);
+            self.vars.insert(name.to_string(), typed::keep_class(class, Value::Mat(kept)));
             return Ok(());
         }
         assign_into(&mut target, &specs, &rhs)?;
-        self.vars.insert(name.to_string(), Value::Mat(target));
+        let out = match class {
+            Some(c) => Value::Typed(Typed::convert(c, &target)?),
+            None => Value::Mat(target),
+        };
+        self.vars.insert(name.to_string(), out);
         Ok(())
     }
 
@@ -3107,6 +3200,24 @@ impl Session {
         match picked.len() {
             1 => Ok(picked.into_iter().next()),
             n => Err(LangError::new(format!("expected one output from a curly brace or dot indexing expression, but there were {n} results"), 0)),
+        }
+    }
+
+    /// Run an `eval` string. A single expression yields its value — or
+    /// none for a call without outputs, like `disp(1)`, which is not an
+    /// error when the caller asks for nothing; anything else runs as
+    /// statements, echoing like the command line.
+    fn eval_code(&mut self, code: &str) -> Result<Option<Value>, LangError> {
+        match crate::parser::parse_lines(code)?.as_slice() {
+            [(_, Stmt::Expr(e, _))] => {
+                let e = e.clone();
+                Ok(self.eval_multi(&e)?.into_iter().next())
+            }
+            _ => {
+                let out = self.run(code)?;
+                self.print_buf.push_str(&out);
+                Ok(None)
+            }
         }
     }
 
@@ -3480,14 +3591,18 @@ impl Session {
             cassign_into(&mut m, &specs, &rhs)?;
             return Ok(cmat_or_value(m));
         }
+        let class = typed::assign_class(Some(&target), &v);
         let mut m = target.to_matrix()?;
         let rhs = v.to_numeric()?;
         let specs = self.index_specs(index, m.dims(), m.numel())?;
         if rhs.numel() == 0 {
-            return Ok(Value::Mat(matrix_delete(&m, &specs)?));
+            return Ok(typed::keep_class(typed::class_of(&target), Value::Mat(matrix_delete(&m, &specs)?)));
         }
         assign_into(&mut m, &specs, &rhs)?;
-        Ok(Value::Mat(m))
+        Ok(match class {
+            Some(c) => Value::Typed(Typed::convert(c, &m)?),
+            None => Value::Mat(m),
+        })
     }
 
     /// `c{i} = v` — content assignment into an owned cell array; creates and
@@ -4072,9 +4187,11 @@ impl Session {
             }
             return Ok(cmat_or_value(out));
         }
+        // Integer and logical arrays keep their class.
+        let class = typed::class_of(target);
         let m = target.to_matrix()?;
         if m.numel() == 0 && matches!(args, [Expr::Colon]) {
-            return Ok(Value::Mat(Matrix::zeros(0, 0)));
+            return Ok(typed::keep_class(class, Value::Mat(Matrix::zeros(0, 0))));
         }
         let specs = self.index_specs(args, m.dims(), m.numel())?;
         if specs.linear {
@@ -4087,9 +4204,9 @@ impl Session {
             }
             // `A(:)` always columnizes; a column vector keeps its shape.
             let col = matches!(args.first(), Some(Expr::Colon)) || (m.cols() == 1 && m.rows() > 1);
-            return Ok(mat_or_num(if col { Matrix::col_vector(data) } else { Matrix::row_vector(data) }));
+            return Ok(typed::keep_class(class, mat_or_num(if col { Matrix::col_vector(data) } else { Matrix::row_vector(data) })));
         }
-        Ok(mat_or_num(gather_nd(&m, &specs)?))
+        Ok(typed::keep_class(class, mat_or_num(gather_nd(&m, &specs)?)))
     }
 
     /// Evaluate index arguments to concrete 1-based index lists, one list
@@ -4162,7 +4279,20 @@ impl Session {
         Ok(IndexSpec { linear: n == 1, dims: out })
     }
 
+    /// A binary operator. Integer and logical operands go through
+    /// `typed_binary`; comparisons and `&`, `|` give logical.
     fn binary(&mut self, op: BinOp, a: Value, b: Value) -> Result<Value, LangError> {
+        if matches!(a, Value::Object(_)) || matches!(b, Value::Object(_)) {
+            return self.binary_plain(op, a, b);
+        }
+        if matches!(a, Value::Typed(_)) || matches!(b, Value::Typed(_)) {
+            return self.typed_binary(op, a, b);
+        }
+        let r = self.binary_plain(op, a, b)?;
+        Ok(if typed::is_logical_op(op) { typed::as_logical(r) } else { r })
+    }
+
+    fn binary_plain(&mut self, op: BinOp, a: Value, b: Value) -> Result<Value, LangError> {
         let gpu_a = matches!(&a, Value::Object(o) if o.class_name == "gpuArray");
         let gpu_b = matches!(&b, Value::Object(o) if o.class_name == "gpuArray");
         if gpu_a || gpu_b {
@@ -4345,8 +4475,8 @@ impl Session {
             "eps" => Some(Value::Num(f64::EPSILON)),
             "inf" | "Inf" => Some(Value::Num(f64::INFINITY)),
             "nan" | "NaN" => Some(Value::Num(f64::NAN)),
-            "true" => Some(Value::Num(1.0)),
-            "false" => Some(Value::Num(0.0)),
+            "true" => Some(typed::logical_scalar(true)),
+            "false" => Some(typed::logical_scalar(false)),
             "i" | "j" => Some(Value::Cplx(CMatrix::scalar(CNum::I))),
             _ => None,
         }
@@ -4363,7 +4493,16 @@ impl Session {
     }
 
     /// Builtin functions. Returns `Ok(None)` for commands that only print.
+    /// A built-in function call; its result takes the class its arguments
+    /// call for (`typed::retag`).
     fn builtin(&mut self, name: &str, args: &[Expr]) -> Result<Option<Value>, LangError> {
+        if typed::passes_values(name) {
+            return self.with_values_kept(|s| s.builtin_inner(name, args));
+        }
+        self.with_class_frame(name, |s| s.builtin_inner(name, args), |r| r.as_mut().map(std::slice::from_mut))
+    }
+
+    fn builtin_inner(&mut self, name: &str, args: &[Expr]) -> Result<Option<Value>, LangError> {
         match name {
             "builtin" => {
                 let v = self.eval_args(args)?;
@@ -4437,7 +4576,14 @@ impl Session {
                         Matrix::from_col_major_nd(&dims, data).map_err(lang)?
                     }
                 };
-                Ok(Some(mat_or_num(m)))
+                // `true(n)`/`false(n)` are logical; `zeros(n, 'uint8')`,
+                // `ones(n, 'like', x)` take the named class.
+                let class = match name {
+                    "true" | "false" => Some(NumClass::Logical),
+                    "rand" | "randn" => None,
+                    _ => self.class_spec(args)?,
+                };
+                Ok(Some(typed::keep_class(class, mat_or_num(m))))
             }
             "linspace" => {
                 let v = self.eval_args(args)?;
@@ -4675,6 +4821,8 @@ impl Session {
                     Some(x) => x.to_matrix()?,
                     None => return Err(LangError::new("num2cell needs a matrix", 0)),
                 };
+                // Integer and logical pieces keep their class.
+                let class = v.first().and_then(typed::class_of);
                 need_2d(&m, name)?;
                 if m.numel() > MAX_CELL_ELEMS {
                     return Err(LangError::new("allocation exceeds limit", 0));
@@ -4685,7 +4833,7 @@ impl Session {
                         let mut ca = CellArray::new(1, m.cols());
                         for c in 0..m.cols() {
                             let col: Vec<f64> = (0..m.rows()).map(|r| m.get(r, c).unwrap_or(0.0)).collect();
-                            ca.set(0, c, Value::Mat(Matrix::col_vector(col)));
+                            ca.set(0, c, typed::keep_class(class, Value::Mat(Matrix::col_vector(col))));
                         }
                         Ok(Some(Value::Cell(ca)))
                     }
@@ -4693,7 +4841,7 @@ impl Session {
                         let mut ca = CellArray::new(m.rows(), 1);
                         for r in 0..m.rows() {
                             let row: Vec<f64> = (0..m.cols()).map(|c| m.get(r, c).unwrap_or(0.0)).collect();
-                            ca.set(r, 0, Value::Mat(Matrix::row_vector(row)));
+                            ca.set(r, 0, typed::keep_class(class, Value::Mat(Matrix::row_vector(row))));
                         }
                         Ok(Some(Value::Cell(ca)))
                     }
@@ -4701,7 +4849,7 @@ impl Session {
                         let mut ca = CellArray::new(m.rows(), m.cols());
                         for c in 0..m.cols() {
                             for r in 0..m.rows() {
-                                ca.set(r, c, Value::Num(m.get(r, c).unwrap_or(0.0)));
+                                ca.set(r, c, typed::keep_class(class, Value::Num(m.get(r, c).unwrap_or(0.0))));
                             }
                         }
                         Ok(Some(Value::Cell(ca)))
@@ -5496,7 +5644,7 @@ impl Session {
                     _ => Err(LangError::new(format!("unhandled builtin '{name}'"), 0)),
                 }
             }
-            "deg2rad" | "rad2deg" | "sinc" | "db2pow" | "pow2db" | "uint8" | "rectpuls" | "tripuls" => {
+            "deg2rad" | "rad2deg" | "sinc" | "db2pow" | "pow2db" | "rectpuls" | "tripuls" => {
                 let v = self.eval_args(args)?;
                 let m = v.first().ok_or_else(|| LangError::new(format!("{name} needs an argument"), 0))?.to_matrix()?;
                 let f: fn(f64) -> f64 = match name {
@@ -5512,7 +5660,6 @@ impl Session {
                     },
                     "db2pow" => |x| 10f64.powf(x / 10.0),
                     "pow2db" => |x| 10.0 * x.log10(),
-                    "uint8" => |x| x.round().clamp(0.0, 255.0),
                     "rectpuls" => |x| if x.abs() <= 0.5 { 1.0 } else { 0.0 },
                     _ => |x| (1.0 - x.abs()).max(0.0), // tripuls
                 };
@@ -5650,6 +5797,15 @@ impl Session {
                                 Ok(None)
                             }
                         }
+                    }
+                    // Integer and logical arrays: their numbers in compact
+                    // columns, without the class line.
+                    Some(val) if self.arg_class(0).is_some() => {
+                        let t = Typed { class: self.arg_class(0).unwrap_or(NumClass::Logical), m: val.to_matrix()? };
+                        if t.m.numel() > 0 {
+                            self.print_buf.push_str(&format!("{}\n", typed::disp_typed(&t)));
+                        }
+                        Ok(None)
                     }
                     Some(val) => {
                         let long = self.fmt_long;
@@ -5876,15 +6032,13 @@ impl Session {
                 }
                 let n = h.max(0.0) as usize;
                 let fig = self.figs.get(n.wrapping_sub(1)).ok_or_else(|| LangError::new(format!("get: no figure {n}"), 0))?;
-                let lim = |l: Option<(f64, f64)>| match l {
-                    Some((a, b)) => Value::Mat(Matrix::row_vector(vec![a, b])),
-                    None => Value::Mat(Matrix::zeros(0, 0)),
-                };
+                let lim = |(a, b): (f64, f64)| Value::Mat(Matrix::row_vector(vec![a, b]));
                 let fig_prop = |p: &str, fig: &matplot::Figure| -> Result<Value, LangError> {
+                    let [x, y, z] = matplot::axis_limits(fig);
                     Ok(match p {
-                        "xlim" => lim(fig.xlim),
-                        "ylim" => lim(fig.ylim),
-                        "zlim" => lim(fig.zlim),
+                        "xlim" => lim(x),
+                        "ylim" => lim(y),
+                        "zlim" => lim(z),
                         "title" => Value::Str(fig.title.clone().unwrap_or_default()),
                         "xlabel" => Value::Str(fig.xlabel.clone().unwrap_or_default()),
                         "ylabel" => Value::Str(fig.ylabel.clone().unwrap_or_default()),
@@ -6160,19 +6314,27 @@ impl Session {
                 };
                 let src = match rest.first() {
                     Some(Value::Cell(c)) => (0..c.numel()).map(|i| c.get_linear(i).cloned().unwrap_or_else(CellArray::empty)).collect::<Vec<_>>(),
-                    Some(other) => other.to_matrix()?.data().iter().map(|&x| Value::Num(x)).collect::<Vec<_>>(),
+                    Some(other) => {
+                        let class = typed::class_of(other);
+                        other.to_matrix()?.data().iter().map(|&x| typed::keep_class(class, Value::Num(x))).collect::<Vec<_>>()
+                    }
                     None => return Err(LangError::new("arrayfun needs an array argument", 0)),
                 };
                 let (rows, cols) = rest.first().map(Value::dims).unwrap_or((0, 0));
-                let mut data = Vec::with_capacity(src.len());
+                let mut outs = Vec::with_capacity(src.len());
                 for item in src {
-                    let outs = self.call_feval_target(&target, vec![item], 1)?;
-                    let out = outs.into_iter().next().ok_or_else(|| LangError::new("arrayfun: function returned no value", 0))?;
+                    let r = self.call_feval_target(&target, vec![item], 1)?;
+                    outs.push(r.into_iter().next().ok_or_else(|| LangError::new("arrayfun: function returned no value", 0))?);
+                }
+                let mut data = Vec::with_capacity(outs.len());
+                for out in &outs {
                     data.push(
                         out.scalar().map_err(|_| LangError::new("arrayfun: non-scalar output needs 'UniformOutput', false (not implemented)", 0))?,
                     );
                 }
-                Ok(Some(mat_or_num(Matrix::from_col_major(rows, cols, data).map_err(lang)?)))
+                // Outputs of one integer or logical class keep it.
+                let out = mat_or_num(Matrix::from_col_major(rows, cols, data).map_err(lang)?);
+                Ok(Some(typed::keep_class(typed::common_class(&outs), out)))
             }
             "cellfun" => {
                 // `cellfun(fh, C [, 'UniformOutput', false])` — apply fh to
@@ -6217,7 +6379,10 @@ impl Session {
                 for val in &outs {
                     data.push(val.scalar().map_err(|_| LangError::new("cellfun: non-scalar output needs 'UniformOutput', false", 0))?);
                 }
-                Ok(Some(mat_or_num(Matrix::from_col_major(rows, cols, data).map_err(lang)?)))
+                // `cellfun(@isempty, c)` is logical: outputs of one integer
+                // or logical class keep it.
+                let out = mat_or_num(Matrix::from_col_major(rows, cols, data).map_err(lang)?);
+                Ok(Some(typed::keep_class(typed::common_class(&outs), out)))
             }
             // Inside a function: the counts of the innermost active call.
             "nargin" => Ok(Some(Value::Num(self.call_ctx.map(|c| c.0).unwrap_or(0) as f64))),
@@ -6379,8 +6544,11 @@ impl Session {
             "cat" => {
                 let v = self.eval_args(args)?;
                 let dim = v.scalar_at(0)?.max(1.0) as usize;
-                if v.len() < 3 {
-                    return Err(LangError::new("cat needs a dim and at least two matrices", 0));
+                // `cat(dim)` is empty and `cat(dim, A)` is `A`.
+                match v.get(1..) {
+                    Some([]) | None => return Ok(Some(Value::Mat(Matrix::zeros(0, 0)))),
+                    Some([one]) => return Ok(Some(one.clone())),
+                    _ => {}
                 }
                 if v.iter().skip(1).all(|x| matches!(x, Value::Struct(_))) {
                     let mut acc = match v.get(1) {
@@ -6695,7 +6863,7 @@ impl Session {
                 Ok(Some(Value::Num(if e { 1.0 } else { 0.0 })))
             }
             "isscalar" | "isvector" | "isrow" | "iscolumn" | "ismatrix" | "isnumeric" | "ischar" | "islogical" | "isreal" | "isa" | "isequal"
-            | "isequaln" | "isobject" => self.predicate(name, args),
+            | "isequaln" | "isobject" | "isinteger" | "isfloat" => self.predicate(name, args),
             "complex" => {
                 let v = self.eval_args(args)?;
                 let re = v.first().ok_or_else(|| LangError::new("complex needs real and imaginary parts", 0))?.to_numeric()?;
@@ -7225,7 +7393,7 @@ impl Session {
                 Ok(out.into_iter().next())
             }
             "graph" | "digraph" | "gplot" | "numnodes" | "numedges" | "degree" | "conncomp" | "neighbors" | "shortestpath" | "distances"
-            | "bfsearch" | "dfsearch" | "adjacency" | "incidence" | "isgraph" => {
+            | "bfsearch" | "dfsearch" | "adjacency" | "incidence" | "isgraph" | "indegree" | "outdegree" | "successors" | "predecessors" => {
                 let v = self.eval_args(args)?;
                 let out = self.graph_builtin(name, v, 1)?;
                 Ok(out.into_iter().next())
@@ -7561,11 +7729,15 @@ impl Session {
             }
             "double" | "logical" => {
                 let v = self.eval_args(args)?;
-                match v.first() {
-                    Some(Value::Str(s)) => Ok(Some(Value::Mat(Matrix::row_vector(s.chars().map(|c| c as u32 as f64).collect())))),
-                    Some(x) => Ok(Some(mat_or_num(x.to_matrix()?))),
-                    None => Err(LangError::new(format!("{name} needs an argument"), 0)),
+                let m = match v.first() {
+                    Some(Value::Str(s)) => Matrix::row_vector(s.chars().map(|c| c as u32 as f64).collect()),
+                    Some(x) => x.to_matrix()?,
+                    None => return Err(LangError::new(format!("{name} needs an argument"), 0)),
+                };
+                if name == "logical" {
+                    return Ok(Some(Value::Typed(Typed::convert(NumClass::Logical, &m)?)));
                 }
+                Ok(Some(mat_or_num(m)))
             }
             "char" => {
                 let v = self.eval_args(args)?;
@@ -7601,23 +7773,23 @@ impl Session {
             // --- environment / errors --------------------------------------
             "eval" => {
                 let v = self.eval_args(args)?;
-                match v.first() {
-                    Some(Value::Str(code)) => {
-                        // `v = eval('expr')` yields the expression's value;
-                        // statement strings run for their side effects.
-                        match crate::parser::parse_lines(code)?.as_slice() {
-                            [(_, Stmt::Expr(e, _))] => {
-                                let e = e.clone();
-                                Ok(Some(self.eval(&e)?))
-                            }
-                            _ => {
-                                let out = self.run(code.clone().as_str())?;
-                                self.print_buf.push_str(&out);
-                                Ok(None)
-                            }
-                        }
+                let code = match v.first() {
+                    Some(Value::Str(code)) => code.clone(),
+                    _ => return Err(LangError::new("eval needs a string", 0)),
+                };
+                let catch_code = match v.get(1) {
+                    Some(Value::Str(c)) => Some(c.clone()),
+                    Some(_) => return Err(LangError::new("eval: the catch expression must be a string", 0)),
+                    None => None,
+                };
+                match self.eval_code(&code) {
+                    // `eval(try, catch)` runs the second string when the
+                    // first one errors; `lasterr` sees the failure.
+                    Err(e) if catch_code.is_some() && e.id != DEBUG_PAUSE_ID => {
+                        self.last_err = Some(e);
+                        self.eval_code(catch_code.as_deref().unwrap_or_default())
                     }
-                    _ => Err(LangError::new("eval needs a string", 0)),
+                    r => r,
                 }
             }
             "run" => {
@@ -7906,17 +8078,20 @@ impl Session {
             }
             "pwd" => Ok(Some(Value::Str(std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default()))),
             "cd" => {
+                // `cd` gives the current folder; `old = cd(new)` gives the
+                // folder it left.
                 let v = self.eval_args(args)?;
+                let here = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
                 if let Some(Value::Str(s)) = v.first() {
                     std::env::set_current_dir(s).map_err(|e| LangError::new(format!("cd: {e}"), 0))?;
                     // Keep the working directory on the search path.
                     if let Ok(d) = std::env::current_dir() {
-                        if self.paths.first() == Some(&d) || !self.paths.contains(&d) {
+                        if !self.paths.contains(&d) {
                             self.paths.insert(0, d);
                         }
                     }
                 }
-                Ok(Some(Value::Str(std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default())))
+                Ok(Some(Value::Str(here)))
             }
             "dir" | "ls" => {
                 let v = self.eval_args(args)?;
@@ -8025,7 +8200,7 @@ impl Session {
             "pause" => Ok(None),
             // Multi-output-only builtins called with one target return the
             // first output (meshgrid → X, histcounts → counts).
-            "meshgrid" | "histcounts" => match self.builtin_multi(name, args, 1)? {
+            "meshgrid" | "histcounts" | "histcounts2" | "isosurface" => match self.builtin_multi(name, args, 1)? {
                 Some(mut outs) => Ok(outs.drain(..1).next()),
                 None => Err(LangError::new(format!("'{name}' needs output targets"), 0)),
             },
@@ -8138,7 +8313,8 @@ impl Session {
                 Ok(outs.into_iter().next())
             }
             // --- integer/single casts (values stay f64; documented deviation) ----
-            "single" | "int8" | "int16" | "int32" | "int64" | "uint16" | "uint32" | "uint64" => self.cast_call(name, args),
+            "single" | "int8" | "uint8" | "int16" | "int32" | "int64" | "uint16" | "uint32" | "uint64" => self.cast_call(name, args),
+            "intmax" | "intmin" | "flintmax" | "cast" | "idivide" | "im2uint8" => self.typed_call(name, args),
             // --- NaN-tolerant reductions ------------------------------------------
             "nansum" | "nanmean" | "nanprod" | "nanmin" | "nanmax" | "nanstd" | "nanvar" | "nanmedian" => {
                 let v = self.eval_args(args)?;
@@ -8332,6 +8508,24 @@ impl Session {
         Ok(Some(Value::Num(self.cur_fig as f64)))
     }
 
+    /// `fplot` samples: the function at every `t`, called once on the whole
+    /// vector when it handles one, else point by point.
+    fn fplot_sample(&mut self, f: &Value, t: &[f64]) -> Result<Vec<f64>, LangError> {
+        if let Ok(out) = self.call_feval_target(f, vec![Value::Mat(Matrix::row_vector(t.to_vec()))], 1) {
+            if let Some(Ok(m)) = out.first().map(|v| v.to_matrix()) {
+                if m.numel() == t.len() {
+                    return Ok(m.data().to_vec());
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(t.len());
+        for &x in t {
+            let y = self.call_feval_target(f, vec![Value::Num(x)], 1)?;
+            out.push(y.first().map(|v| v.scalar()).transpose()?.unwrap_or(f64::NAN));
+        }
+        Ok(out)
+    }
+
     fn clustergram_value(&mut self, argv: &[Value]) -> Result<Option<Value>, LangError> {
         let x = argv.first().ok_or_else(|| LangError::new("clustergram needs data", 0))?.to_numeric()?;
         if x.rows() < 2 || x.cols() < 2 {
@@ -8367,7 +8561,12 @@ impl Session {
             fig.sub = None;
             fig.yrev = true;
             fig.colorbar = true;
-            fig.title = Some("clustergram".into());
+            // Rows and columns keep their original numbers as tick labels,
+            // in clustered order.
+            fig.xticks = Some((1..=ordered.cols()).map(|i| i as f64).collect());
+            fig.xticklabels = Some(col_order.iter().map(|c| (c + 1).to_string()).collect());
+            fig.yticks = Some((1..=ordered.rows()).map(|i| i as f64).collect());
+            fig.yticklabels = Some(row_order.iter().map(|r| (r + 1).to_string()).collect());
             let xs: Vec<f64> = (1..=ordered.cols()).map(|i| i as f64).collect();
             let ys: Vec<f64> = (1..=ordered.rows()).map(|i| i as f64).collect();
             fig.push_grid(
@@ -8461,10 +8660,24 @@ impl Session {
             let cluster = clusters.get(leaf.saturating_sub(1)).copied().unwrap_or(1.0).max(1.0) as usize;
             colors.push(palette[(cluster - 1) % palette.len()]);
         }
+        // Leaves in tree order so no branches cross; each merge row is
+        // stored as [a b h].
+        let order = metrics::linkage_leaf_order(&z)?;
+        let mut leaf_x = vec![0.0; n];
+        for (slot, &leaf) in order.iter().enumerate() {
+            if let Some(x) = leaf_x.get_mut(leaf) {
+                *x = (slot + 1) as f64;
+            }
+        }
+        let rows_z: Vec<f64> = (0..z.rows()).flat_map(|r| (0..3).map(move |c| (r, c))).map(|(r, c)| z.get(r, c).unwrap_or(0.0)).collect();
+        let ordered_labels: Vec<String> = order.iter().map(|&l| labels.get(l).cloned().unwrap_or_default()).collect();
         if !self.figure_mut().hold {
             self.figure_mut().reset_axes();
         }
-        self.figure_mut().push_dendrogram(z.data().to_vec(), z.rows(), labels, colors);
+        let fig = self.figure_mut();
+        fig.push_dendrogram(rows_z, z.rows(), labels, colors, leaf_x);
+        fig.xticks = Some((1..=n).map(|k| k as f64).collect());
+        fig.xticklabels = Some(ordered_labels);
         Ok(Some(Value::Num(self.cur_fig as f64)))
     }
 
@@ -8516,62 +8729,399 @@ impl Session {
         if !self.figure_mut().hold {
             self.figure_mut().reset_axes();
         }
-        self.figure_mut().push_venn(labels, counts, Vec::new());
+        let fig = self.figure_mut();
+        fig.push_venn(labels, counts, Vec::new());
+        // A diagram, not a chart: round circles, no axes.
+        fig.axis_off = true;
+        fig.equal_aspect = true;
         Ok(Some(Value::Num(self.cur_fig as f64)))
     }
 
     fn quiver_value(&mut self, argv: &[Value], three_d: bool) -> Result<Option<Value>, LangError> {
-        let (x, y, z, u, vv, w) = if three_d {
-            if argv.len() < 6 {
-                return Err(LangError::new("quiver3 needs X,Y,Z,U,V,W", 0));
+        let who = if three_d { "quiver3" } else { "quiver" };
+        // Leading numeric arguments: the data, then an optional scale.
+        let nnum = argv.iter().take_while(|a| !matches!(a, Value::Str(_))).count();
+        let data: Vec<Matrix> = argv.iter().take(nnum).map(|a| a.to_numeric()).collect::<Result<_, _>>()?;
+        let (need, short) = if three_d { (6, 6) } else { (4, 2) };
+        let (ndata, mut scale) = match nnum {
+            k if k == need || k == short => (k, Some(1.0)),
+            k if k == need + 1 || (!three_d && k == short + 1) => (k - 1, Some(argv[k - 1].scalar()?)),
+            _ => {
+                let form = if three_d { "X,Y,Z,U,V,W" } else { "U,V or X,Y,U,V" };
+                return Err(LangError::new(format!("{who} needs {form}, then an optional scale"), 0));
             }
-            (
-                argv[0].to_numeric()?,
-                argv[1].to_numeric()?,
-                argv[2].to_numeric()?,
-                argv[3].to_numeric()?,
-                argv[4].to_numeric()?,
-                Some(argv[5].to_numeric()?),
-            )
-        } else if argv.len() >= 4 {
-            (argv[0].to_numeric()?, argv[1].to_numeric()?, Matrix::zeros(0, 0), argv[2].to_numeric()?, argv[3].to_numeric()?, None)
-        } else if argv.len() >= 2 {
-            let u = argv[0].to_numeric()?;
-            let vv = argv[1].to_numeric()?;
-            let n = u.numel().min(vv.numel());
-            // With matrix components, lay the arrows out on the same grid as
-            // `meshgrid` (x across columns, y down rows); vectors are a 1-D row.
-            let (x, y) = if u.rows() > 1 && u.cols() > 1 && u.dims() == vv.dims() {
-                let rows = u.rows();
-                let xs: Vec<f64> = (0..n).map(|k| (k / rows + 1) as f64).collect();
-                let ys: Vec<f64> = (0..n).map(|k| (k % rows + 1) as f64).collect();
-                (Matrix::row_vector(xs), Matrix::row_vector(ys))
-            } else {
-                (Matrix::row_vector((1..=n).map(|k| k as f64).collect()), Matrix::row_vector(vec![0.0; n]))
-            };
-            (x, y, Matrix::zeros(0, 0), u, vv, None)
-        } else {
-            return Err(LangError::new("quiver needs U,V or X,Y,U,V", 0));
         };
-        let n = x.numel().min(y.numel()).min(u.numel()).min(vv.numel());
-        if n == 0 || (three_d && z.numel() < n) || w.as_ref().is_some_and(|m| m.numel() < n) {
-            return Err(LangError::new("quiver: coordinate and vector lengths must match", 0));
+        // `quiver(..., 0)` turns the automatic scaling off.
+        if scale == Some(0.0) {
+            scale = None;
         }
-        let vectors: Vec<(f64, f64, f64)> = (0..n)
-            .map(|i| (u.get_linear(i).unwrap_or(0.0), vv.get_linear(i).unwrap_or(0.0), w.as_ref().and_then(|m| m.get_linear(i)).unwrap_or(0.0)))
-            .collect();
+        let (u, vv) = (&data[ndata - (2 + three_d as usize)], &data[ndata - (1 + three_d as usize)]);
+        let w = three_d.then(|| &data[ndata - 1]);
+        let (rows, cols) = if u.rows() > 1 && u.cols() > 1 { (u.rows(), u.cols()) } else { (1, u.numel()) };
+        let n = u.numel();
+        if vv.numel() != n || w.is_some_and(|m| m.numel() != n) || n == 0 {
+            return Err(LangError::new(format!("{who}: the vector components must have the same size"), 0));
+        }
+        // Positions: given, expanded from grid vectors, or (without X and
+        // Y) the column and row indices, as MATLAB lays them out.
+        let coord = |m: Option<&Matrix>, axis: usize| -> Result<Vec<f64>, LangError> {
+            let idx = |k: usize| if axis == 0 { (k / rows + 1) as f64 } else { (k % rows + 1) as f64 };
+            match m {
+                None => Ok((0..n).map(idx).collect()),
+                Some(m) if m.numel() == n => Ok(m.data().to_vec()),
+                Some(m) if rows > 1 && m.numel() == if axis == 0 { cols } else { rows } => {
+                    let d = m.data();
+                    Ok((0..n).map(|k| d[if axis == 0 { k / rows } else { k % rows }]).collect())
+                }
+                Some(_) => Err(LangError::new(format!("{who}: the coordinates must match the vector components"), 0)),
+            }
+        };
+        let full = ndata >= need;
+        let x = coord(full.then(|| &data[0]), 0)?;
+        let y = coord(full.then(|| &data[1]), 1)?;
+        let z = if three_d { data[2].data().to_vec() } else { Vec::new() };
+        if three_d && z.len() != n {
+            return Err(LangError::new("quiver3: Z must match the vector components", 0));
+        }
+        let mut vectors: Vec<(f64, f64, f64)> = (0..n).map(|i| (u.data()[i], vv.data()[i], w.map(|m| m.data()[i]).unwrap_or(0.0))).collect();
+        // Trailing options: a LineSpec, then name/value pairs.
+        let mut spec = matplot::LineSpec::new();
+        let mut rest = &argv[nnum..];
+        if let Some(Value::Str(s)) = rest.first() {
+            if rest.len() % 2 == 1 && !s.eq_ignore_ascii_case("off") {
+                spec = matplot::LineSpec::parse(s);
+                rest = &rest[1..];
+            } else if s.eq_ignore_ascii_case("off") {
+                scale = None;
+                rest = &rest[1..];
+            }
+        }
+        for pair in rest.chunks(2) {
+            let (Some(Value::Str(key)), Some(val)) = (pair.first(), pair.get(1)) else {
+                return Err(LangError::new(format!("{who}: options come in name/value pairs"), 0));
+            };
+            match key.to_ascii_lowercase().as_str() {
+                "autoscale" => {
+                    let on = match val {
+                        Value::Str(s) => s.eq_ignore_ascii_case("on"),
+                        other => other.truthy()?,
+                    };
+                    scale = if on { scale.or(Some(1.0)) } else { None };
+                }
+                "autoscalefactor" => scale = scale.map(|_| val.scalar()).transpose()?.map(|f| f / 0.9),
+                _ => apply_plot_prop(&mut spec, key, val)?,
+            }
+        }
+        if let Some(factor) = scale {
+            // Shrink (or grow) every arrow by one factor so the longest
+            // reaches 0.9 of the grid step in each direction — arrows on
+            // a grid then never overlap.
+            // Per axis: (span, step). The step is the grid spacing when the
+            // coordinate repeats (a grid axis), else NaN — a surface's Z or
+            // scattered points are not a grid along that axis.
+            let axis = |c: &[f64]| -> (f64, f64) {
+                let mut u: Vec<f64> = c.iter().copied().filter(|v| v.is_finite()).collect();
+                u.sort_by(f64::total_cmp);
+                u.dedup_by(|a, b| (*a - *b).abs() <= 1e-12 * b.abs().max(1.0));
+                match (u.first(), u.last()) {
+                    (Some(lo), Some(hi)) if u.len() > 1 => {
+                        let span = hi - lo;
+                        (span, if 2 * u.len() <= n { span / (u.len() - 1) as f64 } else { f64::NAN })
+                    }
+                    _ => (0.0, f64::NAN),
+                }
+            };
+            let axes = [axis(&x), axis(&y), if three_d { axis(&z) } else { (0.0, f64::NAN) }];
+            // Axes off the grid take the grid's finest step; with no grid
+            // at all, the typical spacing (spanned volume / n)^(1/dims).
+            let grid = axes.iter().map(|a| a.1).filter(|s| s.is_finite() && *s > 0.0).fold(f64::NAN, f64::min);
+            let fallback = if grid.is_finite() {
+                grid
+            } else {
+                let spans: Vec<f64> = axes.iter().map(|a| a.0).filter(|s| *s > 0.0).collect();
+                spans.iter().product::<f64>().powf(1.0 / spans.len().max(1) as f64) / (n as f64).powf(1.0 / spans.len().max(1) as f64)
+            };
+            let steps = axes.map(|a| if a.1.is_finite() && a.1 > 0.0 { a.1 } else { fallback });
+            let reach = vectors
+                .iter()
+                .map(|&(a, b, c)| {
+                    let r = |d: f64, s: f64| if s.is_finite() { (d / s).abs() } else { 0.0 };
+                    r(a, steps[0]).max(r(b, steps[1])).max(if three_d { r(c, steps[2]) } else { 0.0 })
+                })
+                .filter(|r| r.is_finite())
+                .fold(0.0, f64::max);
+            if reach > 0.0 {
+                let k = 0.9 * factor / reach;
+                for v in &mut vectors {
+                    *v = (v.0 * k, v.1 * k, v.2 * k);
+                }
+            }
+        }
         if !self.figure_mut().hold {
             self.figure_mut().reset_axes();
         }
-        self.figure_mut().push_quiver(
-            if three_d { matplot::SeriesKind::Quiver3 } else { matplot::SeriesKind::Quiver },
-            x.data().to_vec(),
-            y.data().to_vec(),
-            z.data().to_vec(),
-            vectors,
-            matplot::LineSpec::new(),
-        );
+        self.figure_mut().push_quiver(if three_d { matplot::SeriesKind::Quiver3 } else { matplot::SeriesKind::Quiver }, x, y, z, vectors, spec);
         Ok(Some(Value::Num(self.cur_fig as f64)))
+    }
+
+    /// `scatter(x, y[, sz[, c]])` / `scatter3(x, y, z[, sz[, c]])`, then
+    /// `'filled'`, a marker, and name/value pairs. `sz` is the marker area
+    /// in points² (scalar or one per point, `[]` = 36); `c` is a colour
+    /// name, an RGB triplet, one RGB row per point, or one value per point
+    /// mapped through the colormap.
+    /// 3-D polygons: patch(X, Y, Z, C), fill3(X, Y, Z, C, ...), patch(fv)
+    /// and patch('Faces', F, 'Vertices', V, ...). Polygons become triangles
+    /// with only their outlines edged; 'FaceColor', 'EdgeColor',
+    /// 'FaceAlpha' and 'FaceVertexCData' (one value per vertex) apply.
+    fn patch3(&mut self, v: &[Value], who: &str) -> Result<Option<Value>, LangError> {
+        let (mut px, mut py, mut pz) = (Vec::new(), Vec::new(), Vec::new());
+        let mut polys: Vec<Vec<usize>> = Vec::new();
+        let mut cdata: Vec<f64> = Vec::new();
+        let mut face_color: Option<matplot::Rgb> = None;
+        let mut rest: Vec<Value> = Vec::new();
+        let field =
+            |st: &StructArray, k: &str| st.field_names().into_iter().find(|f| f.eq_ignore_ascii_case(k)).and_then(|f| st.field_at(0, &f).cloned());
+        let (mut faces, mut verts): (Option<Matrix>, Option<Matrix>) = (None, None);
+        let mut i = 0;
+        if let Some(Value::Struct(st)) = v.first() {
+            faces = field(st, "faces").map(|f| f.to_matrix()).transpose()?;
+            verts = field(st, "vertices").map(|f| f.to_matrix()).transpose()?;
+            i = 1;
+        }
+        let lead = v[i..].iter().take_while(|a| !matches!(a, Value::Str(_))).count();
+        if faces.is_none() && lead >= 3 {
+            // (X, Y, Z, C) groups: one polygon per column.
+            while i + 2 < v.len() && !v[i..i + 3].iter().any(|a| matches!(a, Value::Str(_))) {
+                let (xm, ym, zm) = (v[i].to_matrix()?, v[i + 1].to_matrix()?, v[i + 2].to_matrix()?);
+                if xm.numel() != ym.numel() || xm.numel() != zm.numel() || xm.numel() == 0 {
+                    return Err(LangError::new(format!("{who}: X, Y and Z must have the same number of elements"), 0));
+                }
+                let (rows, cols) = if xm.rows() == 1 || xm.cols() == 1 { (xm.numel(), 1) } else { xm.shape() };
+                let cval = v.get(i + 3);
+                match cval {
+                    Some(Value::Str(c)) if !is_patch_prop(c) => {
+                        face_color = Some(named_rgb(c).ok_or_else(|| LangError::new(format!("{who}: unknown colour '{c}'"), 0))?);
+                        i += 4;
+                    }
+                    Some(c) if !matches!(c, Value::Str(_)) => {
+                        let m = c.to_matrix()?;
+                        if m.numel() == 3 && xm.numel() != 3 {
+                            face_color = color_triplet(m.data(), who)?;
+                        } else if m.numel() == xm.numel() {
+                            cdata.extend(m.data());
+                        } else if m.numel() == cols {
+                            for c in 0..cols {
+                                cdata.extend(std::iter::repeat_n(m.data()[c], rows));
+                            }
+                        }
+                        i += 4;
+                    }
+                    _ => i += 3,
+                }
+                for c in 0..cols {
+                    let base = px.len();
+                    for r in 0..rows {
+                        let k = c * rows + r;
+                        px.push(xm.data()[k]);
+                        py.push(ym.data()[k]);
+                        pz.push(zm.data()[k]);
+                    }
+                    polys.push((base..base + rows).collect());
+                }
+            }
+        }
+        // Name/value pairs; 'Faces' and 'Vertices' may come here too.
+        while i < v.len() {
+            let Value::Str(key) = &v[i] else {
+                return Err(LangError::new(format!("{who}: expected a property name"), 0));
+            };
+            let val = v.get(i + 1).ok_or_else(|| LangError::new(format!("{who}: '{key}' needs a value"), 0))?;
+            match key.to_ascii_lowercase().as_str() {
+                "faces" => faces = Some(val.to_matrix()?),
+                "vertices" => verts = Some(val.to_matrix()?),
+                "facevertexcdata" => cdata = val.to_matrix()?.data().to_vec(),
+                _ => rest.extend([v[i].clone(), val.clone()]),
+            }
+            i += 2;
+        }
+        if let (Some(f), Some(vm)) = (&faces, &verts) {
+            if vm.cols() < 2 {
+                return Err(LangError::new(format!("{who}: Vertices must have two or three columns"), 0));
+            }
+            for r in 0..vm.rows() {
+                px.push(vm.get(r, 0).unwrap_or(f64::NAN));
+                py.push(vm.get(r, 1).unwrap_or(f64::NAN));
+                pz.push(if vm.cols() >= 3 { vm.get(r, 2).unwrap_or(f64::NAN) } else { 0.0 });
+            }
+            for r in 0..f.rows() {
+                let mut poly = Vec::new();
+                for c in 0..f.cols() {
+                    let k = f.get(r, c).unwrap_or(f64::NAN);
+                    if !k.is_finite() {
+                        break;
+                    }
+                    if k < 1.0 || k > vm.rows() as f64 || k.fract() != 0.0 {
+                        return Err(LangError::new(format!("{who}: face index {k} is not a vertex"), 0));
+                    }
+                    poly.push(k as usize - 1);
+                }
+                if poly.len() >= 3 {
+                    polys.push(poly);
+                }
+            }
+        } else if faces.is_some() || verts.is_some() {
+            return Err(LangError::new(format!("{who}: 'Faces' and 'Vertices' go together"), 0));
+        }
+        if polys.is_empty() {
+            return Err(LangError::new(format!("{who} needs polygons"), 0));
+        }
+        if !cdata.is_empty() && cdata.len() != px.len() {
+            return Err(LangError::new(format!("{who}: colour data needs one value per vertex"), 0));
+        }
+        let (face, fc, interp) = surface_props(&rest, who)?;
+        // Two-column vertices make flat polygons, drawn like 2-D patch.
+        if verts.as_ref().is_some_and(|vm| vm.cols() == 2) {
+            for poly in &polys {
+                let mut sp = matplot::LineSpec::new();
+                sp.color = fc.or(face_color);
+                let fig = self.figure_mut();
+                fig.push_err(matplot::SeriesKind::Patch, poly.iter().map(|&k| px[k]).collect(), poly.iter().map(|&k| py[k]).collect(), None, sp);
+                if let Some(s) = fig.series.last_mut() {
+                    s.face = face.clone();
+                }
+            }
+            return Ok(None);
+        }
+        let (tris, mask) = fan_triangles(&polys);
+        // patch adds to the axes whatever the hold state; fill3 replaces
+        // the plot unless hold is on.
+        if who == "fill3" && !self.figure_mut().hold {
+            self.figure_mut().reset_axes();
+        }
+        let fig = self.figure_mut();
+        fig.push_trimesh(matplot::SeriesKind::TriSurf, px, py, pz, tris, matplot::LineSpec::new());
+        let auto = fig.series.last().and_then(|s| s.spec.color);
+        if let Some(srf) = fig.series.last_mut() {
+            srf.tri_edges = mask;
+            srf.face = face;
+            // A colour, else colour data, else the next default colour;
+            // the outline is black unless set.
+            srf.colors = fc.or(face_color).or(if cdata.is_empty() { auto } else { None }).into_iter().collect();
+            srf.cdata = cdata;
+            if srf.face.edge.is_none() && !srf.face.no_edge {
+                srf.face.edge = Some(matplot::Rgb(0, 0, 0));
+            }
+        }
+        if interp {
+            fig.shading = matplot::Shading::Interp;
+        }
+        Ok(Some(Value::Num(self.cur_fig as f64)))
+    }
+
+    fn scatter_value(&mut self, v: Vec<Value>, three_d: bool) -> Result<Option<Value>, LangError> {
+        let who = if three_d { "scatter3" } else { "scatter" };
+        let ncoord = if three_d { 3 } else { 2 };
+        let nnum = v.iter().take_while(|a| !matches!(a, Value::Str(_) | Value::Cell(_))).count();
+        if nnum < ncoord {
+            return Err(LangError::new(format!("{who} needs {} coordinate vectors", if three_d { "x, y and z" } else { "x and y" }), 0));
+        }
+        let coords: Vec<Vec<f64>> = v.iter().take(ncoord).map(|a| a.to_matrix().map(|m| m.data().to_vec())).collect::<Result<_, _>>()?;
+        let n = coords[0].len();
+        if coords.iter().any(|c| c.len() != n) || n == 0 {
+            return Err(LangError::new(format!("{who}: the coordinate vectors must have the same length"), 0));
+        }
+        let mut spec = matplot::LineSpec::new();
+        spec.marker = Some(matplot::Marker::Circle);
+        spec.dash = matplot::DashStyle::None;
+        let mut sizes: Vec<f64> = Vec::new();
+        let mut colors: Vec<matplot::Rgb> = Vec::new();
+        let mut cdata: Option<Matrix> = None;
+        if let Some(sz) = v.get(ncoord).filter(|_| nnum > ncoord) {
+            let m = sz.to_matrix()?;
+            if m.numel() != 0 && m.numel() != 1 && m.numel() != n {
+                return Err(LangError::new(format!("{who}: the size must be a scalar or one value per point"), 0));
+            }
+            if m.data().iter().any(|a| !(a.is_finite() && *a > 0.0)) {
+                return Err(LangError::new(format!("{who}: sizes must be positive"), 0));
+            }
+            sizes = m.data().to_vec();
+        }
+        if let Some(c) = v.get(ncoord + 1).filter(|_| nnum > ncoord + 1) {
+            cdata = Some(c.to_matrix()?);
+        }
+        let mut filled = false;
+        let mut rest = &v[nnum..];
+        // A colour given by name where `c` goes: scatter(x, y, sz, 'r').
+        while let Some(Value::Str(word)) = rest.first() {
+            if is_plot_prop(word) || matches!(word.trim().to_ascii_lowercase().as_str(), "sizedata" | "cdata" | "markerfacealpha" | "markeredgealpha")
+            {
+                break;
+            }
+            if word.trim().eq_ignore_ascii_case("filled") {
+                filled = true;
+            } else if let Some(c) = named_rgb(word).filter(|_| word.trim().len() > 1 || !"o+*.xsd^v<>ph".contains(word.trim())) {
+                spec.color = Some(c);
+            } else {
+                let mk = matplot::LineSpec::parse(word);
+                if mk.marker.is_none() && mk.color.is_none() {
+                    return Err(LangError::new(format!("{who}: unknown option '{word}'"), 0));
+                }
+                spec.marker = mk.marker.or(spec.marker);
+                spec.color = mk.color.or(spec.color);
+            }
+            rest = &rest[1..];
+        }
+        for pair in rest.chunks(2) {
+            let (Some(Value::Str(key)), Some(val)) = (pair.first(), pair.get(1)) else {
+                return Err(LangError::new(format!("{who}: options come in name/value pairs"), 0));
+            };
+            match key.trim().to_ascii_lowercase().as_str() {
+                "sizedata" => sizes = val.to_matrix()?.data().to_vec(),
+                "cdata" => cdata = Some(val.to_matrix()?),
+                "markeredgecolor" => {
+                    if let Some(c) = color_value(val, who)? {
+                        spec.color = Some(c);
+                    }
+                }
+                "markerfacecolor" if matches!(val, Value::Str(s) if s.trim().eq_ignore_ascii_case("flat")) => filled = true,
+                _ => apply_plot_prop(&mut spec, key, val)?,
+            }
+        }
+        if let Some(c) = cdata {
+            if c.numel() == 3 && c.rows() == 1 {
+                spec.color = color_triplet(c.data(), who)?;
+            } else if c.rows() == n && c.cols() == 3 {
+                for i in 0..n {
+                    let row: Vec<f64> = (0..3).map(|k| c.get(i, k).unwrap_or(0.0)).collect();
+                    colors.extend(color_triplet(&row, who)?);
+                }
+            } else if c.numel() == n {
+                // Values map linearly through the colormap over their range.
+                let (lo, hi) = c.data().iter().filter(|a| a.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &x| (a.min(x), b.max(x)));
+                let span = if hi > lo { hi - lo } else { 1.0 };
+                let cmap = self.figure_mut().cmap.clone();
+                colors = c.data().iter().map(|&x| cmap.map(if x.is_finite() { (x - lo) / span } else { 0.0 })).collect();
+            } else if c.numel() != 0 {
+                return Err(LangError::new(format!("{who}: the colour must be a triplet, one RGB row per point, or one value per point"), 0));
+            }
+        }
+        let fig = self.figure_mut();
+        if !fig.hold {
+            fig.reset_axes();
+        }
+        let mut coords = coords.into_iter();
+        let (x, y, z) = (coords.next().unwrap_or_default(), coords.next().unwrap_or_default(), coords.next().unwrap_or_default());
+        if three_d {
+            fig.push_xyz(x, y, z, spec);
+        } else {
+            fig.push(matplot::SeriesKind::Scatter, x, y, spec);
+        }
+        if let Some(sr) = fig.series.last_mut() {
+            sr.sizes = sizes;
+            sr.colors = colors;
+            sr.face.marker_fill = filled;
+        }
+        Ok(None)
     }
 
     /// Evaluate args then apply a figure-related command.
@@ -8668,16 +9218,32 @@ impl Session {
                 }
                 Ok(None)
             }
-            "plot" | "scatter" | "stem" | "bar" | "stairs" | "area" | "semilogx" | "semilogy" | "loglog" => {
+            "scatter" | "scatter3" => {
+                let v = self.eval_args(args)?;
+                if let Some(Value::Object(o)) = v.first() {
+                    if o.class_name == "graph" || o.class_name == "digraph" {
+                        return self.plot_graph_object(o, &v[1..]);
+                    }
+                }
+                self.scatter_value(v, name == "scatter3")
+            }
+            "plot" | "stem" | "bar" | "stairs" | "area" | "semilogx" | "semilogy" | "loglog" => {
                 let kind = match name {
-                    "scatter" => SeriesKind::Scatter,
                     "stem" => SeriesKind::Stem,
                     "stairs" => SeriesKind::Stairs,
                     "area" => SeriesKind::Area,
                     _ if name == "bar" => SeriesKind::Bar,
                     _ => SeriesKind::Line,
                 };
-                let out = self.add_series(kind, args)?;
+                let mut v = self.eval_args(args)?;
+                let bar_opts = if kind == SeriesKind::Bar { Some(Self::bar_options(&mut v)?) } else { None };
+                // Without `hold`, add_series replaces the axes contents.
+                let before = if self.figure_mut().hold { self.figure_mut().series.len() } else { 0 };
+                let out = self.add_series_vals(kind, v)?;
+                if let Some(opts) = bar_opts {
+                    // One call's columns form side-by-side groups or stacks.
+                    self.layout_bars(before, &opts);
+                }
                 {
                     // Set the scale *after* add_series — a `!hold` replace
                     // resets axis state to linear defaults.
@@ -8762,18 +9328,980 @@ impl Session {
                 }
                 Ok(Some(Value::Num(n)))
             }
-            "histogram" => {
+            "yyaxis" => {
+                // yyaxis left|right: give the axes a second y axis on the
+                // right and choose which side plotting, ylim and ylabel use.
+                // Plots already there stay on the left.
                 let v = self.eval_args(args)?;
-                let m = v.first().ok_or_else(|| LangError::new("histogram needs data", 0))?.to_matrix()?;
-                let nb = if v.len() > 1 { v.scalar_at(1)? as usize } else { 10 };
-                check_elems(nb)?;
-                let (counts, edges) = histcounts(&m, nb);
-                let centres: Vec<f64> = edges.windows(2).map(|w| (w[0] + w[1]) / 2.0).collect();
+                let right = match v.first() {
+                    Some(Value::Str(t)) if t.eq_ignore_ascii_case("left") => false,
+                    Some(Value::Str(t)) if t.eq_ignore_ascii_case("right") => true,
+                    _ => return Err(LangError::new("yyaxis takes 'left' or 'right'", 0)),
+                };
+                let fig = self.figure_mut();
+                fig.yy.get_or_insert_with(matplot::YyAxes::default).right_active = right;
+                Ok(None)
+            }
+            "pareto" => {
+                // pareto(y[, names][, threshold]): bars sorted tallest first
+                // on the left axis (0 to the total), the cumulative
+                // percentage as a line on a right axis (0 to 100). Shows the
+                // bars that make up `threshold` (0.95) of the total, at most
+                // 10 of them.
+                let v = self.eval_args(args)?;
+                let y = v.first().ok_or_else(|| LangError::new("pareto needs data", 0))?.to_matrix()?;
+                let vals = y.data().to_vec();
+                if vals.iter().any(|a| !a.is_finite() || *a < 0.0) {
+                    return Err(LangError::new("pareto: values must be finite and non-negative", 0));
+                }
+                let mut names: Option<Vec<String>> = None;
+                let mut threshold = 0.95;
+                for a in &v[1..] {
+                    match a {
+                        Value::Cell(c) => {
+                            names = Some(
+                                c.items
+                                    .iter()
+                                    .map(|it| match it {
+                                        Value::Str(t) => t.clone(),
+                                        other => fmt_value(other, false).to_string().trim().to_string(),
+                                    })
+                                    .collect(),
+                            )
+                        }
+                        Value::Num(t) if *t > 0.0 && *t <= 1.0 => threshold = *t,
+                        Value::Mat(m) if m.numel() == vals.len() => names = Some(m.data().iter().map(|&t| tick_label_num(t)).collect()),
+                        _ => return Err(LangError::new("pareto: expected names (a cell array) or a threshold in (0, 1]", 0)),
+                    }
+                }
+                if names.as_ref().is_some_and(|n| n.len() != vals.len()) {
+                    return Err(LangError::new("pareto: one name per value", 0));
+                }
+                let total: f64 = vals.iter().sum();
+                let mut order: Vec<usize> = (0..vals.len()).collect();
+                order.sort_by(|&a, &b| vals[b].total_cmp(&vals[a]));
+                let mut cum = Vec::with_capacity(order.len());
+                let mut acc = 0.0;
+                for &i in &order {
+                    acc += vals[i];
+                    cum.push(if total > 0.0 { 100.0 * acc / total } else { 0.0 });
+                }
+                let shown =
+                    cum.iter().position(|&c| c >= 100.0 * threshold - 1e-9).map(|k| k + 1).unwrap_or(order.len()).min(10).max(1.min(order.len()));
+                let pos: Vec<f64> = (1..=shown).map(|k| k as f64).collect();
+                let labels: Vec<String> =
+                    order[..shown].iter().map(|&i| names.as_ref().map(|n| n[i].clone()).unwrap_or_else(|| (i + 1).to_string())).collect();
                 if !self.figure_mut().hold {
                     self.figure_mut().reset_axes();
                 }
-                self.figure_mut().push(SeriesKind::Bar, centres, counts, matplot::LineSpec::new());
+                self.figure_mut().yy = None;
+                let held = self.figure_mut().hold;
+                self.figure_mut().hold = true;
+                let out = self.builtin_values(
+                    "bar",
+                    vec![
+                        Value::Mat(Matrix::row_vector(pos.clone())),
+                        Value::Mat(Matrix::row_vector(order[..shown].iter().map(|&i| vals[i]).collect())),
+                    ],
+                    1,
+                );
+                let out = out.and_then(|_| {
+                    self.figure_mut().yy = Some(matplot::YyAxes { right_active: true, ..Default::default() });
+                    self.builtin_values(
+                        "plot",
+                        vec![Value::Mat(Matrix::row_vector(pos.clone())), Value::Mat(Matrix::row_vector(cum[..shown].to_vec()))],
+                        1,
+                    )
+                });
+                self.figure_mut().hold = held;
+                out?;
+                let fig = self.figure_mut();
+                fig.xticks = Some(pos);
+                fig.xticklabels = Some(labels);
+                fig.ylim = Some((0.0, if total > 0.0 { total } else { 1.0 }));
+                if let Some(yy) = fig.yy.as_mut() {
+                    yy.ylim_right = Some((0.0, 100.0));
+                    yy.right_active = false;
+                }
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
+            "swarmchart" => {
+                // swarmchart(x, y[, sz, c], ..., 'XJitter', mode,
+                // 'XJitterWidth', w): a scatter plot whose points spread
+                // sideways around each x value, widest where y is densest.
+                let mut v = self.eval_args(args)?;
+                let mut mode = "density".to_string();
+                let mut width: Option<f64> = None;
+                let mut i = 0;
+                while i + 1 < v.len() {
+                    let key = match &v[i] {
+                        Value::Str(k) => k.to_ascii_lowercase(),
+                        _ => {
+                            i += 1;
+                            continue;
+                        }
+                    };
+                    match key.as_str() {
+                        "xjitter" => {
+                            mode = match &v[i + 1] {
+                                Value::Str(m) => m.to_ascii_lowercase(),
+                                _ => return Err(LangError::new("swarmchart: 'XJitter' takes 'none', 'density', 'rand' or 'randn'", 0)),
+                            };
+                            if !matches!(mode.as_str(), "none" | "density" | "rand" | "randn") {
+                                return Err(LangError::new(format!("swarmchart: unknown 'XJitter' mode '{mode}'"), 0));
+                            }
+                            v.drain(i..i + 2);
+                        }
+                        "xjitterwidth" => {
+                            let w = v[i + 1].scalar()?;
+                            if !(w.is_finite() && w >= 0.0) {
+                                return Err(LangError::new("swarmchart: 'XJitterWidth' must be a non-negative number", 0));
+                            }
+                            width = Some(w);
+                            v.drain(i..i + 2);
+                        }
+                        _ => i += 1,
+                    }
+                }
+                if v.len() < 2 {
+                    return Err(LangError::new("swarmchart needs x and y", 0));
+                }
+                let (x, y) = (v[0].to_matrix()?, v[1].to_matrix()?);
+                if x.numel() != y.numel() {
+                    return Err(LangError::new("swarmchart: x and y must have the same number of elements", 0));
+                }
+                let mut ux: Vec<f64> = x.data().iter().copied().filter(|a| a.is_finite()).collect();
+                ux.sort_by(f64::total_cmp);
+                ux.dedup();
+                // Default spread: 90% of the closest spacing of the x values.
+                let w = width.unwrap_or_else(|| ux.windows(2).map(|p| p[1] - p[0]).fold(f64::INFINITY, f64::min).min(1.0) * 0.9);
+                let w = if w.is_finite() { w } else { 0.9 };
+                let mut xj = x.data().to_vec();
+                for &g in &ux {
+                    let idx: Vec<usize> = (0..xj.len()).filter(|&k| x.data()[k] == g).collect();
+                    let ys: Vec<f64> = idx.iter().map(|&k| y.data()[k]).collect();
+                    // Gaussian kernel density of y in this group (normal
+                    // reference bandwidth), scaled to 1 at its peak.
+                    let n = ys.len() as f64;
+                    let mean = ys.iter().sum::<f64>() / n;
+                    let sd = (ys.iter().map(|a| (a - mean).powi(2)).sum::<f64>() / (n - 1.0).max(1.0)).sqrt();
+                    let h = if sd > 0.0 { 1.06 * sd * n.powf(-0.2) } else { 1.0 };
+                    let dens: Vec<f64> = ys.iter().map(|a| ys.iter().map(|b| (-0.5 * ((a - b) / h).powi(2)).exp()).sum::<f64>()).collect();
+                    let peak = dens.iter().cloned().fold(0.0, f64::max).max(f64::MIN_POSITIVE);
+                    for (j, &k) in idx.iter().enumerate() {
+                        let off = match mode.as_str() {
+                            "none" => 0.0,
+                            "rand" => (self.next_f64() - 0.5) * w,
+                            "randn" => {
+                                // Box-Muller, clipped to the band.
+                                let (u1, u2) = (self.next_f64().max(f64::MIN_POSITIVE), self.next_f64());
+                                ((-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos() * w / 6.0).clamp(-w / 2.0, w / 2.0)
+                            }
+                            _ => (self.next_f64() - 0.5) * w * dens[j] / peak,
+                        };
+                        xj[k] = g + off;
+                    }
+                }
+                v[0] = Value::Mat(Matrix::row_vector(xj));
+                v[1] = Value::Mat(Matrix::row_vector(y.data().to_vec()));
+                self.scatter_value(v, false)?;
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
+            "plotmatrix" => {
+                // plotmatrix(X[, Y][, spec]): a grid of scatter plots, the
+                // columns of Y against the columns of X; with X alone, the
+                // diagonal holds histograms of each column.
+                let v = self.eval_args(args)?;
+                let nnum = v.iter().take_while(|a| matches!(a, Value::Mat(_) | Value::Num(_))).count();
+                let spec_txt = match v.get(nnum) {
+                    Some(Value::Str(t)) => t.clone(),
+                    _ => ".".to_string(),
+                };
+                let as_cols = |m: Matrix| if m.rows() == 1 { m.transpose() } else { m };
+                let (x, y, diag) = match nnum {
+                    1 => {
+                        let x = as_cols(v[0].to_matrix()?);
+                        (x.clone(), x, true)
+                    }
+                    2 => (as_cols(v[0].to_matrix()?), as_cols(v[1].to_matrix()?), false),
+                    _ => return Err(LangError::new("plotmatrix needs X, or X and Y", 0)),
+                };
+                if x.rows() != y.rows() {
+                    return Err(LangError::new("plotmatrix: X and Y must have the same number of rows", 0));
+                }
+                let (p, q) = (x.cols(), y.cols());
+                if p == 0 || q == 0 || p.saturating_mul(q) > 400 {
+                    return Err(LangError::new("plotmatrix: between 1 and 400 panels", 0));
+                }
+                let col = |m: &Matrix, j: usize| (0..m.rows()).map(|r| m.get(r, j).unwrap_or(f64::NAN)).collect::<Vec<f64>>();
+                self.figure_mut().clear();
+                for i in 0..q {
+                    for j in 0..p {
+                        self.figure_mut().subplot(q, p, &[i * p + j + 1]);
+                        if diag && i == j {
+                            self.builtin_values("histogram", vec![Value::Mat(Matrix::col_vector(col(&x, j)))], 1)?;
+                        } else {
+                            let mut spec = matplot::LineSpec::parse(&spec_txt);
+                            spec.dash = matplot::DashStyle::None;
+                            if spec.marker.is_none() {
+                                spec.marker = Some(matplot::Marker::Point);
+                            }
+                            spec.color = spec.color.or(Some(matplot::CYCLE[0]));
+                            self.figure_mut().push(SeriesKind::Line, col(&x, j), col(&y, i), spec);
+                        }
+                    }
+                }
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
+            "scatterhist" => {
+                // scatterhist(x, y): a scatter plot with the histogram of x
+                // above it and the histogram of y on its right, sharing its
+                // axis limits.
+                let v = self.eval_args(args)?;
+                if v.len() < 2 {
+                    return Err(LangError::new("scatterhist needs x and y", 0));
+                }
+                let (x, y) = (v[0].to_matrix()?, v[1].to_matrix()?);
+                if x.numel() != y.numel() {
+                    return Err(LangError::new("scatterhist: x and y must have the same number of elements", 0));
+                }
+                let auto = HistOptions { method: "auto".into(), norm: "count".into(), ..HistOptions::default() };
+                let (nx, ex, _) = hist_bins(x.data(), &auto)?;
+                let (ny, ey, _) = hist_bins(y.data(), &auto)?;
+                let mids = |e: &[f64]| Value::Mat(Matrix::row_vector(e.windows(2).map(|w| (w[0] + w[1]) / 2.0).collect()));
+                let main: [usize; 9] = [5, 6, 7, 9, 10, 11, 13, 14, 15];
+                self.figure_mut().clear();
+                self.figure_mut().subplot(4, 4, &main);
+                self.scatter_value(
+                    vec![Value::Mat(Matrix::row_vector(x.data().to_vec())), Value::Mat(Matrix::row_vector(y.data().to_vec()))],
+                    false,
+                )?;
+                let [xl, yl, _] = matplot::axis_limits(self.figure_mut());
+                self.figure_mut().subplot(4, 4, &[1, 2, 3]);
+                self.builtin_values("bar", vec![mids(&ex), Value::Mat(Matrix::row_vector(nx)), Value::Num(1.0)], 1)?;
+                self.figure_mut().xlim = Some(xl);
+                self.figure_mut().subplot(4, 4, &[8, 12, 16]);
+                self.builtin_values("barh", vec![mids(&ey), Value::Mat(Matrix::row_vector(ny)), Value::Num(1.0)], 1)?;
+                self.figure_mut().ylim = Some(yl);
+                self.figure_mut().subplot(4, 4, &main);
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
+            "delaunay" => {
+                // T = delaunay(x, y): triangles of the Delaunay triangulation
+                // as rows of 1-based point indices.
+                let v = self.eval_args(args)?;
+                let (x, y) = match v.as_slice() {
+                    [p] => {
+                        let m = p.to_matrix()?;
+                        if m.cols() != 2 {
+                            return Err(LangError::new("delaunay needs x and y, or an n-by-2 matrix", 0));
+                        }
+                        (
+                            (0..m.rows()).map(|r| m.get(r, 0).unwrap_or(f64::NAN)).collect::<Vec<_>>(),
+                            (0..m.rows()).map(|r| m.get(r, 1).unwrap_or(f64::NAN)).collect::<Vec<_>>(),
+                        )
+                    }
+                    [a, b, ..] => (a.to_matrix()?.data().to_vec(), b.to_matrix()?.data().to_vec()),
+                    [] => return Err(LangError::new("delaunay needs x and y", 0)),
+                };
+                if x.len() != y.len() {
+                    return Err(LangError::new("delaunay: x and y must have the same length", 0));
+                }
+                check_elems(x.len().saturating_mul(x.len()))?;
+                let tris = delaunay2(&x, &y);
+                let mut out = Matrix::zeros(tris.len(), 3);
+                for (r, t) in tris.iter().enumerate() {
+                    for (c, &i) in t.iter().enumerate() {
+                        let _ = out.set(r, c, (i + 1) as f64);
+                    }
+                }
+                Ok(Some(Value::Mat(out)))
+            }
+            "trisurf" | "trimesh" => {
+                // trisurf(T, x, y, z[, c], Name, Value): the triangles in the
+                // rows of T (1-based indices into x, y, z), coloured by z or
+                // c like surf; trimesh draws their edges over white faces.
+                let mut v = self.eval_args(args)?;
+                let nnum = v.iter().take_while(|a| matches!(a, Value::Mat(_) | Value::Num(_))).count();
+                if nnum < 4 {
+                    return Err(LangError::new(format!("{name} needs T, x, y and z"), 0));
+                }
+                let props = v.split_off(nnum);
+                let t = v[0].to_matrix()?;
+                let (x, y, z) = (v[1].to_matrix()?.data().to_vec(), v[2].to_matrix()?.data().to_vec(), v[3].to_matrix()?.data().to_vec());
+                let n = x.len();
+                if y.len() != n || z.len() != n {
+                    return Err(LangError::new(format!("{name}: x, y and z must have the same length"), 0));
+                }
+                let tris = tri_rows(&t, n, name)?;
+                let cdata = match v.get(4) {
+                    Some(c) => {
+                        let c = c.to_matrix()?;
+                        if c.numel() != n {
+                            return Err(LangError::new(format!("{name}: C needs one value per point"), 0));
+                        }
+                        c.data().to_vec()
+                    }
+                    None => Vec::new(),
+                };
+                let (face, face_color, interp) = surface_props(&props, name)?;
+                if !self.figure_mut().hold {
+                    self.figure_mut().reset_axes();
+                }
+                let kind = if name == "trisurf" { SeriesKind::TriSurf } else { SeriesKind::TriMesh };
+                let fig = self.figure_mut();
+                fig.push_trimesh(kind, x, y, z, tris, matplot::LineSpec::new());
+                if let Some(srf) = fig.series.last_mut() {
+                    srf.cdata = cdata;
+                    srf.face = face;
+                    srf.colors = face_color.into_iter().collect();
+                }
+                if interp {
+                    fig.shading = matplot::Shading::Interp;
+                }
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
+            "waterfall" => {
+                // waterfall(Z) | waterfall(X, Y, Z[, C]): each row of Z as a
+                // curve along x with a white curtain down to the lowest
+                // value; curves coloured by height (or C), hidden behind
+                // the curtains in front.
+                let v = self.eval_args(args)?;
+                let (xm, ym, zm, cm) = match v.len() {
+                    1 => (None, None, v[0].to_matrix()?, None),
+                    2 => (None, None, v[0].to_matrix()?, Some(v[1].to_matrix()?)),
+                    3 => (Some(v[0].to_matrix()?), Some(v[1].to_matrix()?), v[2].to_matrix()?, None),
+                    4 => (Some(v[0].to_matrix()?), Some(v[1].to_matrix()?), v[2].to_matrix()?, Some(v[3].to_matrix()?)),
+                    _ => return Err(LangError::new("waterfall needs (Z), (Z, C), (X, Y, Z) or (X, Y, Z, C)", 0)),
+                };
+                let (rows, cols) = zm.shape();
+                if rows < 1 || cols < 2 {
+                    return Err(LangError::new("waterfall needs at least two columns", 0));
+                }
+                check_elems(rows.saturating_mul(cols).saturating_mul(4))?;
+                if cm.as_ref().is_some_and(|c| c.numel() != zm.numel()) {
+                    return Err(LangError::new("waterfall: C must be the same size as Z", 0));
+                }
+                let coord = |m: &Option<Matrix>, r: usize, c: usize, along_cols: bool| -> Result<f64, LangError> {
+                    Ok(match m {
+                        None => (if along_cols { c } else { r } + 1) as f64,
+                        Some(m) if m.numel() == rows * cols => m.get(r, c).unwrap_or(f64::NAN),
+                        Some(m) if along_cols && m.numel() == cols => m.data()[c],
+                        Some(m) if !along_cols && m.numel() == rows => m.data()[r],
+                        Some(_) => return Err(LangError::new("waterfall: X and Y must be vectors matching Z or matrices its size", 0)),
+                    })
+                };
+                let zmin = zm.data().iter().copied().filter(|a| a.is_finite()).fold(f64::INFINITY, f64::min);
+                let zmin = if zmin.is_finite() { zmin } else { 0.0 };
+                let (mut px, mut py, mut pz, mut pc) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                let (mut tris, mut mask) = (Vec::new(), Vec::new());
+                for r in 0..rows {
+                    let base = px.len();
+                    // Bottom then top vertex of each column.
+                    for c in 0..cols {
+                        let (x, y, z) = (coord(&xm, r, c, true)?, coord(&ym, r, c, false)?, zm.get(r, c).unwrap_or(f64::NAN));
+                        let col = cm.as_ref().map(|m| m.get(r, c).unwrap_or(f64::NAN)).unwrap_or(z);
+                        px.extend([x, x]);
+                        py.extend([y, y]);
+                        pz.extend([zmin, z]);
+                        pc.extend([col, col]);
+                    }
+                    for c in 0..cols - 1 {
+                        let (b0, t0, b1, t1) = (base + 2 * c, base + 2 * c + 1, base + 2 * c + 2, base + 2 * c + 3);
+                        // Outline: the top curve, the bottom, and the
+                        // curtain's two ends.
+                        tris.push([b0, t0, t1]);
+                        mask.push(2 | if c == 0 { 1 } else { 0 });
+                        tris.push([b0, t1, b1]);
+                        mask.push(4 | if c + 2 == cols { 2 } else { 0 });
+                    }
+                }
+                if !self.figure_mut().hold {
+                    self.figure_mut().reset_axes();
+                }
+                let fig = self.figure_mut();
+                fig.push_trimesh(SeriesKind::TriMesh, px, py, pz, tris, matplot::LineSpec::new());
+                if let Some(srf) = fig.series.last_mut() {
+                    srf.tri_edges = mask;
+                    srf.cdata = pc;
+                    // Curtains paint back to front by their base.
+                    srf.levels = vec![zmin];
+                }
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
+            "fill3" => {
+                // fill3(X, Y, Z, C, ...): filled 3-D polygons, one per
+                // column of X, Y and Z.
+                let v = self.eval_args(args)?;
+                self.patch3(&v, name)
+            }
+            "bar3" => {
+                // bar3(Z[, width]): one solid bar per element, columns of Z
+                // along x, rows along y, each column in its own colour.
+                let v = self.eval_args(args)?;
+                let z = v.first().ok_or_else(|| LangError::new("bar3 needs data", 0))?.to_matrix()?;
+                let z = if z.rows() == 1 { z.transpose() } else { z };
+                let w = match v.get(1) {
+                    Some(Value::Num(x)) => *x,
+                    _ => 0.8,
+                };
+                if !(w > 0.0 && w.is_finite()) {
+                    return Err(LangError::new("bar3: the width must be positive", 0));
+                }
+                check_elems(z.numel().saturating_mul(12))?;
+                if !self.figure_mut().hold {
+                    self.figure_mut().reset_axes();
+                }
+                let fig = self.figure_mut();
+                let face = matplot::FaceStyle::default();
+                for c in 0..z.cols() {
+                    let col = matplot::CYCLE[c % matplot::CYCLE.len()];
+                    for r in 0..z.rows() {
+                        let h = z.get(r, c).unwrap_or(0.0);
+                        if h.is_finite() && h != 0.0 {
+                            let (xc, yc) = ((c + 1) as f64, (r + 1) as f64);
+                            push_box(fig, (xc - w / 2.0, xc + w / 2.0), (yc - w / 2.0, yc + w / 2.0), (h.min(0.0), h.max(0.0)), col, &face);
+                        }
+                    }
+                }
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
+            "histogram2" => {
+                // histogram2(x, y[, nbins | xedges, yedges], Name, Value):
+                // bivariate counts drawn as solid bars over the bins.
+                let v = self.eval_args(args)?;
+                let (n, xe, ye) = hist2_counts(&v, "histogram2")?;
+                if !self.figure_mut().hold {
+                    self.figure_mut().reset_axes();
+                }
+                let fig = self.figure_mut();
+                let col = fig.next_color();
+                let face = matplot::FaceStyle::default();
+                for i in 0..xe.len() - 1 {
+                    for j in 0..ye.len() - 1 {
+                        let h = n.get(i, j).unwrap_or(0.0);
+                        if h > 0.0 {
+                            push_box(fig, (xe[i], xe[i + 1]), (ye[j], ye[j + 1]), (0.0, h), col, &face);
+                        }
+                    }
+                }
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
+            "ribbon" => {
+                // ribbon(Y) | ribbon(x, Y[, width]): each column of Y as a
+                // strip of width 0.75 at x = column number, coloured through
+                // the colormap by column.
+                let v = self.eval_args(args)?;
+                let (xs, y, w) = match v.as_slice() {
+                    [y] => {
+                        let y = y.to_matrix()?;
+                        let y = if y.rows() == 1 { y.transpose() } else { y };
+                        ((1..=y.rows()).map(|k| k as f64).collect::<Vec<f64>>(), y, 0.75)
+                    }
+                    [x, y, rest @ ..] => {
+                        let y = y.to_matrix()?;
+                        let y = if y.rows() == 1 { y.transpose() } else { y };
+                        let w = rest.first().map(|r| r.scalar()).transpose()?.unwrap_or(0.75);
+                        (x.to_matrix()?.data().to_vec(), y, w)
+                    }
+                    [] => return Err(LangError::new("ribbon needs data", 0)),
+                };
+                let m = y.rows();
+                if xs.len() != m || m < 2 {
+                    return Err(LangError::new("ribbon: x must have one value per row of Y (at least two)", 0));
+                }
+                if !self.figure_mut().hold {
+                    self.figure_mut().reset_axes();
+                }
+                let fig = self.figure_mut();
+                for c in 0..y.cols() {
+                    let xc = (c + 1) as f64;
+                    let (mut gx, mut gy, mut gz) = (Vec::with_capacity(2 * m), Vec::with_capacity(2 * m), Vec::with_capacity(2 * m));
+                    for side in [xc - w / 2.0, xc + w / 2.0] {
+                        for (r, &xr) in xs.iter().enumerate() {
+                            gx.push(side);
+                            gy.push(xr);
+                            gz.push(y.get(r, c).unwrap_or(f64::NAN));
+                        }
+                    }
+                    let mut spec = matplot::LineSpec::new();
+                    spec.color = Some(matplot::CYCLE[0]);
+                    fig.push_grid(SeriesKind::Surf, gx, gy, gz, m, 2, Vec::new(), spec);
+                    if let Some(srf) = fig.series.last_mut() {
+                        srf.cdata = vec![xc; 2 * m];
+                    }
+                }
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
+            "slice" => {
+                // slice(V, xs, ys, zs) | slice(X, Y, Z, V, xs, ys, zs): planes
+                // through a volume at the given x, y and z values, coloured
+                // by V interpolated onto them.
+                let v = self.eval_args(args)?;
+                let (vol, coords, at) = match v.len() {
+                    4 => (v[0].to_matrix()?, None, &v[1..4]),
+                    7 => (v[3].to_matrix()?, Some((v[0].to_matrix()?, v[1].to_matrix()?, v[2].to_matrix()?)), &v[4..7]),
+                    _ => return Err(LangError::new("slice needs (V, xs, ys, zs) or (X, Y, Z, V, xs, ys, zs)", 0)),
+                };
+                let d = vol.dims().to_vec();
+                let (ny, nx, nz) = (d[0], d.get(1).copied().unwrap_or(1), d.get(2).copied().unwrap_or(1));
+                if nx < 2 || ny < 2 || nz < 2 {
+                    return Err(LangError::new("slice needs a 3-D volume at least 2 in each direction", 0));
+                }
+                let axis = |m: Option<&Matrix>, n: usize, stride: usize| -> Vec<f64> {
+                    match m {
+                        Some(m) if m.numel() == n => m.data().to_vec(),
+                        Some(m) if m.numel() >= n * stride => (0..n).map(|k| m.data()[k * stride]).collect(),
+                        _ => (1..=n).map(|k| k as f64).collect(),
+                    }
+                };
+                let (xv, yv, zv) = match &coords {
+                    Some((x, y, z)) => (axis(Some(x), nx, ny), axis(Some(y), ny, 1), axis(Some(z), nz, nx * ny)),
+                    None => (axis(None, nx, 1), axis(None, ny, 1), axis(None, nz, 1)),
+                };
+                let at_vals = |k: usize| -> Result<Vec<f64>, LangError> { Ok(at[k].to_matrix()?.data().to_vec()) };
+                let val = |r: usize, c: usize, p: usize| vol.get_nd(&[r, c, p]).unwrap_or(f64::NAN);
+                // Fractional index of `s` along `axis`, if inside it.
+                let locate = |axis: &[f64], s: f64| -> Option<(usize, f64)> {
+                    (0..axis.len() - 1).find_map(|k| {
+                        let (a, b) = (axis[k], axis[k + 1]);
+                        let (lo, hi) = (a.min(b), a.max(b));
+                        (s >= lo && s <= hi && b != a).then(|| (k, (s - a) / (b - a)))
+                    })
+                };
+                if !self.figure_mut().hold {
+                    self.figure_mut().reset_axes();
+                }
+                // Each cut is a grid: rows along its first free axis, columns
+                // along its second, with V interpolated between the two
+                // neighbouring volume planes.
+                struct Plane {
+                    x: Vec<f64>,
+                    y: Vec<f64>,
+                    z: Vec<f64>,
+                    c: Vec<f64>,
+                    rows: usize,
+                    cols: usize,
+                }
+                let mut planes: Vec<Plane> = Vec::new();
+                for s in at_vals(0)? {
+                    let Some((i, t)) = locate(&xv, s) else { continue };
+                    let mut pl = Plane { x: vec![], y: vec![], z: vec![], c: vec![], rows: ny, cols: nz };
+                    for (p, &zp) in zv.iter().enumerate() {
+                        for (r, &yr) in yv.iter().enumerate() {
+                            pl.x.push(s);
+                            pl.y.push(yr);
+                            pl.z.push(zp);
+                            pl.c.push((1.0 - t) * val(r, i, p) + t * val(r, i + 1, p));
+                        }
+                    }
+                    planes.push(pl);
+                }
+                for s in at_vals(1)? {
+                    let Some((j, t)) = locate(&yv, s) else { continue };
+                    let mut pl = Plane { x: vec![], y: vec![], z: vec![], c: vec![], rows: nx, cols: nz };
+                    for (p, &zp) in zv.iter().enumerate() {
+                        for (c, &xc) in xv.iter().enumerate() {
+                            pl.x.push(xc);
+                            pl.y.push(s);
+                            pl.z.push(zp);
+                            pl.c.push((1.0 - t) * val(j, c, p) + t * val(j + 1, c, p));
+                        }
+                    }
+                    planes.push(pl);
+                }
+                for s in at_vals(2)? {
+                    let Some((k, t)) = locate(&zv, s) else { continue };
+                    let mut pl = Plane { x: vec![], y: vec![], z: vec![], c: vec![], rows: ny, cols: nx };
+                    for (c, &xc) in xv.iter().enumerate() {
+                        for (r, &yr) in yv.iter().enumerate() {
+                            pl.x.push(xc);
+                            pl.y.push(yr);
+                            pl.z.push(s);
+                            pl.c.push((1.0 - t) * val(r, c, k) + t * val(r, c, k + 1));
+                        }
+                    }
+                    planes.push(pl);
+                }
+                let fig = self.figure_mut();
+                for pl in planes {
+                    let mut spec = matplot::LineSpec::new();
+                    spec.color = Some(matplot::CYCLE[0]);
+                    fig.push_grid(SeriesKind::Surf, pl.x, pl.y, pl.z, pl.rows, pl.cols, Vec::new(), spec);
+                    if let Some(srf) = fig.series.last_mut() {
+                        srf.cdata = pl.c;
+                    }
+                }
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
+            "polarplot" | "compass" => {
+                // polarplot(theta, rho[, spec]) | polarplot(rho): angles in
+                // radians, drawn on polar axes. compass(u, v) | compass(z):
+                // arrows from the origin on the same axes.
+                let v = self.eval_args(args)?;
+                let nnum = v.iter().take_while(|a| matches!(a, Value::Mat(_) | Value::Num(_) | Value::Cplx(_))).count();
+                let rest: Vec<Value> = v[nnum..].to_vec();
+                if !self.figure_mut().hold {
+                    self.figure_mut().reset_axes();
+                }
+                let held = self.figure_mut().hold;
+                self.figure_mut().hold = true;
+                let out = if name == "compass" {
+                    let (u, w) = complex_pair(&v[..nnum], "compass")?;
+                    let zeros = Value::Mat(Matrix::zeros(u.rows(), u.cols()));
+                    let mut argv = vec![zeros.clone(), zeros, Value::Mat(u), Value::Mat(w), Value::Num(0.0)];
+                    argv.extend(rest);
+                    self.quiver_value(&argv, false).map(|_| ())
+                } else {
+                    let (theta, rho) = match nnum {
+                        1 => {
+                            let r = v[0].to_matrix()?;
+                            let n = r.rows().max(r.cols()).max(2);
+                            (Matrix::row_vector((0..r.numel()).map(|k| std::f64::consts::TAU * k as f64 / n as f64).collect()), r)
+                        }
+                        2 => (v[0].to_matrix()?, v[1].to_matrix()?),
+                        _ => return Err(LangError::new("polarplot needs (theta, rho) or (rho)", 0)),
+                    };
+                    if theta.numel() != rho.numel() {
+                        return Err(LangError::new("polarplot: theta and rho must have the same number of elements", 0));
+                    }
+                    let xs: Vec<f64> = theta.data().iter().zip(rho.data()).map(|(t, r)| r * t.cos()).collect();
+                    let ys: Vec<f64> = theta.data().iter().zip(rho.data()).map(|(t, r)| r * t.sin()).collect();
+                    let mut argv = vec![
+                        Value::Mat(Matrix::from_col_major_nd(rho.dims(), xs).map_err(lang)?),
+                        Value::Mat(Matrix::from_col_major_nd(rho.dims(), ys).map_err(lang)?),
+                    ];
+                    argv.extend(rest);
+                    self.builtin_values("plot", argv, 1).map(|_| ())
+                };
+                self.figure_mut().hold = held;
+                out?;
+                // Rings on round steps out past the farthest point.
+                let fig = self.figure_mut();
+                let mut rmax = 0.0f64;
+                for s in &fig.series {
+                    for (i, (&x, &y)) in s.x.iter().zip(&s.y).enumerate() {
+                        let (dx, dy) = s.vectors.get(i).map(|v| (v.0, v.1)).unwrap_or((0.0, 0.0));
+                        let r = ((x + dx).powi(2) + (y + dy).powi(2)).sqrt();
+                        if r.is_finite() {
+                            rmax = rmax.max(r);
+                        }
+                    }
+                }
+                let rmax = if rmax > 0.0 { rmax } else { 1.0 };
+                let step = nice_width(rmax / 4.0);
+                let outer = (rmax / step).ceil().max(1.0) * step;
+                let lim = Some((-1.2 * outer, 1.2 * outer));
+                fig.polar = Some((outer, step));
+                fig.axis_off = true;
+                fig.equal_aspect = true;
+                fig.xlim = lim;
+                fig.ylim = lim;
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
+            "feather" => {
+                // feather(u, v) | feather(z): arrows from equally spaced
+                // points along the x axis.
+                let v = self.eval_args(args)?;
+                let nnum = v.iter().take_while(|a| matches!(a, Value::Mat(_) | Value::Num(_) | Value::Cplx(_))).count();
+                let (u, w) = complex_pair(&v[..nnum], "feather")?;
+                let n = u.numel();
+                let base = Value::Mat(Matrix::row_vector((1..=n).map(|k| k as f64).collect()));
+                let mut argv = vec![
+                    base,
+                    Value::Mat(Matrix::zeros(1, n)),
+                    Value::Mat(Matrix::row_vector(u.data().to_vec())),
+                    Value::Mat(Matrix::row_vector(w.data().to_vec())),
+                    Value::Num(0.0),
+                ];
+                argv.extend(v[nnum..].iter().cloned());
+                self.quiver_value(&argv, false)?;
+                let mut spec = matplot::LineSpec::new();
+                spec.color = Some(matplot::Rgb(0x26, 0x26, 0x26));
+                spec.dash = matplot::DashStyle::Dotted;
+                self.figure_mut().push(SeriesKind::Line, vec![0.0, n as f64 + 1.0], vec![0.0, 0.0], spec);
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
+            "bubblechart" => {
+                // bubblechart(x, y, sz[, c]): filled bubbles whose diameters
+                // run from 5 to 20 points over the range of sz.
+                let mut v = self.eval_args(args)?;
+                if v.len() < 3 {
+                    return Err(LangError::new("bubblechart needs x, y and sizes", 0));
+                }
+                let sz = v[2].to_matrix()?;
+                let (lo, hi) =
+                    sz.data().iter().copied().filter(|x| x.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| (a.min(x), b.max(x)));
+                let areas: Vec<f64> = sz
+                    .data()
+                    .iter()
+                    .map(|&x| {
+                        let t = if hi > lo { (x - lo) / (hi - lo) } else { 0.5 };
+                        let d = 5.0 + 15.0 * t.clamp(0.0, 1.0);
+                        d * d
+                    })
+                    .collect();
+                v[2] = Value::Mat(Matrix::row_vector(areas));
+                v.push(Value::Str("filled".into()));
+                self.scatter_value(v, false)?;
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
+            "gscatter" => {
+                // gscatter(x, y, g[, clr, sym, siz]): one marker series per
+                // group (numeric groups ascending, text groups in order of
+                // appearance) with a legend of the group names.
+                let v = self.eval_args(args)?;
+                if v.len() < 3 {
+                    return Err(LangError::new("gscatter needs x, y and a grouping variable", 0));
+                }
+                let (x, y) = (v[0].to_matrix()?, v[1].to_matrix()?);
+                let n = x.numel();
+                if y.numel() != n {
+                    return Err(LangError::new("gscatter: x and y must have the same length", 0));
+                }
+                let keys: Vec<String> = match &v[2] {
+                    Value::Cell(c) => c
+                        .items
+                        .iter()
+                        .map(|it| match it {
+                            Value::Str(t) => t.clone(),
+                            other => fmt_value(other, false).to_string().trim().to_string(),
+                        })
+                        .collect(),
+                    Value::Str(t) if n == 1 => vec![t.clone()],
+                    other => other.to_matrix()?.data().iter().map(|&g| num_key(g)).collect(),
+                };
+                if keys.len() != n {
+                    return Err(LangError::new("gscatter: the grouping variable needs one entry per point", 0));
+                }
+                let mut groups: Vec<String> = Vec::new();
+                for k in &keys {
+                    if !groups.contains(k) {
+                        groups.push(k.clone());
+                    }
+                }
+                if !matches!(v[2], Value::Cell(_) | Value::Str(_)) {
+                    groups.sort_by(|a, b| a.parse::<f64>().unwrap_or(f64::NAN).total_cmp(&b.parse::<f64>().unwrap_or(f64::NAN)));
+                }
+                let text = |k: usize| match v.get(k) {
+                    Some(Value::Str(t)) if !t.is_empty() => Some(t.clone()),
+                    _ => None,
+                };
+                let (clr, sym) = (text(3), text(4));
+                let sizes: Vec<f64> = match v.get(5) {
+                    Some(val) => val.to_matrix()?.data().to_vec(),
+                    None => Vec::new(),
+                };
+                if !self.figure_mut().hold {
+                    self.figure_mut().reset_axes();
+                }
+                for (gi, g) in groups.iter().enumerate() {
+                    let idx: Vec<usize> = (0..n).filter(|&i| &keys[i] == g).collect();
+                    let gx: Vec<f64> = idx.iter().map(|&i| x.get_linear(i).unwrap_or(f64::NAN)).collect();
+                    let gy: Vec<f64> = idx.iter().map(|&i| y.get_linear(i).unwrap_or(f64::NAN)).collect();
+                    let mk = sym.as_ref().and_then(|s| s.chars().nth(gi % s.chars().count().max(1))).unwrap_or('.');
+                    let mut spec = matplot::LineSpec::parse(&mk.to_string());
+                    spec.dash = matplot::DashStyle::None;
+                    spec.color = match clr.as_ref().and_then(|c| c.chars().nth(gi % c.chars().count().max(1))) {
+                        Some(ch) => matplot::LineSpec::parse(&ch.to_string()).color,
+                        None => Some(matplot::CYCLE[gi % matplot::CYCLE.len()]),
+                    };
+                    let size = sizes.get(gi % sizes.len().max(1)).copied().unwrap_or(if mk == '.' { 15.0 } else { 6.0 });
+                    spec.size = Some(size);
+                    self.figure_mut().push(SeriesKind::Line, gx, gy, spec);
+                }
+                self.figure_mut().legend = groups;
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
+            "alpha" => {
+                // alpha(a) | alpha('opaque'|'clear'): face opacity of the
+                // surfaces, patches and bars in the current axes.
+                let v = self.eval_args(args)?;
+                let a = match v.last() {
+                    Some(Value::Str(t)) => match t.trim().to_ascii_lowercase().as_str() {
+                        "opaque" => Some(1.0),
+                        "clear" => Some(0.0),
+                        _ => None,
+                    },
+                    Some(val) => Some(val.scalar()?.clamp(0.0, 1.0)),
+                    None => return Err(LangError::new("alpha needs an opacity", 0)),
+                };
+                if let Some(a) = a {
+                    for s in self.figure_mut().series.iter_mut() {
+                        if matches!(s.kind, SeriesKind::Surf | SeriesKind::Mesh | SeriesKind::Patch | SeriesKind::Bar | SeriesKind::BarH) {
+                            s.face.alpha = Some(a);
+                        }
+                    }
+                }
                 Ok(None)
+            }
+            "camlight" => {
+                // A light at the camera: turns on the fixed lighting model.
+                let _ = self.eval_args(args)?;
+                self.figure_mut().lighting = true;
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
+            "material" => {
+                // Accepted for compatibility: the lighting model's
+                // reflectance is fixed.
+                let v = self.eval_args(args)?;
+                match v.first() {
+                    Some(Value::Str(t)) if !matches!(t.trim().to_ascii_lowercase().as_str(), "shiny" | "dull" | "metal" | "default") => {
+                        Err(LangError::new(format!("material: unknown style '{t}'"), 0))
+                    }
+                    _ => Ok(None),
+                }
+            }
+            "histogram" => {
+                let mut v = self.eval_args(args)?;
+                if v.is_empty() {
+                    return Err(LangError::new("histogram needs data", 0));
+                }
+                let m = v.remove(0).to_matrix()?;
+                let (mut face, face_color) = take_face_props(&mut v, "histogram")?;
+                let opts = hist_options(&mut v, "histogram")?;
+                if let Some(extra) = v.first() {
+                    return Err(LangError::new(format!("histogram: unexpected argument {}", fmt_value(extra, false)), 0));
+                }
+                let (counts, edges, _) = hist_bins(m.data(), &opts)?;
+                let values = hist_normalize(&counts, &edges, m.numel(), &opts.norm)?;
+                if !self.figure_mut().hold {
+                    self.figure_mut().reset_axes();
+                }
+                // MATLAB's histogram: touching bars, a translucent face and
+                // dark-grey edges.
+                face.alpha = face.alpha.or(Some(0.6));
+                face.edge = face.edge.or(Some(matplot::Rgb(38, 38, 38)));
+                let mut spec = matplot::LineSpec::new();
+                spec.color = face_color;
+                let widths: Vec<f64> = edges.windows(2).map(|w| w[1] - w[0]).collect();
+                let uniform = widths.iter().all(|w| (w - widths[0]).abs() <= 1e-9 * widths[0].abs().max(1.0));
+                let fig = self.figure_mut();
+                if uniform {
+                    let centres: Vec<f64> = edges.windows(2).map(|w| (w[0] + w[1]) / 2.0).collect();
+                    fig.push(SeriesKind::Bar, centres, values, spec);
+                    if let Some(s) = fig.series.last_mut() {
+                        s.bar.width = Some(1.0);
+                        s.face = face;
+                    }
+                } else {
+                    // Uneven bins: one outline polygon over the bin tops.
+                    let (mut px, mut py) = (vec![edges[0]], vec![0.0]);
+                    for (k, val) in values.iter().enumerate() {
+                        px.extend([edges[k], edges[k + 1]]);
+                        py.extend([*val, *val]);
+                    }
+                    px.push(edges[edges.len() - 1]);
+                    py.push(0.0);
+                    fig.push_err(SeriesKind::Patch, px, py, None, spec);
+                    if let Some(s) = fig.series.last_mut() {
+                        s.face = face;
+                    }
+                }
+                Ok(None)
+            }
+            "pcolor" => {
+                // pcolor(C) | pcolor(X, Y, C): cells between grid points,
+                // each coloured by C at its lower-left corner, so the last
+                // row and column of C set no colour. Y runs upward.
+                let v = self.eval_args(args)?;
+                let (xs, ys, c) = match v.len() {
+                    1 => {
+                        let c = v[0].to_matrix()?;
+                        ((1..=c.cols()).map(|k| k as f64).collect(), (1..=c.rows()).map(|k| k as f64).collect(), c)
+                    }
+                    3 => {
+                        let c = v[2].to_matrix()?;
+                        let (xm, ym) = (v[0].to_matrix()?, v[1].to_matrix()?);
+                        match (pcolor_axis(&xm, c.cols(), true), pcolor_axis(&ym, c.rows(), false)) {
+                            (Some(xs), Some(ys)) => (xs, ys, c),
+                            // A curved grid: X and Y give every grid point.
+                            _ if xm.shape() == c.shape() && ym.shape() == c.shape() => (xm.data().to_vec(), ym.data().to_vec(), c),
+                            _ => return Err(LangError::new("pcolor: X and Y must be vectors matching C, or matrices the size of C", 0)),
+                        }
+                    }
+                    _ => return Err(LangError::new("pcolor needs (C) or (X, Y, C)", 0)),
+                };
+                let (rows, cols) = c.shape();
+                if rows < 2 || cols < 2 {
+                    return Err(LangError::new("pcolor needs at least a 2-by-2 matrix", 0));
+                }
+                check_elems(rows.saturating_mul(cols))?;
+                let mut cells = Vec::with_capacity((rows - 1) * (cols - 1));
+                for col in 0..cols - 1 {
+                    for row in 0..rows - 1 {
+                        cells.push(c.get(row, col).unwrap_or(f64::NAN));
+                    }
+                }
+                if !self.figure_mut().hold {
+                    self.figure_mut().reset_axes();
+                }
+                // The colour axis spans all of C, shown or not.
+                let range =
+                    c.data().iter().copied().filter(|v| v.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(v), b.max(v)));
+                let fig = self.figure_mut();
+                fig.yrev = false;
+                fig.push_grid(SeriesKind::Image, xs, ys, cells, rows - 1, cols - 1, vec![range.0, range.1], matplot::LineSpec::new());
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
+            "line" => {
+                // line(x, y[, z], Name, Value): adds to the current axes
+                // without clearing them (whatever `hold` says), in the
+                // first default colour unless 'Color' is given.
+                let v = self.eval_args(args)?;
+                let nnum = v.iter().take_while(|a| matches!(a, Value::Mat(_) | Value::Num(_))).count();
+                if nnum < 2 {
+                    return Err(LangError::new("line needs x and y data", 0));
+                }
+                let coloured = v.iter().skip(nnum).any(|a| matches!(a, Value::Str(s) if s.eq_ignore_ascii_case("color")));
+                let fig = self.figure_mut();
+                let (held, before) = (fig.hold, fig.series.len());
+                fig.hold = true;
+                let out = self.builtin_values(if nnum >= 3 { "plot3" } else { "plot" }, v, 1);
+                let fig = self.figure_mut();
+                fig.hold = held;
+                out?;
+                if !coloured {
+                    for s in fig.series.iter_mut().skip(before) {
+                        s.spec.color = Some(matplot::Rgb(0x00, 0x72, 0xBD));
+                    }
+                }
+                Ok(Some(Value::Num(self.cur_fig as f64)))
+            }
+            "fplot" => {
+                // fplot(f[, [a b]][, spec / Name, Value]) or the parametric
+                // fplot(xt, yt[, [a b]]...): samples over [-5, 5] by default
+                // and sets the x limits to the interval.
+                let v = self.eval_args(args)?;
+                let nfun = v.iter().take_while(|a| matches!(a, Value::Func(_))).count();
+                if nfun == 0 {
+                    return Err(LangError::new("fplot needs a function handle", 0));
+                }
+                let mut rest: Vec<Value> = v[nfun..].to_vec();
+                let (mut a, mut b) = (-5.0, 5.0);
+                if let Some(Value::Mat(lim)) = rest.first() {
+                    if lim.numel() == 2 {
+                        a = lim.get_linear(0).unwrap_or(a);
+                        b = lim.get_linear(1).unwrap_or(b);
+                        rest.remove(0);
+                    }
+                }
+                if !(a.is_finite() && b.is_finite() && a < b) {
+                    return Err(LangError::new("fplot: the interval must be [a b] with a < b", 0));
+                }
+                let n = 1001;
+                let t: Vec<f64> = (0..n).map(|k| a + (b - a) * k as f64 / (n - 1) as f64).collect();
+                let f0 = v[0].clone();
+                let first = self.fplot_sample(&f0, &t)?;
+                let (xs, ys) = if nfun >= 2 { (first, self.fplot_sample(&v[1], &t)?) } else { (t, first) };
+                let held = self.figure_mut().hold;
+                let mut argv = vec![Value::Mat(Matrix::row_vector(xs)), Value::Mat(Matrix::row_vector(ys))];
+                argv.extend(rest);
+                self.builtin_values("plot", argv, 1)?;
+                if nfun == 1 && !held {
+                    self.figure_mut().xlim = Some((a, b));
+                }
+                Ok(Some(Value::Num(self.cur_fig as f64)))
             }
             "xscale" | "yscale" => {
                 let v = self.eval_args(args)?;
@@ -8819,7 +10347,10 @@ impl Session {
                 match name {
                     "title" => fig.title = Some(s),
                     "xlabel" => fig.xlabel = Some(s),
-                    _ => fig.ylabel = Some(s),
+                    _ => match fig.yy.as_mut().filter(|y| y.right_active) {
+                        Some(y) => y.ylabel_right = Some(s),
+                        None => fig.ylabel = Some(s),
+                    },
                 }
                 Ok(None)
             }
@@ -8838,15 +10369,17 @@ impl Session {
             "xlim" | "ylim" | "zlim" => {
                 let v = self.eval_args(args)?;
                 if v.is_empty() {
-                    // Report the limits in display order — a reversed axis
-                    // reports `[hi lo]` like it was set.
+                    // The limits shown, set or automatic, in display order —
+                    // a reversed axis reports `[hi lo]` like it was set.
                     let fig = self.figure_mut();
-                    let (lim, rev) = match name {
-                        "xlim" => (fig.xlim, fig.xrev),
-                        "ylim" => (fig.ylim, fig.yrev),
-                        _ => (fig.zlim, false),
+                    let [x, y, z] = matplot::axis_limits(fig);
+                    let right = fig.yy.as_ref().is_some_and(|y| y.right_active);
+                    let ((a, b), rev) = match name {
+                        "xlim" => (x, fig.xrev),
+                        "ylim" if right => (matplot::right_limits(fig).unwrap_or(y), false),
+                        "ylim" => (y, fig.yrev),
+                        _ => (z, false),
                     };
-                    let (a, b) = lim.unwrap_or((f64::NAN, f64::NAN));
                     let (a, b) = if rev { (b, a) } else { (a, b) };
                     return Ok(Some(Value::Mat(Matrix::row_vector(vec![a, b]))));
                 }
@@ -8865,10 +10398,13 @@ impl Session {
                         fig.xlim = Some(lim);
                         fig.xrev = rev;
                     }
-                    "ylim" => {
-                        fig.ylim = Some(lim);
-                        fig.yrev = rev;
-                    }
+                    "ylim" => match fig.yy.as_mut().filter(|y| y.right_active) {
+                        Some(y) => y.ylim_right = Some(lim),
+                        None => {
+                            fig.ylim = Some(lim);
+                            fig.yrev = rev;
+                        }
+                    },
                     _ => fig.zlim = Some(lim),
                 }
                 Ok(None)
@@ -8877,22 +10413,44 @@ impl Session {
                 let v = self.eval_args(args)?;
                 match v.first() {
                     None => {
+                        // [xmin xmax ymin ymax], plus [zmin zmax] in 3-D.
                         let fig = self.figure_mut();
-                        let (x0, x1) = fig.xlim.unwrap_or((f64::NAN, f64::NAN));
-                        let (y0, y1) = fig.ylim.unwrap_or((f64::NAN, f64::NAN));
-                        Ok(Some(Value::Mat(Matrix::row_vector(vec![x0, x1, y0, y1]))))
+                        let [(x0, x1), (y0, y1), (z0, z1)] = matplot::axis_limits(fig);
+                        let mut out = vec![x0, x1, y0, y1];
+                        if matplot::is_3d_view(fig) {
+                            out.extend([z0, z1]);
+                        }
+                        Ok(Some(Value::Mat(Matrix::row_vector(out))))
                     }
                     Some(Value::Str(s)) => {
                         let fig = self.figure_mut();
                         match s.as_str() {
                             "ij" => fig.yrev = true,
                             "xy" => fig.yrev = false,
-                            "auto" | "normal" | "tight" => {
+                            "off" => fig.axis_off = true,
+                            "on" => fig.axis_off = false,
+                            "equal" => fig.equal_aspect = true,
+                            // Equal units with limits fitted to the data.
+                            "image" => {
+                                fig.equal_aspect = true;
+                                fig.xlim = None;
+                                fig.ylim = None;
+                            }
+                            "normal" => {
+                                fig.equal_aspect = false;
                                 fig.xlim = None;
                                 fig.ylim = None;
                                 fig.zlim = None;
-                                fig.xrev = false;
-                                fig.yrev = false;
+                            }
+                            // Automatic limits; the axis directions (`axis ij`,
+                            // reversed limits) stay as they are.
+                            "auto" | "tight" => {
+                                fig.xlim = None;
+                                fig.ylim = None;
+                                fig.zlim = None;
+                                if let Some(y) = fig.yy.as_mut() {
+                                    y.ylim_right = None;
+                                }
                             }
                             // equal/square/off/on/fill/image/vis3d/manual:
                             // accepted; no visible effect (documented gap).
@@ -8963,13 +10521,34 @@ impl Session {
                 }
             }
             "colormap" => {
+                // colormap(name) / colormap name / colormap(M) set the map;
+                // cmap = colormap reads it back as an n-by-3 table.
                 let v = self.eval_args(args)?;
-                if let Some(Value::Str(s)) = v.first() {
-                    let cm = matplot::Colormap::named(s).ok_or_else(|| LangError::new(format!("unknown colormap '{s}'"), 0))?;
-                    self.figure_mut().cmap = cm;
-                    return Ok(None);
+                match v.first() {
+                    Some(Value::Str(s)) => {
+                        let cm = matplot::Colormap::named(s).ok_or_else(|| LangError::new(format!("unknown colormap '{s}'"), 0))?;
+                        self.figure_mut().cmap = cm;
+                        Ok(None)
+                    }
+                    Some(other) => {
+                        let m = other.to_matrix()?;
+                        if m.cols() != 3 || m.rows() == 0 {
+                            return Err(LangError::new("colormap: a colormap matrix must be n-by-3 with values in [0, 1]", 0));
+                        }
+                        let mut tab = Vec::with_capacity(m.rows());
+                        for r in 0..m.rows() {
+                            let c = |k: usize| m.get(r, k).unwrap_or(f64::NAN);
+                            let (cr, cg, cb) = (c(0), c(1), c(2));
+                            if ![cr, cg, cb].iter().all(|x| (0.0..=1.0).contains(x)) {
+                                return Err(LangError::new("colormap: a colormap matrix must be n-by-3 with values in [0, 1]", 0));
+                            }
+                            tab.push(matplot::Rgb((cr * 255.0).round() as u8, (cg * 255.0).round() as u8, (cb * 255.0).round() as u8));
+                        }
+                        self.figure_mut().cmap = matplot::Colormap::Custom(tab.into());
+                        Ok(None)
+                    }
+                    None => Ok(Some(Value::Mat(rgb_table_matrix(&self.figure_mut().cmap.table(256))))),
                 }
-                Ok(Some(Value::Str(self.figure_mut().cmap.name().to_string())))
             }
             "colorbar" => {
                 let v = self.eval_args(args)?;
@@ -8999,11 +10578,35 @@ impl Session {
                 self.figure_mut().lighting = true;
                 Ok(None)
             }
+            "shading" => {
+                // shading faceted|flat|interp (optionally after an axes handle).
+                let v = self.eval_args(args)?;
+                let Some(Value::Str(mode)) = v.iter().rev().find(|a| matches!(a, Value::Str(_))) else {
+                    return Err(LangError::new("shading needs 'faceted', 'flat' or 'interp'", 0));
+                };
+                self.figure_mut().shading = match mode.trim().to_ascii_lowercase().as_str() {
+                    "faceted" => matplot::Shading::Faceted,
+                    "flat" => matplot::Shading::Flat,
+                    "interp" => matplot::Shading::Interp,
+                    other => return Err(LangError::new(format!("shading: unknown mode '{other}'"), 0)),
+                };
+                Ok(None)
+            }
             "caxis" | "clim" => {
                 let v = self.eval_args(args)?;
                 if v.is_empty() {
-                    let (a, b) = self.figure_mut().clim.unwrap_or((f64::NAN, f64::NAN));
+                    // The limits in use, set or automatic.
+                    let (a, b) = matplot::caxis(self.figure_mut());
                     return Ok(Some(Value::Mat(Matrix::row_vector(vec![a, b]))));
+                }
+                if let Value::Str(mode) = &v[0] {
+                    let fig = self.figure_mut();
+                    match mode.trim().to_ascii_lowercase().as_str() {
+                        "auto" => fig.clim = None,
+                        "manual" => fig.clim = Some(matplot::caxis(fig)),
+                        other => return Err(LangError::new(format!("{name}: unknown mode '{other}'"), 0)),
+                    }
+                    return Ok(None);
                 }
                 let m = v[0].to_matrix()?;
                 let d = m.data();
@@ -9030,11 +10633,22 @@ impl Session {
                     }
                     _ => return Err(LangError::new(format!("{name} needs (C) or (x,y,C)"), 0)),
                 };
-                let (rows, cols) = cm.shape();
-                check_elems(rows.saturating_mul(cols))?;
                 if !self.figure_mut().hold {
                     self.figure_mut().reset_axes();
                 }
+                // An M-by-N-by-3 array is a true-colour image, not data to
+                // map through the colormap.
+                if cm.dims().len() == 3 && cm.dims().get(2) == Some(&3) {
+                    let (rows, cols, rgba) = rgba_from_matrix(&cm, None)?;
+                    let xv = if xv.len() == cols { xv } else { (1..=cols).map(|k| k as f64).collect() };
+                    let yv = if yv.len() == rows { yv } else { (1..=rows).map(|k| k as f64).collect() };
+                    let fig = self.figure_mut();
+                    fig.yrev = true;
+                    fig.push_rgba(xv, yv, rows, cols, rgba);
+                    return Ok(None);
+                }
+                let (rows, cols) = cm.shape();
+                check_elems(rows.saturating_mul(cols))?;
                 {
                     let fig = self.figure_mut();
                     fig.yrev = true;
@@ -9169,6 +10783,9 @@ impl Session {
                     let xv: Vec<f64> = (1..=cols).map(|k| k as f64).collect();
                     let yv: Vec<f64> = (1..=rows).map(|k| k as f64).collect();
                     fig.push_rgba(xv, yv, rows, cols, rgba);
+                    // MATLAB's imshow hides the axes and keeps pixels square.
+                    fig.axis_off = true;
+                    fig.equal_aspect = true;
                 }
                 // `h = imshow(…)` yields the hosting figure handle.
                 Ok(Some(Value::Num(self.cur_fig as f64)))
@@ -9269,15 +10886,25 @@ impl Session {
                     if x.numel() != y.numel() || y.numel() != z.numel() {
                         return Err(LangError::new("plot3 vectors must be the same length", 0));
                     }
-                    let spec = match v.get(i + 3) {
-                        Some(Value::Str(s)) => {
+                    // An optional LineSpec, then ('Name', value) line
+                    // properties, as for plot.
+                    i += 3;
+                    let mut spec = match v.get(i) {
+                        Some(Value::Str(s)) if !is_plot_prop(s) => {
                             i += 1;
                             matplot::LineSpec::parse(s)
                         }
                         _ => matplot::LineSpec::new(),
                     };
+                    while let Some(Value::Str(key)) = v.get(i) {
+                        if !is_plot_prop(key) {
+                            return Err(LangError::new(format!("plot3: unknown option '{key}'"), 0));
+                        }
+                        let val = v.get(i + 1).ok_or_else(|| LangError::new(format!("plot3: '{key}' needs a value"), 0))?.clone();
+                        apply_plot_prop(&mut spec, key, &val)?;
+                        i += 2;
+                    }
                     self.figure_mut().push_xyz(x.data().to_vec(), y.data().to_vec(), z.data().to_vec(), spec);
-                    i += 3;
                     added = true;
                 }
                 if !added {
@@ -9286,14 +10913,26 @@ impl Session {
                 Ok(None)
             }
             "surf" | "surfl" | "mesh" | "surfc" => {
-                // surf/surfc/mesh(Z) | (X,Y,Z) — vectors or meshgrid matrices.
+                // surf/surfc/mesh(Z[,C]) | (X,Y,Z[,C]) — vectors or meshgrid
+                // matrices, an optional colour array C the size of Z, then
+                // 'FaceColor', 'EdgeColor', 'FaceAlpha', 'LineStyle' pairs.
                 let kind = if matches!(name, "surf" | "surfl" | "surfc") { SeriesKind::Surf } else { SeriesKind::Mesh };
-                let v = self.eval_args(args)?;
-                let zm = match v.len() {
-                    1 => v[0].to_matrix()?,
-                    3 => v[2].to_matrix()?,
-                    _ => return Err(LangError::new(format!("{name} needs (Z) or (X,Y,Z)"), 0)),
+                let mut v = self.eval_args(args)?;
+                let nnum = v.iter().take_while(|a| matches!(a, Value::Mat(_) | Value::Num(_))).count();
+                let props = v.split_off(nnum);
+                let (zm, cm) = match nnum {
+                    1 => (v[0].to_matrix()?, None),
+                    2 => (v[0].to_matrix()?, Some(v[1].to_matrix()?)),
+                    3 => (v[2].to_matrix()?, None),
+                    4 => (v[2].to_matrix()?, Some(v[3].to_matrix()?)),
+                    _ => return Err(LangError::new(format!("{name} needs (Z), (Z,C), (X,Y,Z) or (X,Y,Z,C)"), 0)),
                 };
+                if let Some(c) = &cm {
+                    if c.numel() != zm.numel() {
+                        return Err(LangError::new(format!("{name}: C must be the same size as Z (true-colour C is not supported)"), 0));
+                    }
+                }
+                let (face, face_color, interp) = surface_props(&props, name)?;
                 let (rows, cols) = zm.shape();
                 check_elems(rows.saturating_mul(cols))?;
                 if rows < 2 || cols < 2 {
@@ -9302,7 +10941,7 @@ impl Session {
                 // Per-vertex x/y, column-major to match z.
                 let mut xf = vec![0.0; rows * cols];
                 let mut yf = vec![0.0; rows * cols];
-                if v.len() == 3 {
+                if nnum >= 3 {
                     let (xm, ym) = (v[0].to_matrix()?, v[1].to_matrix()?);
                     if xm.numel() == rows * cols && ym.numel() == rows * cols {
                         xf = xm.data().to_vec();
@@ -9344,8 +10983,17 @@ impl Session {
                 } else {
                     self.figure_mut().push_grid(kind, xf, yf, zdata, rows, cols, Vec::new(), matplot::LineSpec::new());
                 }
+                let fig = self.figure_mut();
+                if let Some(srf) = fig.series.iter_mut().rev().find(|x| matches!(x.kind, SeriesKind::Surf | SeriesKind::Mesh)) {
+                    srf.cdata = cm.map(|c| c.data().to_vec()).unwrap_or_default();
+                    srf.face = face;
+                    srf.colors = face_color.into_iter().collect();
+                }
+                if interp {
+                    fig.shading = matplot::Shading::Interp;
+                }
                 if name == "surfl" {
-                    self.figure_mut().lighting = true;
+                    fig.lighting = true;
                 }
                 Ok(None)
             }
@@ -9430,49 +11078,92 @@ impl Session {
                 self.figure_mut().push_err(matplot::SeriesKind::Line, xs, ys, None, spec);
                 Ok(None)
             }
-            "patch" => {
-                // patch(X, Y, colour, …) - outlined polygon through the points.
+            "patch" | "fill" => {
+                // patch(X, Y, C, Name, Value, …) / fill(X1, Y1, C1, X2, Y2, C2, …):
+                // filled polygons with a black edge. Matrix X/Y draw one
+                // polygon per column.
                 let v = self.eval_args(args)?;
-                if v.len() < 2 {
-                    return Err(LangError::new("patch needs X and Y", 0));
+                // patch(X, Y, Z, C), patch(fv) and patch('Faces', F,
+                // 'Vertices', V) draw in 3-D (2-D vertices stay flat).
+                let nlead = v.iter().take_while(|a| !matches!(a, Value::Str(_))).count();
+                let fv_form =
+                    matches!(v.first(), Some(Value::Struct(_))) || v.iter().any(|a| matches!(a, Value::Str(k) if k.eq_ignore_ascii_case("faces")));
+                if name == "patch" && (nlead == 4 || fv_form) {
+                    return self.patch3(&v, name);
                 }
-                let xm = v[0].to_matrix()?;
-                let ym = v[1].to_matrix()?;
-                if xm.numel() != ym.numel() || xm.numel() < 3 {
-                    return Err(LangError::new("patch: X and Y must be equal-length vectors", 0));
-                }
-                let mut spec = matplot::LineSpec::new();
-                if let Some(c) = v.get(2) {
-                    match c {
-                        Value::Str(s) => spec.color = named_rgb(s),
-                        _ => {
+                let mut polys: Vec<(Vec<f64>, Vec<f64>, Option<matplot::Rgb>)> = Vec::new();
+                let mut i = 0;
+                while i + 1 < v.len() && !matches!(v[i], Value::Str(_)) && !matches!(v[i + 1], Value::Str(_)) {
+                    let xm = v[i].to_matrix()?;
+                    let ym = v[i + 1].to_matrix()?;
+                    if xm.numel() != ym.numel() || xm.numel() == 0 {
+                        return Err(LangError::new(format!("{name}: X and Y must have the same number of elements"), 0));
+                    }
+                    // The colour: a letter/name or an RGB triplet. Other
+                    // numeric colour data (colormap indices) take the
+                    // next default colour.
+                    let colour = match v.get(i + 2) {
+                        Some(Value::Str(c)) if !is_patch_prop(c) => {
+                            i += 3;
+                            Some(named_rgb(c).ok_or_else(|| LangError::new(format!("{name}: unknown colour '{c}'"), 0))?)
+                        }
+                        Some(c) if !matches!(c, Value::Str(_)) => {
+                            i += 3;
                             let m = c.to_matrix()?;
-                            let d = m.data();
-                            if d.len() >= 3 {
-                                spec.color = Some(matplot::Rgb(
-                                    (d[0].clamp(0.0, 1.0) * 255.0).round() as u8,
-                                    (d[1].clamp(0.0, 1.0) * 255.0).round() as u8,
-                                    (d[2].clamp(0.0, 1.0) * 255.0).round() as u8,
-                                ));
+                            if m.numel() == 3 {
+                                color_triplet(m.data(), name)?
+                            } else {
+                                None
                             }
                         }
+                        _ => {
+                            i += 2;
+                            None
+                        }
+                    };
+                    let (rows, cols) = if xm.rows() == 1 || xm.cols() == 1 { (xm.numel(), 1) } else { xm.shape() };
+                    for c in 0..cols {
+                        let xs: Vec<f64> = (0..rows).map(|r| xm.get_linear(c * rows + r).unwrap_or(f64::NAN)).collect();
+                        let ys: Vec<f64> = (0..rows).map(|r| ym.get_linear(c * rows + r).unwrap_or(f64::NAN)).collect();
+                        polys.push((xs, ys, colour));
                     }
                 }
-                let mut i = 3;
-                while i + 1 < v.len() {
-                    if let Value::Str(key) = &v[i] {
-                        apply_plot_prop(&mut spec, key, &v[i + 1])?;
+                if polys.is_empty() {
+                    return Err(LangError::new(format!("{name} needs X and Y"), 0));
+                }
+                let mut face = matplot::FaceStyle::default();
+                let mut face_colour: Option<matplot::Rgb> = None;
+                let mut spec = matplot::LineSpec::new();
+                while i < v.len() {
+                    let Value::Str(key) = &v[i] else {
+                        return Err(LangError::new(format!("{name}: expected a property name"), 0));
+                    };
+                    let Some(val) = v.get(i + 1) else {
+                        return Err(LangError::new(format!("{name}: '{key}' needs a value"), 0));
+                    };
+                    match key.trim().to_ascii_lowercase().as_str() {
+                        "facecolor" => match color_value(val, name)? {
+                            Some(c) => face_colour = Some(c),
+                            None => face.no_face = true,
+                        },
+                        "edgecolor" => match color_value(val, name)? {
+                            Some(c) => face.edge = Some(c),
+                            None => face.no_edge = true,
+                        },
+                        "facealpha" => face.alpha = Some(val.scalar()?.clamp(0.0, 1.0)),
+                        _ => apply_plot_prop(&mut spec, key, val)?,
                     }
                     i += 2;
                 }
-                let mut xs: Vec<f64> = (0..xm.numel()).map(|k| xm.get_linear(k).unwrap_or(0.0)).collect();
-                let mut ys: Vec<f64> = (0..ym.numel()).map(|k| ym.get_linear(k).unwrap_or(0.0)).collect();
-                if let (Some(&x0), Some(&y0)) = (xs.first(), ys.first()) {
-                    xs.push(x0);
-                    ys.push(y0);
+                for (xs, ys, colour) in polys {
+                    let mut sp = spec.clone();
+                    sp.color = face_colour.or(colour).or(sp.color);
+                    let fig = self.figure_mut();
+                    fig.push_err(matplot::SeriesKind::Patch, xs, ys, None, sp);
+                    if let Some(s) = fig.series.last_mut() {
+                        s.face = face.clone();
+                    }
                 }
-                spec.dash = matplot::DashStyle::Solid;
-                self.figure_mut().push_err(matplot::SeriesKind::Line, xs, ys, None, spec);
                 Ok(None)
             }
             #[allow(clippy::approx_constant)] // documented colour values, not log10(2)
@@ -9520,7 +11211,6 @@ impl Session {
                 let fig = self.figure_mut();
                 let bytes = export_figure(fig, &file, None)?;
                 crate::write_file(std::path::Path::new(&file), &bytes).map_err(|e| LangError::new(format!("cannot write {file}: {e}"), 0))?;
-                self.print_buf.push_str(&format!("wrote {file} ({} bytes)\n", bytes.len()));
                 Ok(None)
             }
             "print" => {
@@ -9541,68 +11231,129 @@ impl Session {
                 let file = file.ok_or_else(|| LangError::new("print needs a filename", 0))?;
                 let bytes = export_figure(self.figure_mut(), &file, fmt.as_deref())?;
                 crate::write_file(std::path::Path::new(&file), &bytes).map_err(|e| LangError::new(format!("cannot write {file}: {e}"), 0))?;
-                self.print_buf.push_str(&format!("wrote {file} ({} bytes)\n", bytes.len()));
                 Ok(None)
             }
             "boxplot" => {
+                // boxplot(X) — one box per column (one box for a vector);
+                // boxplot(x, g) — one box per group value. Styled as MATLAB
+                // documents: a blue box from the 25th to the 75th percentile,
+                // a red median, black dashed whiskers to the furthest points
+                // within 1.5 IQR, and red '+' outliers beyond.
                 let v = self.eval_args(args)?;
                 let data = v.first().ok_or_else(|| LangError::new("boxplot needs data", 0))?.to_matrix()?;
-                let labels = v.windows(2).find_map(|w| match (&w[0], &w[1]) {
-                    (Value::Str(k), Value::Cell(c)) if k.eq_ignore_ascii_case("Labels") => Some(
-                        c.items
-                            .iter()
-                            .filter_map(|x| match x {
-                                Value::Str(s) => Some(s.clone()),
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>(),
-                    ),
-                    _ => None,
-                });
+                let mut labels: Option<Vec<String>> = None;
+                let mut groups: Vec<Vec<f64>> = Vec::new();
+                let mut rest = 1;
+                let vector = data.rows() == 1 || data.cols() == 1;
+                match v.get(1) {
+                    Some(g @ (Value::Mat(_) | Value::Num(_) | Value::Cell(_))) => {
+                        // A grouping variable: one value or name per element.
+                        let keys: Vec<String> = match g {
+                            Value::Cell(c) => c
+                                .items
+                                .iter()
+                                .map(|x| match x {
+                                    Value::Str(s) => Ok(s.clone()),
+                                    other => other.scalar().map(num_key),
+                                })
+                                .collect::<Result<_, _>>()?,
+                            other => other.to_matrix()?.data().iter().map(|&x| num_key(x)).collect(),
+                        };
+                        if !vector || keys.len() != data.numel() {
+                            return Err(LangError::new("boxplot: the grouping variable needs one value per data point", 0));
+                        }
+                        // Numeric groups sort by value, names keep first-seen order.
+                        let mut order: Vec<String> = Vec::new();
+                        for k in &keys {
+                            if !order.contains(k) {
+                                order.push(k.clone());
+                            }
+                        }
+                        if !matches!(g, Value::Cell(_)) {
+                            order.sort_by(|a, b| a.parse::<f64>().unwrap_or(0.0).total_cmp(&b.parse::<f64>().unwrap_or(0.0)));
+                        }
+                        groups = order.iter().map(|o| keys.iter().zip(data.data()).filter(|(k, _)| *k == o).map(|(_, &x)| x).collect()).collect();
+                        labels = Some(order);
+                        rest = 2;
+                    }
+                    _ => {
+                        if vector {
+                            groups.push(data.data().to_vec());
+                        } else {
+                            for c in 0..data.cols() {
+                                groups.push((0..data.rows()).filter_map(|r| data.get(r, c)).collect());
+                            }
+                        }
+                    }
+                }
+                let mut i = rest;
+                while i < v.len() {
+                    let Value::Str(key) = &v[i] else {
+                        return Err(LangError::new("boxplot: expected a property name", 0));
+                    };
+                    let val = v.get(i + 1).ok_or_else(|| LangError::new(format!("boxplot: '{key}' needs a value"), 0))?;
+                    if key.eq_ignore_ascii_case("Labels") {
+                        labels = Some(match val {
+                            Value::Cell(c) => c
+                                .items
+                                .iter()
+                                .map(|x| match x {
+                                    Value::Str(s) => s.clone(),
+                                    other => other.scalar().map(num_key).unwrap_or_default(),
+                                })
+                                .collect(),
+                            Value::Str(s) => vec![s.clone()],
+                            other => other.to_matrix()?.data().iter().map(|&x| num_key(x)).collect(),
+                        });
+                    }
+                    i += 2;
+                }
                 if !self.figure_mut().hold {
                     self.figure_mut().reset_axes();
                 }
-                let q = |vals: &[f64], p: f64| -> f64 {
-                    if vals.is_empty() {
-                        return f64::NAN;
-                    }
-                    let pos = (vals.len().saturating_sub(1)) as f64 * p;
-                    let lo = pos.floor() as usize;
-                    let hi = pos.ceil() as usize;
-                    vals.get(lo).copied().unwrap_or(f64::NAN) * (1.0 - (pos - lo as f64))
-                        + vals.get(hi).copied().unwrap_or(f64::NAN) * (pos - lo as f64)
+                let rgb = |r: u8, g: u8, b: u8| {
+                    let mut sp = matplot::LineSpec::new();
+                    sp.color = Some(matplot::Rgb(r, g, b));
+                    sp
                 };
-                let cols = data.cols();
-                for c in 0..cols {
-                    let mut vals: Vec<f64> = (0..data.rows()).filter_map(|r| data.get(r, c).filter(|x| x.is_finite())).collect();
+                let (blue, red, black) = (rgb(0, 0, 255), rgb(255, 0, 0), rgb(0, 0, 0));
+                let mut dashed = black.clone();
+                dashed.dash = matplot::DashStyle::Dashed;
+                let mut plus = red.clone();
+                plus.marker = Some(matplot::Marker::Plus);
+                let n = groups.len();
+                for (c, vals) in groups.iter_mut().enumerate() {
+                    vals.retain(|x| x.is_finite());
                     if vals.is_empty() {
                         continue;
                     }
-                    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                    let (q1, med, q3) = (q(&vals, 0.25), q(&vals, 0.5), q(&vals, 0.75));
+                    vals.sort_by(f64::total_cmp);
+                    let q = |p: f64| stats::quantile_sorted(vals, p);
+                    let (q1, med, q3) = (q(0.25), q(0.5), q(0.75));
                     let iqr = q3 - q1;
                     let lo = vals.iter().copied().find(|x| *x >= q1 - 1.5 * iqr).unwrap_or(q1);
                     let hi = vals.iter().rev().copied().find(|x| *x <= q3 + 1.5 * iqr).unwrap_or(q3);
                     let x = (c + 1) as f64;
-                    let w = 0.32;
-                    let spec = matplot::LineSpec::new();
-                    self.figure_mut().push(SeriesKind::Line, vec![x - w, x + w, x + w, x - w, x - w], vec![q1, q1, q3, q3, q1], spec.clone());
-                    self.figure_mut().push(SeriesKind::Line, vec![x - w, x + w], vec![med, med], spec.clone());
-                    self.figure_mut().push(SeriesKind::Line, vec![x, x], vec![lo, q1], spec.clone());
-                    self.figure_mut().push(SeriesKind::Line, vec![x, x], vec![q3, hi], spec.clone());
-                    self.figure_mut().push(SeriesKind::Line, vec![x - w / 2.0, x + w / 2.0], vec![lo, lo], spec.clone());
-                    self.figure_mut().push(SeriesKind::Line, vec![x - w / 2.0, x + w / 2.0], vec![hi, hi], spec.clone());
+                    let w = 0.25;
+                    let fig = self.figure_mut();
+                    fig.push(SeriesKind::Line, vec![x, x], vec![q3, hi], dashed.clone());
+                    fig.push(SeriesKind::Line, vec![x, x], vec![lo, q1], dashed.clone());
+                    fig.push(SeriesKind::Line, vec![x - w / 2.0, x + w / 2.0], vec![hi, hi], black.clone());
+                    fig.push(SeriesKind::Line, vec![x - w / 2.0, x + w / 2.0], vec![lo, lo], black.clone());
+                    fig.push(SeriesKind::Line, vec![x - w, x + w, x + w, x - w, x - w], vec![q1, q1, q3, q3, q1], blue.clone());
+                    fig.push(SeriesKind::Line, vec![x - w, x + w], vec![med, med], red.clone());
                     let outliers: Vec<f64> = vals.iter().copied().filter(|x| *x < lo || *x > hi).collect();
                     if !outliers.is_empty() {
-                        let xs = vec![x; outliers.len()];
-                        self.figure_mut().push(SeriesKind::Scatter, xs, outliers, matplot::LineSpec::new());
+                        let mut sp = plus.clone();
+                        sp.dash = matplot::DashStyle::None;
+                        fig.push(SeriesKind::Line, vec![x; outliers.len()], outliers, sp);
                     }
                 }
-                self.figure_mut().xticks = Some((1..=cols).map(|i| i as f64).collect());
-                if let Some(labels) = labels {
-                    if !labels.is_empty() {
-                        self.figure_mut().xticklabels = Some(labels);
-                    }
+                let fig = self.figure_mut();
+                fig.xticks = Some((1..=n).map(|i| i as f64).collect());
+                fig.xlim = Some((0.5, n as f64 + 0.5));
+                if let Some(labels) = labels.filter(|l| !l.is_empty()) {
+                    fig.xticklabels = Some(labels);
                 }
                 Ok(None)
             }
@@ -9618,6 +11369,11 @@ impl Session {
             }
             "xticks" | "yticks" => {
                 let v = self.eval_args(args)?;
+                if v.is_empty() {
+                    // The ticks shown, set or automatic.
+                    let t = matplot::shown_ticks(self.figure_mut(), name == "yticks");
+                    return Ok(Some(Value::Mat(Matrix::row_vector(t.into_iter().map(|(p, _)| p).collect()))));
+                }
                 let slot = if name == "xticks" { &mut self.figure_mut().xticks } else { &mut self.figure_mut().yticks };
                 if let Some(x) = v.first() {
                     let m = x.to_matrix()?;
@@ -9631,6 +11387,11 @@ impl Session {
             }
             "xticklabels" | "yticklabels" => {
                 let v = self.eval_args(args)?;
+                if v.is_empty() {
+                    // The labels shown, set or automatic, as a column.
+                    let t = matplot::shown_ticks(self.figure_mut(), name == "yticklabels");
+                    return Ok(Some(Value::Cell(CellArray::col(t.into_iter().map(|(_, l)| Value::Str(l)).collect()))));
+                }
                 let labels: Vec<String> = match v.first() {
                     Some(Value::Cell(c)) => c
                         .items
@@ -9757,21 +11518,26 @@ impl Session {
                 Ok(Some(Value::Num(n)))
             }
             "barh" => {
-                let v = self.eval_args(args)?;
-                let (values, positions) = match v.len() {
-                    1 => {
-                        let y = v[0].to_matrix()?;
-                        (y, None)
-                    }
-                    _ => {
-                        let x = v[0].to_matrix()?;
-                        let y = v[1].to_matrix()?;
-                        (y, Some(x))
-                    }
+                let mut v = self.eval_args(args)?;
+                let opts = Self::bar_options(&mut v)?;
+                let nnum = v.iter().take_while(|a| matches!(a, Value::Mat(_) | Value::Num(_))).count();
+                let (values, positions) = match nnum {
+                    1 => (v[0].to_matrix()?, None),
+                    2 => (v[1].to_matrix()?, Some(v[0].to_matrix()?)),
+                    _ => return Err(LangError::new("barh needs (y), (x, y) and optional width/style/colour", 0)),
+                };
+                // An optional colour spec (`'r'`) after the data.
+                let spec = match v.get(nnum) {
+                    Some(Value::Str(s)) if !is_plot_prop(s) => matplot::LineSpec::parse(s),
+                    _ => matplot::LineSpec::new(),
                 };
                 if !self.figure_mut().hold {
                     self.figure_mut().reset_axes();
                 }
+                let first = self.figure_mut().series.len();
+                // A vector (row or column) is one series; a matrix has one
+                // series per column and one group per row.
+                let values = if values.rows() == 1 { values.transpose() } else { values };
                 let rows = values.rows();
                 let cols = values.cols();
                 let pos: Vec<f64> = match positions {
@@ -9780,10 +11546,11 @@ impl Session {
                 };
                 for c in 0..cols {
                     let vals: Vec<f64> = (0..rows).map(|r| values.get(r, c).unwrap_or(f64::NAN)).collect();
-                    let shift = if cols > 1 { (c as f64 - (cols as f64 - 1.0) / 2.0) * 0.8 / cols as f64 } else { 0.0 };
-                    let ypos: Vec<f64> = pos.iter().map(|&p| p + shift).collect();
-                    self.figure_mut().push(SeriesKind::BarH, vals, ypos, matplot::LineSpec::new());
+                    // A colour spec applies to a lone series; columns cycle.
+                    let sp = if cols == 1 { spec.clone() } else { matplot::LineSpec::new() };
+                    self.figure_mut().push(SeriesKind::BarH, vals, pos.clone(), sp);
                 }
+                self.layout_bars(first, &opts);
                 Ok(None)
             }
             "annotation" => {
@@ -9910,37 +11677,20 @@ impl Session {
                 let fmt = if ext == "fig" { "svg".to_string() } else { ext };
                 let bytes = export_figure(self.figure_mut(), &file, Some(&fmt))?;
                 crate::write_file(std::path::Path::new(&file), &bytes).map_err(|e| LangError::new(format!("cannot write {file}: {e}"), 0))?;
-                self.print_buf.push_str(&format!("wrote {file} ({} bytes)\n", bytes.len()));
                 Ok(None)
             }
-            "hsv" | "parula" | "cool" => {
+            "hsv" | "parula" | "cool" | "jet" | "hot" | "gray" | "bone" | "copper" | "pink" | "spring" | "summer" | "autumn" | "winter" | "white" => {
+                // The n-by-3 colormap table (n defaults to 256, MATLAB's
+                // default colormap length).
                 let v = self.eval_args(args)?;
-                let n = v.first().map(|x| x.scalar()).transpose()?.unwrap_or(64.0).max(1.0) as usize;
-                let mut out = Matrix::zeros(n, 3);
-                for i in 0..n {
-                    let t = if n > 1 { i as f64 / (n - 1) as f64 } else { 0.0 };
-                    let rgb = match name {
-                        "parula" => matplot::Colormap::Parula.map(t),
-                        "cool" => matplot::Rgb((t * 255.0) as u8, ((1.0 - t) * 255.0) as u8, 255),
-                        _ => {
-                            let h = t * 6.0;
-                            let x = 1.0 - (h % 2.0 - 1.0).abs();
-                            let (r, g, b) = match h as usize {
-                                0 => (1.0, x, 0.0),
-                                1 => (x, 1.0, 0.0),
-                                2 => (0.0, 1.0, x),
-                                3 => (0.0, x, 1.0),
-                                4 => (x, 0.0, 1.0),
-                                _ => (1.0, 0.0, x),
-                            };
-                            matplot::Rgb((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8)
-                        }
-                    };
-                    let _ = out.set(i, 0, rgb.0 as f64 / 255.0);
-                    let _ = out.set(i, 1, rgb.1 as f64 / 255.0);
-                    let _ = out.set(i, 2, rgb.2 as f64 / 255.0);
+                let n = v.first().map(|x| x.scalar()).transpose()?.unwrap_or(256.0);
+                if !(n.is_finite() && n >= 0.0) {
+                    return Err(LangError::new(format!("{name}: the length must be a non-negative integer"), 0));
                 }
-                Ok(Some(Value::Mat(out)))
+                let n = n as usize;
+                check_elems(n.saturating_mul(3))?;
+                let tab = matplot::colormap_table(name, n).ok_or_else(|| LangError::new(format!("unknown colormap '{name}'"), 0))?;
+                Ok(Some(Value::Mat(rgb_table_matrix(&tab))))
             }
             "dendrogram" => {
                 let v = self.eval_args(args)?;
@@ -9971,9 +11721,35 @@ impl Session {
                 self.quiver_value(&v, true)
             }
             "heatmap" => {
+                // Cells coloured by value with a colorbar and, as MATLAB's
+                // heatmap shows, each value printed in its cell (dark text
+                // on light cells, light on dark).
                 let out = self.fig_command("imagesc", args)?;
-                self.figure_mut().colorbar = true;
-                self.figure_mut().title = Some("heatmap".into());
+                let fig = self.figure_mut();
+                fig.colorbar = true;
+                if let Some(s) = fig.series.last().filter(|s| s.kind == SeriesKind::Image).cloned() {
+                    let (rows, cols) = s.zshape;
+                    if rows * cols <= 900 {
+                        let (lo, hi) = matplot::caxis(fig);
+                        let span = (hi - lo).abs().max(f64::EPSILON);
+                        for c in 0..cols {
+                            for r in 0..rows {
+                                let Some(&v) = s.z.get(c * rows + r) else { continue };
+                                if !v.is_finite() {
+                                    continue;
+                                }
+                                let bg = fig.cmap.map((v - lo) / span);
+                                let luma = 0.299 * f64::from(bg.0) + 0.587 * f64::from(bg.1) + 0.114 * f64::from(bg.2);
+                                let mut spec = matplot::LineSpec::new();
+                                spec.color = Some(if luma > 140.0 { matplot::Rgb(0, 0, 0) } else { matplot::Rgb(255, 255, 255) });
+                                spec.align = Some(matplot::Anchor::Middle);
+                                spec.size = Some(11.0);
+                                let (x, y) = (s.x.get(c).copied().unwrap_or((c + 1) as f64), s.y.get(r).copied().unwrap_or((r + 1) as f64));
+                                fig.push_text(x, y, num_key((v * 1e4).round() / 1e4), spec);
+                            }
+                        }
+                    }
+                }
                 Ok(out)
             }
             "volcano" => {
@@ -9991,11 +11767,92 @@ impl Session {
     /// Parse `plot`-family arguments into series on the current figure:
     /// `(y)`, `(x, y)`, `(x, y, spec)`, and multi-triplets; matrix `y`
     /// expands to one series per column.
-    fn add_series(&mut self, kind: matplot::SeriesKind, args: &[Expr]) -> Result<Option<Value>, LangError> {
-        let v = self.eval_args(args)?;
+    /// `bar`/`barh` options the generic series path doesn't know: the
+    /// `'grouped'`/`'stacked'`/`'hist'`/`'histc'` style word, a trailing
+    /// width scalar (`bar(y, 0.5)`, `bar(x, y, 0.5)`) and a `'BarWidth'`
+    /// pair, plus the `'FaceColor'`, `'EdgeColor'` and `'FaceAlpha'` pairs.
+    /// Removes them from `v`.
+    fn bar_options(v: &mut Vec<Value>) -> Result<BarOptions, LangError> {
+        let mut stacked = false;
+        let mut width = None;
+        let (face, face_color) = take_face_props(v, "bar")?;
+        let mut i = 0;
+        while i < v.len() {
+            match v.get(i) {
+                Some(Value::Str(s)) if matches!(s.to_ascii_lowercase().as_str(), "grouped" | "stacked" | "hist" | "histc") => {
+                    stacked |= s.eq_ignore_ascii_case("stacked");
+                    v.remove(i);
+                }
+                Some(Value::Str(s)) if s.eq_ignore_ascii_case("barwidth") => {
+                    let w = v.get(i + 1).ok_or_else(|| LangError::new("bar: 'BarWidth' needs a value", 0))?.scalar()?;
+                    width = Some(w);
+                    v.drain(i..(i + 2).min(v.len()));
+                }
+                _ => i += 1,
+            }
+        }
+        // Leading numeric arguments: (y), (x, y) and an optional width.
+        let nnum = v.iter().take_while(|a| matches!(a, Value::Mat(_) | Value::Num(_))).count();
+        let numel = |k: usize| v.get(k).and_then(|a| a.to_matrix().ok()).map(|m| m.numel()).unwrap_or(0);
+        if nnum == 3 || (nnum == 2 && numel(1) == 1 && numel(0) > 1) {
+            width = Some(v.remove(nnum - 1).scalar()?);
+        }
+        if let Some(w) = width {
+            if !(w.is_finite() && w > 0.0) {
+                return Err(LangError::new("bar: width must be a positive number", 0));
+            }
+        }
+        Ok(BarOptions { stacked, width, face, face_color })
+    }
+
+    /// Lay out the bar series a `bar`/`barh` call just added (from index
+    /// `first`): side-by-side groups, or cumulative stacks where positive
+    /// and negative values stack separately, plus the bar width.
+    fn layout_bars(&mut self, first: usize, opts: &BarOptions) {
+        let (stacked, width) = (opts.stacked, opts.width);
+        let fig = self.figure_mut();
+        let added = fig.series.len().saturating_sub(first);
+        for s in fig.series.iter_mut().skip(first) {
+            s.face = opts.face.clone();
+            if let Some(c) = opts.face_color {
+                s.spec.color = Some(c);
+            }
+        }
+        if stacked && added > 0 {
+            let n = fig.series.iter().skip(first).map(|s| s.x.len().min(s.y.len())).max().unwrap_or(0);
+            let (mut pos, mut neg) = (vec![0.0; n], vec![0.0; n]);
+            for s in fig.series.iter_mut().skip(first) {
+                let horizontal = s.kind == matplot::SeriesKind::BarH;
+                let vals = if horizontal { &mut s.x } else { &mut s.y };
+                let mut base = Vec::with_capacity(vals.len());
+                for (i, v) in vals.iter_mut().enumerate() {
+                    let acc = if *v >= 0.0 { pos.get_mut(i) } else { neg.get_mut(i) };
+                    match acc {
+                        Some(acc) if v.is_finite() => {
+                            base.push(*acc);
+                            *acc += *v;
+                            *v = *acc;
+                        }
+                        _ => base.push(0.0),
+                    }
+                }
+                s.bar.base = base;
+                s.bar.width = width;
+            }
+            return;
+        }
+        for (k, s) in fig.series.iter_mut().skip(first).enumerate() {
+            if added > 1 {
+                s.bar.group = Some((k, added));
+            }
+            s.bar.width = width;
+        }
+    }
+
+    fn add_series_vals(&mut self, kind: matplot::SeriesKind, v: Vec<Value>) -> Result<Option<Value>, LangError> {
         if let Some(Value::Object(o)) = v.first() {
             if o.class_name == "graph" || o.class_name == "digraph" {
-                return self.plot_graph_object(o);
+                return self.plot_graph_object(o, &v[1..]);
             }
         }
         if !self.figure_mut().hold {
@@ -10057,7 +11914,27 @@ impl Session {
             let (yr, yc) = y.shape();
             let yd = y.data();
             let xs: Vec<f64> = x.data().to_vec();
-            if x.numel() == yr {
+            let (xr, xc) = x.shape();
+            if xr > 1 && xc > 1 {
+                // A matrix X pairs its columns with Y's columns (same
+                // size), or each of its columns (rows) with a vector Y.
+                let col = |m: &Matrix, c: usize| -> Vec<f64> { (0..m.rows()).map(|r| m.get(r, c).unwrap_or(f64::NAN)).collect() };
+                let row = |m: &Matrix, r: usize| -> Vec<f64> { (0..m.cols()).map(|c| m.get(r, c).unwrap_or(f64::NAN)).collect() };
+                let yv = y.numel() == yr.max(yc) && yr.min(yc) == 1;
+                let pairs: Vec<(Vec<f64>, Vec<f64>)> = if (xr, xc) == (yr, yc) {
+                    (0..xc).map(|c| (col(&x, c), col(&y, c))).collect()
+                } else if yv && y.numel() == xr {
+                    (0..xc).map(|c| (col(&x, c), yd.to_vec())).collect()
+                } else if yv && y.numel() == xc {
+                    (0..xr).map(|r| (row(&x, r), yd.to_vec())).collect()
+                } else {
+                    return Err(LangError::new(format!("plot: X is {xr}x{xc} but Y is {yr}x{yc}"), 0));
+                };
+                for (px, py) in pairs {
+                    self.figure_mut().push(kind, px, py, spec.clone());
+                    added += 1;
+                }
+            } else if x.numel() == yr {
                 // length(x) == rows(y): each column is a series (the
                 // vector case is the yc==1 specialisation).
                 for c in 0..yc {
@@ -10083,7 +11960,28 @@ impl Session {
         Ok(None)
     }
 
+    /// A built-in call's arguments. Integer and logical values arrive as
+    /// plain doubles, their classes noted for `arg_class` and for the
+    /// result (`typed::retag`); other callers see them unchanged.
     fn eval_args(&mut self, args: &[Expr]) -> Result<Vec<Value>, LangError> {
+        let claim = matches!(self.class_frames.last(), Some(typed::ClassFrame::Open));
+        if claim {
+            if let Some(f) = self.class_frames.last_mut() {
+                *f = typed::ClassFrame::Claimed;
+            }
+        }
+        let out = self.eval_args_raw(args)?;
+        if !claim {
+            return Ok(out);
+        }
+        if let Some(f) = self.class_frames.last_mut() {
+            *f = typed::ClassFrame::Filled(out.iter().map(typed::class_of).collect());
+        }
+        Ok(out.into_iter().map(typed::strip).collect())
+    }
+
+    /// Arguments as written, classes kept — for calls into user code.
+    fn eval_args_raw(&mut self, args: &[Expr]) -> Result<Vec<Value>, LangError> {
         let mut out = Vec::with_capacity(args.len());
         for a in args {
             // Comma-separated lists expand: `f(c{:})` passes each cell
@@ -10091,6 +11989,11 @@ impl Session {
             out.extend(self.eval_multi(a)?);
         }
         Ok(out)
+    }
+
+    /// Arguments with integer and logical values as plain doubles.
+    fn eval_args_plain(&mut self, args: &[Expr]) -> Result<Vec<Value>, LangError> {
+        Ok(self.eval_args_raw(args)?.into_iter().map(typed::strip).collect())
     }
 
     /// True when `name` resolves to a function or a class — already
@@ -10645,7 +12548,7 @@ impl Session {
                     Some(Value::Object(o)) => o.clone(),
                     _ => return Err(LangError::new("internal: object binding changed", 0)),
                 };
-                let argv = self.eval_args(args)?;
+                let argv = self.eval_args_raw(args)?;
                 self.super_ctor(&sname, obj, argv).map(Some)
             }
             // `obj.name@Super(args)` — the superclass's version of `name`
@@ -10656,7 +12559,7 @@ impl Session {
                     v @ Value::Object(_) => vec![v],
                     _ => Vec::new(),
                 };
-                argv.extend(self.eval_args(args)?);
+                argv.extend(self.eval_args_raw(args)?);
                 let def = self.find_method(&sname, mname)?.ok_or_else(|| LangError::new(format!("class '{sup}' has no method '{mname}'"), 0))?;
                 if def.is_static && !argv.is_empty() {
                     argv.remove(0);
@@ -10666,7 +12569,7 @@ impl Session {
             // `name@Super(obj, args)` — superclass's `name` on the object
             // passed as the first argument (`char@Camera(c)`).
             Expr::Ident(mname) => {
-                let argv = self.eval_args(args)?;
+                let argv = self.eval_args_raw(args)?;
                 let def = self.find_method(&sname, mname)?.ok_or_else(|| LangError::new(format!("class '{sup}' has no method '{mname}'"), 0))?;
                 Ok(self.call_def(mname, &def, argv, 1, None)?.into_iter().next())
             }
@@ -10824,7 +12727,7 @@ impl Session {
     /// Call a registered function: evaluate args, run its body in a fresh
     /// local scope, and return the bound outputs.
     fn call_function(&mut self, name: &str, arg_exprs: &[Expr], nargout: usize) -> Result<Vec<Value>, LangError> {
-        let argv = self.eval_args(arg_exprs)?;
+        let argv = self.eval_args_raw(arg_exprs)?;
         self.call_function_argv(name, argv, nargout)
     }
 
@@ -11059,6 +12962,13 @@ impl Session {
     /// `meshgrid`, `histcounts`. Returns `None` when `name` has no
     /// multi-output form (caller reports "not a function").
     fn builtin_multi(&mut self, name: &str, args: &[Expr], nout: usize) -> Result<Option<Vec<Value>>, LangError> {
+        if typed::passes_values(name) {
+            return self.with_values_kept(|s| s.builtin_multi_inner(name, args, nout));
+        }
+        self.with_class_frame(name, |s| s.builtin_multi_inner(name, args, nout), |r| r.as_mut().map(|v| v.as_mut_slice()))
+    }
+
+    fn builtin_multi_inner(&mut self, name: &str, args: &[Expr], nout: usize) -> Result<Option<Vec<Value>>, LangError> {
         let out = match name {
             "builtin" => {
                 let v = self.eval_args(args)?;
@@ -11181,11 +13091,37 @@ impl Session {
                 }
                 out
             }
+            // `[az, el] = view` — the current camera as two scalars.
+            "view" if nout >= 2 && args.is_empty() => {
+                let (az, el) = self.figure_mut().view;
+                vec![Value::Num(az), Value::Num(el)]
+            }
             "meshgrid" => {
                 let v = self.eval_args(args)?;
                 let x = v.first().ok_or_else(|| LangError::new("meshgrid needs x", 0))?.to_matrix()?;
                 let y = v.get(1).map(|t| t.to_matrix()).transpose()?.unwrap_or_else(|| x.clone());
                 let (nx, ny) = (x.numel(), y.numel());
+                // [X, Y, Z] = meshgrid(x, y, z) | meshgrid(x) with three
+                // outputs: ny-by-nx-by-nz grids.
+                if v.len() >= 3 || nout >= 3 {
+                    let z = v.get(2).map(|t| t.to_matrix()).transpose()?.unwrap_or_else(|| x.clone());
+                    let nz = z.numel();
+                    check_elems(nx.saturating_mul(ny).saturating_mul(nz))?;
+                    let n = nx * ny * nz;
+                    let (mut gx, mut gy, mut gz) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+                    for p in 0..nz {
+                        for c in 0..nx {
+                            for r in 0..ny {
+                                gx.push(x.get_linear(c).unwrap_or(0.0));
+                                gy.push(y.get_linear(r).unwrap_or(0.0));
+                                gz.push(z.get_linear(p).unwrap_or(0.0));
+                            }
+                        }
+                    }
+                    let dims = [ny, nx, nz];
+                    let grid = |d: Vec<f64>| Matrix::from_col_major_nd(&dims, d).map(Value::Mat).map_err(lang);
+                    return Ok(Some(vec![grid(gx)?, grid(gy)?, grid(gz)?]));
+                }
                 check_elems(nx.saturating_mul(ny))?;
                 let mut gx = Matrix::zeros(ny, nx);
                 let mut gy = Matrix::zeros(ny, nx);
@@ -11241,13 +13177,101 @@ impl Session {
                 let (l, u, p) = matcore::lu(&m).map_err(lang)?;
                 vec![Value::Mat(l), Value::Mat(u), Value::Mat(p)]
             }
-            "histcounts" => {
+            "isosurface" => {
+                // isosurface(X, Y, Z, V, iso) | isosurface(V, iso): with no
+                // output, draw the surface V = iso (lit, in the colormap's
+                // colour for iso); fv = isosurface(...) gives a struct with
+                // faces and vertices, [f, v] = isosurface(...) both apart.
                 let v = self.eval_args(args)?;
-                let m = v.first().ok_or_else(|| LangError::new("histcounts needs data", 0))?.to_matrix()?;
-                let nb = if v.len() > 1 { v.scalar_at(1)? as usize } else { 10 };
-                check_elems(nb)?;
-                let (counts, edges) = histcounts(&m, nb);
-                vec![Value::Mat(Matrix::row_vector(counts)), Value::Mat(Matrix::row_vector(edges))]
+                let nnum = v.iter().take_while(|a| matches!(a, Value::Mat(_) | Value::Num(_))).count();
+                let (vol, coords, iso) = match nnum {
+                    1 | 2 => (v[0].to_matrix()?, None, v.get(1).filter(|_| nnum == 2).map(|a| a.scalar()).transpose()?),
+                    4 | 5 => (
+                        v[3].to_matrix()?,
+                        Some((v[0].to_matrix()?, v[1].to_matrix()?, v[2].to_matrix()?)),
+                        v.get(4).filter(|_| nnum == 5).map(|a| a.scalar()).transpose()?,
+                    ),
+                    _ => return Err(LangError::new("isosurface needs (V[, iso]) or (X, Y, Z, V[, iso])", 0)),
+                };
+                let d = vol.dims().to_vec();
+                let (ny, nx, nz) = (d[0], d.get(1).copied().unwrap_or(1), d.get(2).copied().unwrap_or(1));
+                if nx < 2 || ny < 2 || nz < 2 {
+                    return Err(LangError::new("isosurface needs a 3-D volume at least 2 in each direction", 0));
+                }
+                let axis = |m: Option<&Matrix>, n: usize, stride: usize| -> Vec<f64> {
+                    match m {
+                        Some(m) if m.numel() == n => m.data().to_vec(),
+                        Some(m) if m.numel() >= n * stride => (0..n).map(|k| m.data()[k * stride]).collect(),
+                        _ => (1..=n).map(|k| k as f64).collect(),
+                    }
+                };
+                let (xv, yv, zv) = match &coords {
+                    Some((x, y, z)) => (axis(Some(x), nx, ny), axis(Some(y), ny, 1), axis(Some(z), nz, nx * ny)),
+                    None => (axis(None, nx, 1), axis(None, ny, 1), axis(None, nz, 1)),
+                };
+                // No isovalue: the mean of the finite data.
+                let finite: Vec<f64> = vol.data().iter().copied().filter(|a| a.is_finite()).collect();
+                let iso = iso.unwrap_or_else(|| finite.iter().sum::<f64>() / finite.len().max(1) as f64);
+                let (verts, faces) = isosurface_mesh(vol.data(), &xv, &yv, &zv, iso);
+                let to_mat = |rows: usize, f: &dyn Fn(usize, usize) -> f64| {
+                    let mut m = Matrix::zeros(rows, 3);
+                    for r in 0..rows {
+                        for c in 0..3 {
+                            let _ = m.set(r, c, f(r, c));
+                        }
+                    }
+                    Value::Mat(m)
+                };
+                let fm = to_mat(faces.len(), &|r, c| (faces[r][c] + 1) as f64);
+                let vm = to_mat(verts.len(), &|r, c| verts[r][c]);
+                match nout {
+                    0 => {
+                        if !self.figure_mut().hold {
+                            self.figure_mut().reset_axes();
+                        }
+                        let fig = self.figure_mut();
+                        let (lo, hi) = finite.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &x| (a.min(x), b.max(x)));
+                        let colour = fig.cmap.map(if hi > lo { (iso - lo) / (hi - lo) } else { 0.5 });
+                        let (x, y, z) =
+                            (verts.iter().map(|p| p[0]).collect(), verts.iter().map(|p| p[1]).collect(), verts.iter().map(|p| p[2]).collect());
+                        fig.push_trimesh(matplot::SeriesKind::TriSurf, x, y, z, faces, matplot::LineSpec::new());
+                        if let Some(srf) = fig.series.last_mut() {
+                            srf.colors = vec![colour];
+                            srf.face.no_edge = true;
+                        }
+                        fig.lighting = true;
+                        Vec::new()
+                    }
+                    1 => {
+                        let mut st = StructArray::new();
+                        st.set_field(0, "faces", fm)?;
+                        st.set_field(0, "vertices", vm)?;
+                        vec![Value::Struct(st)]
+                    }
+                    _ => vec![fm, vm],
+                }
+            }
+            "histcounts2" => {
+                // [N, Xedges, Yedges] = histcounts2(x, y[, nbins | Xedges, Yedges], Name, Value)
+                let v = self.eval_args(args)?;
+                let (n, xe, ye) = hist2_counts(&v, "histcounts2")?;
+                vec![Value::Mat(n), Value::Mat(Matrix::row_vector(xe)), Value::Mat(Matrix::row_vector(ye))]
+            }
+            "histcounts" => {
+                // [N, edges, bin] = histcounts(X[, nbins | edges], Name, Value)
+                let mut v = self.eval_args(args)?;
+                if v.is_empty() {
+                    return Err(LangError::new("histcounts needs data", 0));
+                }
+                let m = v.remove(0).to_matrix()?;
+                let opts = hist_options(&mut v, "histcounts")?;
+                if let Some(extra) = v.first() {
+                    return Err(LangError::new(format!("histcounts: unexpected argument {}", fmt_value(extra, false)), 0));
+                }
+                let (counts, edges, bins) = hist_bins(m.data(), &opts)?;
+                let values = hist_normalize(&counts, &edges, m.numel(), &opts.norm)?;
+                let bins = Matrix::from_col_major_nd(m.dims(), bins).map_err(lang)?;
+                vec![Value::Mat(Matrix::row_vector(values)), Value::Mat(Matrix::row_vector(edges)), Value::Mat(bins)]
             }
             "filter" => {
                 let (y, zf) = self.dsp_filter(args)?;
@@ -11418,7 +13442,7 @@ impl Session {
                 self.metrics_builtin(name, v, nout)?
             }
             "graph" | "digraph" | "gplot" | "numnodes" | "numedges" | "degree" | "conncomp" | "neighbors" | "shortestpath" | "distances"
-            | "bfsearch" | "dfsearch" | "adjacency" | "incidence" | "isgraph" => {
+            | "bfsearch" | "dfsearch" | "adjacency" | "incidence" | "isgraph" | "indegree" | "outdegree" | "successors" | "predecessors" => {
                 let v = self.eval_args(args)?;
                 self.graph_builtin(name, v, nout)?
             }
@@ -13448,10 +15472,14 @@ impl Session {
                     self.classes.entry(cname.clone()).or_default();
                     return Ok(vec![Value::Object(MObject::owned(cname, sa))]);
                 }
+                if let Some(c) = self.arg_class(0) {
+                    return Ok(vec![Value::Str(c.name().to_string())]);
+                }
                 let s = match v.first() {
                     Some(Value::Num(_)) | Some(Value::Mat(_)) => "double",
                     Some(Value::Cplx(_)) => "double",
                     Some(Value::Sparse(_)) => "double",
+                    Some(Value::Typed(t)) => t.class.name(),
                     Some(Value::Str(_)) => "char",
                     Some(Value::Cell(_)) => "cell",
                     Some(Value::Struct(_)) => "struct",
@@ -13568,31 +15596,15 @@ impl Session {
         }
     }
 
-    /// `single`/`int8`/`int16`/`int32`/`int64`/`uint16`/`uint32`/`uint64` —
-    /// MATLAB cast semantics (round-to-nearest, saturate to range). Values
-    /// stay `f64` internally; `class` still reports `double`.
+    /// `int8` … `uint64`: round half away from zero and saturate to the
+    /// class's range (NaN becomes 0). `single` rounds to single precision
+    /// but stays a double (there is no single class).
     fn cast_call(&mut self, name: &str, args: &[Expr]) -> Result<Option<Value>, LangError> {
         let m = self.arg_matrix_or_str(args)?;
-        let (lo, hi): (f64, f64) = match name {
-            "int8" => (i8::MIN as f64, i8::MAX as f64),
-            "int16" => (i16::MIN as f64, i16::MAX as f64),
-            "int32" => (i32::MIN as f64, i32::MAX as f64),
-            "int64" => (-(2f64.powi(63)), 2f64.powi(63) - 1.0),
-            "uint16" => (0.0, u16::MAX as f64),
-            "uint32" => (0.0, u32::MAX as f64),
-            "uint64" => (0.0, 2f64.powi(64) - 1.0),
-            _ => (f64::NEG_INFINITY, f64::INFINITY),
-        };
-        let out = m.map(|x| {
-            if name == "single" {
-                x as f32 as f64
-            } else if x.is_nan() {
-                0.0
-            } else {
-                x.round().clamp(lo, hi)
-            }
-        });
-        Ok(Some(mat_or_num(out)))
+        match NumClass::from_name(name) {
+            Some(class) => Ok(Some(Value::Typed(Typed::convert(class, &m)?))),
+            None => Ok(Some(mat_or_num(m.map(|x| x as f32 as f64)))),
+        }
     }
 
     /// Argument matrix where a `Str` promotes to char codes (for the
@@ -13668,27 +15680,28 @@ impl Session {
             "prctile" | "quantile" => {
                 let m = v.first().ok_or_else(|| LangError::new(format!("{name} needs data"), 0))?.to_numeric()?;
                 let qs = v.get(1).ok_or_else(|| LangError::new(format!("{name} needs a percentage/quantile"), 0))?.to_numeric()?;
-                let mut xs: Vec<f64> = m.data().iter().copied().filter(|x| !x.is_nan()).collect();
-                xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                let n = xs.len();
-                let out: Vec<f64> = qs
-                    .data()
-                    .iter()
-                    .map(|&q| {
-                        // Quantile fraction q ∈ [0,1] (prctile takes 0-100).
-                        let q = if name == "prctile" { q / 100.0 } else { q };
-                        if n == 0 {
-                            return f64::NAN;
-                        }
-                        // Linear interpolation (type-7): h = 1 + (n-1)·q.
-                        let h = (1.0 + (n - 1) as f64 * q).clamp(1.0, n as f64);
-                        let lo = h.floor() as usize;
-                        let frac = h - lo as f64;
-                        let a = xs.get(lo - 1).copied().unwrap_or(f64::NAN);
-                        let b = xs.get(lo.min(n - 1)).copied().unwrap_or(a);
-                        a + frac * (b - a)
-                    })
-                    .collect();
+                // Quantile fractions in [0, 1] (prctile takes 0-100).
+                let scale = if name == "prctile" { 100.0 } else { 1.0 };
+                let fracs: Vec<f64> = qs.data().iter().map(|&q| q / scale).collect();
+                if fracs.iter().any(|q| !(0.0..=1.0).contains(q)) {
+                    let range = if name == "prctile" { "0 and 100" } else { "0 and 1" };
+                    return Err(LangError::new(format!("{name}: values must be between {range}"), 0));
+                }
+                let of = |vals: &mut Vec<f64>| -> Vec<f64> {
+                    vals.retain(|x| !x.is_nan());
+                    vals.sort_by(f64::total_cmp);
+                    fracs.iter().map(|&q| stats::quantile_sorted(vals, q)).collect()
+                };
+                if m.rows() > 1 && m.cols() > 1 {
+                    // A matrix works down each column: one row per quantile.
+                    let mut out = Vec::with_capacity(fracs.len() * m.cols());
+                    for c in 0..m.cols() {
+                        let mut col: Vec<f64> = (0..m.rows()).map(|r| m.get(r, c).unwrap_or(f64::NAN)).collect();
+                        out.extend(of(&mut col));
+                    }
+                    return Ok(vec![mat_or_num(Matrix::from_col_major(fracs.len(), m.cols(), out).map_err(lang)?)]);
+                }
+                let out = of(&mut m.data().to_vec());
                 Ok(vec![mat_or_num(Matrix::from_col_major(qs.rows(), qs.cols(), out).map_err(lang)?)])
             }
             "hist" | "histc" => {
@@ -13750,9 +15763,13 @@ impl Session {
                     nb_or_ctrs.data().to_vec()
                 };
                 let nb = centres.len();
-                let mut counts = vec![0.0; nb];
+                // A matrix is counted column by column over shared bins.
+                let per_column = m.rows() > 1 && m.cols() > 1;
+                let rows = if per_column { m.rows() } else { xs.len().max(1) };
+                let ncols = if per_column { m.cols() } else { 1 };
+                let mut counts = vec![0.0; nb * ncols];
                 let mut bins = Vec::with_capacity(xs.len());
-                for &x in xs {
+                for (k, &x) in xs.iter().enumerate() {
                     // Nearest-centre bin (edges at midpoints).
                     let mut best = 0usize;
                     let mut bd = f64::INFINITY;
@@ -13765,12 +15782,13 @@ impl Session {
                     }
                     bins.push(if x.is_nan() { 0.0 } else { (best + 1) as f64 });
                     if !x.is_nan() {
-                        if let Some(slot) = counts.get_mut(best) {
+                        if let Some(slot) = counts.get_mut((k / rows) * nb + best) {
                             *slot += 1.0;
                         }
                     }
                 }
-                Ok(vec![mat_or_num(Matrix::row_vector(counts)), mat_or_num(Matrix::row_vector(centres)), mat_or_num(Matrix::col_vector(bins))])
+                let counts = if per_column { Matrix::from_col_major(nb, ncols, counts).map_err(lang)? } else { Matrix::row_vector(counts) };
+                Ok(vec![mat_or_num(counts), mat_or_num(Matrix::row_vector(centres)), mat_or_num(Matrix::col_vector(bins))])
             }
             _ => Err(LangError::new(format!("{name}: not implemented"), 0)),
         }
@@ -13973,18 +15991,45 @@ impl Session {
                 Ok(vec![Value::Mat(kernel)])
             }
             "peaks" => {
-                let n = v.first().map(|x| x.scalar()).transpose()?.unwrap_or(49.0).max(1.0) as usize;
-                check_elems(n.saturating_mul(n))?;
-                let (mut x, mut y, mut z) = (Matrix::zeros(n, n), Matrix::zeros(n, n), Matrix::zeros(n, n));
-                for c in 0..n {
-                    for r in 0..n {
-                        let xv = -3.0 + 6.0 * c as f64 / (n.saturating_sub(1)).max(1) as f64;
-                        let yv = -3.0 + 6.0 * r as f64 / (n.saturating_sub(1)).max(1) as f64;
+                // peaks(n) samples [-3, 3] at n points per side (49 by
+                // default), peaks(V) uses the vector V for both, and
+                // peaks(X, Y) evaluates at the given points.
+                let (x, y) = match v.as_slice() {
+                    [a, b] => {
+                        let (x, y) = (a.to_matrix()?, b.to_matrix()?);
+                        if x.shape() != y.shape() {
+                            return Err(LangError::new("peaks: X and Y must be the same size", 0));
+                        }
+                        (x, y)
+                    }
+                    [] | [_] => {
+                        let line: Vec<f64> = match v.first().map(|a| a.to_matrix()).transpose()? {
+                            Some(m) if m.numel() > 1 => m.data().to_vec(),
+                            m => {
+                                let n = m.and_then(|m| m.data().first().copied()).unwrap_or(49.0).max(1.0) as usize;
+                                (0..n).map(|k| -3.0 + 6.0 * k as f64 / n.saturating_sub(1).max(1) as f64).collect()
+                            }
+                        };
+                        let n = line.len();
+                        check_elems(n.saturating_mul(n))?;
+                        let (mut x, mut y) = (Matrix::zeros(n, n), Matrix::zeros(n, n));
+                        for c in 0..n {
+                            for r in 0..n {
+                                let _ = x.set(r, c, line[c]);
+                                let _ = y.set(r, c, line[r]);
+                            }
+                        }
+                        (x, y)
+                    }
+                    _ => return Err(LangError::new("peaks takes (n), (V) or (X, Y)", 0)),
+                };
+                let mut z = Matrix::zeros(x.rows(), x.cols());
+                for c in 0..x.cols() {
+                    for r in 0..x.rows() {
+                        let (xv, yv) = (x.get(r, c).unwrap_or(f64::NAN), y.get(r, c).unwrap_or(f64::NAN));
                         let zv = 3.0 * (1.0 - xv).powi(2) * (-(xv * xv) - (yv + 1.0) * (yv + 1.0)).exp()
                             - 10.0 * (xv / 5.0 - xv.powi(3) - yv.powi(5)) * (-(xv * xv) - yv * yv).exp()
                             - (1.0 / 3.0) * (-((xv + 1.0) * (xv + 1.0)) - yv * yv).exp();
-                        let _ = x.set(r, c, xv);
-                        let _ = y.set(r, c, yv);
                         let _ = z.set(r, c, zv);
                     }
                 }
@@ -13998,6 +16043,13 @@ impl Session {
             }
             "im2double" => {
                 let m = v.first().ok_or_else(|| LangError::new("im2double needs an image", 0))?.to_numeric()?;
+                match self.arg_class(0) {
+                    Some(NumClass::UInt8) => return Ok(vec![mat_or_num(m.map(|x| x / 255.0))]),
+                    Some(NumClass::UInt16) => return Ok(vec![mat_or_num(m.map(|x| x / 65535.0))]),
+                    Some(NumClass::Int16) => return Ok(vec![mat_or_num(m.map(|x| (x + 32768.0) / 65535.0))]),
+                    Some(_) => return Ok(vec![mat_or_num(m)]),
+                    None => {}
+                }
                 // No integer storage classes here — infer the assumed class:
                 // data already in [0,1] (or non-integral) passes through as
                 // double; integral 0..255 → uint8 scale, 0..65535 → uint16.
@@ -14049,7 +16101,7 @@ impl Session {
                             data.push(px.get(r * w + c).copied().unwrap_or(0) as f64);
                         }
                     }
-                    Ok(Some(mat_or_num(Matrix::from_col_major(h, w, data).map_err(lang)?)))
+                    Ok(Some(Value::Typed(Typed { class: NumClass::UInt8, m: Matrix::from_col_major(h, w, data).map_err(lang)? })))
                 } else {
                     // MATLAB: M×N×3 with the channel as the third dim —
                     // column-major over each page.
@@ -14061,7 +16113,7 @@ impl Session {
                             }
                         }
                     }
-                    Ok(Some(Value::Mat(Matrix::from_col_major_nd(&[h, w, 3], data).map_err(lang)?)))
+                    Ok(Some(Value::Typed(Typed { class: NumClass::UInt8, m: Matrix::from_col_major_nd(&[h, w, 3], data).map_err(lang)? })))
                 }
             }
             "imwrite" => {
@@ -14078,13 +16130,21 @@ impl Session {
                 if ch != 1 && ch != 3 {
                     return Err(LangError::new("imwrite: third dimension must be 1 or 3", 0));
                 }
-                let max = m.data().iter().copied().fold(0.0f64, f64::max);
-                let scale = if max <= 1.0 { 255.0 } else { 1.0 };
+                // uint8 is written as is, uint16 scaled down, logical and
+                // [0,1] doubles scaled up.
+                let scale = match self.arg_class(0) {
+                    Some(NumClass::UInt16) => 1.0 / 257.0,
+                    Some(NumClass::Logical) => 255.0,
+                    Some(_) => 1.0,
+                    None if image::byte_scaled(m.data()) => 1.0,
+                    None => 255.0,
+                };
                 let mut px = Vec::with_capacity(w * h * ch);
                 for r in 0..h {
                     for c in 0..w {
                         for k in 0..ch {
-                            let x = m.get_nd(&[r, c, k]).unwrap_or(0.0);
+                            // A 2-D (grayscale) matrix has no third index.
+                            let x = if ch == 1 { m.get(r, c) } else { m.get_nd(&[r, c, k]) }.unwrap_or(0.0);
                             px.push((x * scale).round().clamp(0.0, 255.0) as u8);
                         }
                     }
@@ -15171,13 +17231,17 @@ impl Session {
                 Some(Value::Mat(m)) => m.is_matrix(),
                 _ => false,
             },
-            "isnumeric" => matches!(first, Some(Value::Mat(_)) | Some(Value::Num(_)) | Some(Value::Cplx(_))),
+            "isnumeric" => {
+                self.arg_class(0) != Some(NumClass::Logical) && matches!(first, Some(Value::Mat(_)) | Some(Value::Num(_)) | Some(Value::Cplx(_)))
+            }
+            "isinteger" => self.arg_class(0).is_some_and(NumClass::is_int),
+            "isfloat" => self.arg_class(0).is_none() && matches!(first, Some(Value::Mat(_) | Value::Num(_) | Value::Cplx(_) | Value::Sparse(_))),
             // `isreal` is false only for a complex value with a nonzero
             // imaginary part — auto-demoted Cplx are real again.
             "isreal" => matches!(first, Some(x) if !matches!(x, Value::Cplx(m) if !m.is_real())),
             "ischar" => matches!(first, Some(Value::Str(_))),
             "isobject" => matches!(first, Some(Value::Object(_))),
-            "islogical" => matches!(first, Some(x) if x.to_matrix().map(|m| m.data().iter().all(|&v| v == 0.0 || v == 1.0)).unwrap_or(false)),
+            "islogical" => self.arg_class(0) == Some(NumClass::Logical),
             "isa" => {
                 let cls = match v.get(1) {
                     Some(Value::Str(s)) => s.clone(),
@@ -15186,6 +17250,8 @@ impl Session {
                 if let Some(Value::Object(o)) = first {
                     // Class name or any ancestor — 'handle' included.
                     self.is_a(&o.class_name.clone(), &cls)?
+                } else if let Some(c) = self.arg_class(0) {
+                    cls == c.name() || c.is_int() && (cls == "numeric" || cls == "integer")
                 } else {
                     let actual = match first {
                         Some(Value::Num(_)) | Some(Value::Mat(_)) => "double",
@@ -15198,7 +17264,7 @@ impl Session {
                         Some(Value::Func(_)) => "function_handle",
                         _ => "",
                     };
-                    cls == actual || cls == "numeric" && actual == "double"
+                    cls == actual || (cls == "numeric" || cls == "float") && actual == "double"
                 }
             }
             "isequal" | "isequaln" => {
@@ -15486,7 +17552,18 @@ impl Session {
             }
             for n in &names {
                 if let Some(val) = self.vars.get(n) {
+                    // Integer and logical arrays save as their numbers.
+                    let plain;
+                    let val = match val {
+                        Value::Typed(t) => {
+                            plain = mat_or_num(t.m.clone());
+                            &plain
+                        }
+                        v => v,
+                    };
                     match val {
+                        // Already numbers (above).
+                        Value::Typed(_) => {}
                         Value::Num(x) => out.push_str(&format!("# name {n} double 1 1\n{x:.17e}\n")),
                         Value::Str(s) => out.push_str(&format!("# name {n} char 1 {}\n{s}\n", s.chars().count())),
                         Value::Mat(m) => {
@@ -15773,7 +17850,21 @@ fn json_to_value(j: &serde_json::Value) -> Value {
 }
 
 fn value_to_json(v: &Value) -> Result<serde_json::Value, LangError> {
+    // Logical values encode as `true`/`false`, integers as numbers.
+    fn bools(j: serde_json::Value) -> serde_json::Value {
+        match j {
+            serde_json::Value::Number(n) => serde_json::Value::Bool(n.as_f64().is_some_and(|x| x != 0.0)),
+            serde_json::Value::Array(a) => serde_json::Value::Array(a.into_iter().map(bools).collect()),
+            other => other,
+        }
+    }
+    if let Value::Typed(t) = v {
+        let j = value_to_json(&mat_or_num(t.m.clone()))?;
+        return Ok(if t.class == NumClass::Logical { bools(j) } else { j });
+    }
     Ok(match v {
+        // Handled above.
+        Value::Typed(_) => serde_json::Value::Null,
         Value::Num(x) => serde_json::json!(x),
         Value::Mat(m) if m.numel() == 1 => serde_json::json!(m.data().first().copied().unwrap_or(0.0)),
         Value::Mat(m) => {
@@ -16169,6 +18260,12 @@ fn builtin_binop(name: &str) -> Option<BinOp> {
 }
 
 fn index_list(v: &Value, dim_len: usize) -> Result<Vec<usize>, LangError> {
+    // A logical array of any length selects where it is true.
+    if let Value::Typed(t) = v {
+        if t.class == NumClass::Logical {
+            return Ok(t.m.data().iter().enumerate().filter(|(_, &x)| x != 0.0).map(|(i, _)| i + 1).collect());
+        }
+    }
     let m = v.to_matrix()?;
     // Logical indexing: a 0/1 mask the length of the indexed dimension
     // (`A(A>0)`, `A(mask)`). Only masks containing a zero take this path —
@@ -16631,12 +18728,74 @@ fn apply_plot_prop(spec: &mut matplot::LineSpec, key: &str, val: &Value) -> Resu
             };
             spec.marker = if s.trim() == "none" { None } else { matplot::LineSpec::parse(s).marker };
         }
-        "fontsize" => {
+        "fontsize" | "markersize" => {
             spec.size = Some(val.scalar()?.max(1.0));
+        }
+        "linewidth" => {
+            let w = val.scalar()?;
+            if !(w.is_finite() && w > 0.0) {
+                return Err(LangError::new("plot: 'LineWidth' must be a positive number", 0));
+            }
+            spec.width = Some(w);
+        }
+        "horizontalalignment" => {
+            let Value::Str(s) = val else {
+                return Err(LangError::new("text: 'HorizontalAlignment' needs 'left', 'center' or 'right'", 0));
+            };
+            spec.align = Some(match s.trim().to_ascii_lowercase().as_str() {
+                "left" => matplot::Anchor::Start,
+                "center" => matplot::Anchor::Middle,
+                "right" => matplot::Anchor::End,
+                other => return Err(LangError::new(format!("text: unknown alignment '{other}'"), 0)),
+            });
+        }
+        "markerfacecolor" => {
+            spec.marker_face = match val {
+                // 'auto'/'flat' fill with the line's own colour.
+                Value::Str(s) if matches!(s.trim().to_ascii_lowercase().as_str(), "auto" | "flat") => spec.color.or(Some(matplot::CYCLE[0])),
+                other => color_value(other, "plot")?,
+            };
         }
         _ => {} // accepted, no renderer field yet
     }
     Ok(())
+}
+
+/// A number as a short label (`3`, `2.5`) — group names and tick text.
+fn num_key(x: f64) -> String {
+    if x.fract() == 0.0 && x.abs() < 1e15 {
+        format!("{}", x as i64)
+    } else {
+        format!("{x}")
+    }
+}
+
+/// True for the property names `patch`/`fill` take, so `fill(x, y,
+/// 'FaceAlpha', 0.5)` does not read `'FaceAlpha'` as a colour.
+fn is_patch_prop(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "facecolor" | "edgecolor" | "facealpha" | "linewidth" | "linestyle" | "displayname" | "marker" | "color" | "edgealpha"
+    )
+}
+
+/// An RGB triplet in [0, 1] as a colour.
+fn color_triplet(d: &[f64], who: &str) -> Result<Option<matplot::Rgb>, LangError> {
+    if d.len() != 3 || d.iter().any(|c| !(0.0..=1.0).contains(c)) {
+        return Err(LangError::new(format!("{who}: a colour needs three values between 0 and 1"), 0));
+    }
+    let b = |c: f64| (c * 255.0).round() as u8;
+    Ok(Some(matplot::Rgb(b(d[0]), b(d[1]), b(d[2]))))
+}
+
+/// A colour property value: a name, a letter or an RGB triplet; `'none'`
+/// gives `None`.
+fn color_value(val: &Value, who: &str) -> Result<Option<matplot::Rgb>, LangError> {
+    match val {
+        Value::Str(s) if s.trim().eq_ignore_ascii_case("none") => Ok(None),
+        Value::Str(s) => named_rgb(s).map(Some).ok_or_else(|| LangError::new(format!("{who}: unknown colour '{s}'"), 0)),
+        other => color_triplet(other.to_matrix()?.data(), who),
+    }
 }
 
 /// Colour names M-code accepts for a `color` property value.
@@ -16810,6 +18969,17 @@ fn ccmp(a: &CMatrix, b: &CMatrix, f: impl Fn(CNum, CNum) -> bool) -> Result<Valu
 
 /// Guard against user-driven allocation bombs (`zeros(1e9)`, `A(1e9)=1`,
 /// `linspace(0,1,1e12)`): the count is the elements about to be allocated.
+/// An RGB table as the n-by-3 matrix of [0, 1] values MATLAB colormaps use.
+fn rgb_table_matrix(tab: &[matplot::Rgb]) -> Matrix {
+    let mut m = Matrix::zeros(tab.len(), 3);
+    for (r, c) in tab.iter().enumerate() {
+        let _ = m.set(r, 0, f64::from(c.0) / 255.0);
+        let _ = m.set(r, 1, f64::from(c.1) / 255.0);
+        let _ = m.set(r, 2, f64::from(c.2) / 255.0);
+    }
+    m
+}
+
 fn check_elems(n: usize) -> Result<(), LangError> {
     if n > MAX_ELEMS {
         return Err(LangError::new("allocation exceeds limit", 0));
@@ -17194,11 +19364,10 @@ fn rgba_from_matrix(m: &Matrix, range: Option<(f64, f64)>) -> Result<(usize, usi
     let (lo, hi) = match range {
         Some(l) => l,
         None => {
-            let max = m.data().iter().copied().fold(0.0f64, f64::max);
-            if max <= 1.0 {
-                (0.0, 1.0)
-            } else {
+            if image::byte_scaled(m.data()) {
                 (0.0, 255.0)
+            } else {
+                (0.0, 1.0)
             }
         }
     };
@@ -17224,39 +19393,618 @@ fn rgba_from_matrix(m: &Matrix, range: Option<(f64, f64)>) -> Result<(usize, usi
     Ok((h, w, rgba))
 }
 
-fn histcounts(m: &Matrix, nb: usize) -> (Vec<f64>, Vec<f64>) {
-    let nb = nb.max(1);
-    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    for &v in m.data() {
-        if v.is_finite() {
-            lo = lo.min(v);
-            hi = hi.max(v);
+/// How `histogram` and `histcounts` choose their bins and scale counts.
+#[derive(Default)]
+struct HistOptions {
+    edges: Option<Vec<f64>>,
+    nbins: Option<usize>,
+    width: Option<f64>,
+    limits: Option<(f64, f64)>,
+    method: String,
+    norm: String,
+}
+
+/// Take the bin arguments after the data: a bin count or edge vector,
+/// then 'NumBins', 'BinWidth', 'BinEdges', 'BinLimits', 'BinMethod' and
+/// 'Normalization' pairs. Anything else is left in `v`.
+fn hist_options(v: &mut Vec<Value>, who: &str) -> Result<HistOptions, LangError> {
+    let mut o = HistOptions { method: "auto".into(), norm: "count".into(), ..HistOptions::default() };
+    if let Some(Value::Mat(_) | Value::Num(_)) = v.first() {
+        let m = v.remove(0).to_matrix()?;
+        if m.numel() == 1 {
+            o.nbins = Some(m.get_linear(0).unwrap_or(1.0).max(1.0) as usize);
+        } else {
+            o.edges = Some(m.data().to_vec());
         }
     }
-    if !lo.is_finite() {
-        return (vec![0.0; nb], (0..=nb).map(|i| i as f64).collect());
-    }
-    if hi == lo {
-        hi = lo + 1.0;
-    }
-    let w = (hi - lo) / nb as f64;
-    let mut counts = vec![0.0; nb];
-    for &v in m.data() {
-        if !v.is_finite() {
+    let mut i = 0;
+    while i + 1 < v.len() {
+        let Value::Str(key) = &v[i] else {
+            i += 1;
             continue;
+        };
+        let key = key.to_ascii_lowercase();
+        let val = v[i + 1].clone();
+        let word = || match &val {
+            Value::Str(s) => Ok(s.trim().to_ascii_lowercase()),
+            _ => Err(LangError::new(format!("{who}: '{key}' needs a text value"), 0)),
+        };
+        match key.as_str() {
+            "numbins" => o.nbins = Some(val.scalar()?.max(1.0) as usize),
+            "binwidth" => o.width = Some(val.scalar()?),
+            "binedges" => o.edges = Some(val.to_matrix()?.data().to_vec()),
+            "binlimits" => {
+                let l = val.to_matrix()?;
+                o.limits = Some((l.get_linear(0).unwrap_or(0.0), l.get_linear(1).unwrap_or(1.0)));
+            }
+            "binmethod" => o.method = word()?,
+            "normalization" => o.norm = word()?,
+            _ => {
+                i += 1;
+                continue;
+            }
         }
-        let b = ((v - lo) / w).floor() as usize;
-        let b = b.min(nb - 1);
-        if let Some(c) = counts.get_mut(b) {
+        v.drain(i..i + 2);
+    }
+    if let Some(n) = o.nbins {
+        check_elems(n)?;
+    }
+    if o.width.is_some_and(|w| !(w.is_finite() && w > 0.0)) {
+        return Err(LangError::new(format!("{who}: 'BinWidth' must be positive"), 0));
+    }
+    Ok(o)
+}
+
+/// Round a bin width to 1, 2 or 5 times a power of ten.
+fn nice_width(w: f64) -> f64 {
+    let p = 10f64.powf(w.log10().floor());
+    let m = w / p;
+    p * if m < 1.5 {
+        1.0
+    } else if m < 3.5 {
+        2.0
+    } else if m < 7.5 {
+        5.0
+    } else {
+        10.0
+    }
+}
+
+/// Bin counts, bin edges and each value's bin number.
+type Binned = (Vec<f64>, Vec<f64>, Vec<f64>);
+
+/// Bin edges, counts and each value's bin (0 outside). Every bin holds its
+/// left edge; the last also holds its right edge. The automatic rule gives
+/// integer data one bin per integer and otherwise a Scott's-rule width
+/// rounded to a round number, edges on multiples of the width.
+fn hist_bins(data: &[f64], o: &HistOptions) -> Result<Binned, LangError> {
+    let finite: Vec<f64> = data.iter().copied().filter(|v| v.is_finite()).collect();
+    let (dlo, dhi) = finite.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)));
+    let (lo, hi) = o.limits.unwrap_or(if dlo.is_finite() { (dlo, dhi) } else { (0.0, 1.0) });
+    let n = finite.len().max(1) as f64;
+    let linear = |k: usize| -> Vec<f64> {
+        let (lo, hi) = if hi > lo { (lo, hi) } else { (lo - 0.5, lo + 0.5) };
+        (0..=k).map(|i| lo + (hi - lo) * i as f64 / k as f64).collect()
+    };
+    let aligned = |w: f64| -> Vec<f64> {
+        let start = (lo / w).floor() * w;
+        let mut k = ((hi - start) / w).ceil().max(1.0) as usize;
+        if start + k as f64 * w < hi {
+            k += 1;
+        }
+        (0..=k).map(|i| start + w * i as f64).collect()
+    };
+    let std = {
+        let mean = finite.iter().sum::<f64>() / n;
+        (finite.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1.0).max(1.0)).sqrt()
+    };
+    let edges: Vec<f64> = if let Some(e) = &o.edges {
+        if e.len() < 2 || e.windows(2).any(|w| w[1].partial_cmp(&w[0]) != Some(std::cmp::Ordering::Greater)) {
+            return Err(LangError::new("bin edges must be an increasing vector of at least two values", 0));
+        }
+        e.clone()
+    } else if let Some(k) = o.nbins {
+        linear(k)
+    } else if let Some(w) = o.width {
+        let e = aligned(w);
+        check_elems(e.len())?;
+        e
+    } else {
+        let integers = !finite.is_empty() && finite.iter().all(|v| v.fract() == 0.0);
+        match o.method.as_str() {
+            "integers" => {
+                let (a, b) = ((lo + 0.5).floor() - 0.5, (hi - 0.5).ceil() + 0.5);
+                let k = (b - a).round().max(1.0) as usize;
+                check_elems(k)?;
+                (0..=k).map(|i| a + i as f64).collect()
+            }
+            "sturges" => linear((n.log2() + 1.0).ceil().max(1.0) as usize),
+            "sqrt" => linear(n.sqrt().ceil().max(1.0) as usize),
+            "scott" | "fd" | "auto" => {
+                if o.method == "auto" && integers && hi - lo < 100.0 {
+                    let k = (hi - lo).round() as usize + 1;
+                    (0..=k).map(|i| lo - 0.5 + i as f64).collect()
+                } else {
+                    let spread = if o.method == "fd" {
+                        let mut s = finite.clone();
+                        s.sort_by(|a, b| a.total_cmp(b));
+                        let q = |p: f64| s.get(((s.len() as f64 - 1.0) * p).round() as usize).copied().unwrap_or(0.0);
+                        2.0 * (q(0.75) - q(0.25))
+                    } else {
+                        3.5 * std
+                    };
+                    let w = spread / n.cbrt();
+                    if !(w.is_finite() && w > 0.0) {
+                        linear(1)
+                    } else if o.method == "auto" {
+                        let w = nice_width(w);
+                        let e = aligned(w);
+                        check_elems(e.len())?;
+                        e
+                    } else {
+                        let k = ((hi - lo) / w).ceil().max(1.0) as usize;
+                        check_elems(k)?;
+                        (0..=k).map(|i| lo + w * i as f64).collect()
+                    }
+                }
+            }
+            other => return Err(LangError::new(format!("unknown 'BinMethod' '{other}'"), 0)),
+        }
+    };
+    let k = edges.len() - 1;
+    let (first, last) = (edges[0], edges[k]);
+    let mut counts = vec![0.0; k];
+    let mut bins = Vec::with_capacity(data.len());
+    for &v in data {
+        let b = if !(v >= first && v <= last) {
+            0
+        } else if v == last {
+            k
+        } else {
+            edges.partition_point(|&e| e <= v).min(k)
+        };
+        if let Some(c) = counts.get_mut(b.wrapping_sub(1)) {
             *c += 1.0;
         }
+        bins.push(b as f64);
     }
-    let edges: Vec<f64> = (0..=nb).map(|i| lo + w * i as f64).collect();
-    (counts, edges)
+    Ok((counts, edges, bins))
+}
+
+/// Scale bin counts by the documented 'Normalization' rules; `total` is
+/// the number of data elements.
+fn hist_normalize(counts: &[f64], edges: &[f64], total: usize, norm: &str) -> Result<Vec<f64>, LangError> {
+    let n = total.max(1) as f64;
+    let width = |k: usize| edges.get(k + 1).zip(edges.get(k)).map(|(b, a)| b - a).unwrap_or(1.0);
+    let cum = |scale: f64| {
+        let mut acc = 0.0;
+        counts
+            .iter()
+            .map(|c| {
+                acc += c / scale;
+                acc
+            })
+            .collect::<Vec<f64>>()
+    };
+    Ok(match norm {
+        "count" => counts.to_vec(),
+        "probability" => counts.iter().map(|c| c / n).collect(),
+        "percentage" => counts.iter().map(|c| 100.0 * c / n).collect(),
+        "countdensity" => counts.iter().enumerate().map(|(k, c)| c / width(k)).collect(),
+        "pdf" => counts.iter().enumerate().map(|(k, c)| c / (n * width(k))).collect(),
+        "cumcount" => cum(1.0),
+        "cdf" => cum(n),
+        other => return Err(LangError::new(format!("unknown 'Normalization' '{other}'"), 0)),
+    })
+}
+
+/// A number as a tick label (`3`, `2.5`).
+fn tick_label_num(v: f64) -> String {
+    matplot::tick_label(v)
+}
+
+/// One solid bar for `bar3`/`histogram2`: four sides and a top as surface
+/// patches in `color`.
+fn push_box(fig: &mut matplot::Figure, x: (f64, f64), y: (f64, f64), z: (f64, f64), color: matplot::Rgb, face: &matplot::FaceStyle) {
+    let ring = [(x.0, y.0), (x.1, y.0), (x.1, y.1), (x.0, y.1), (x.0, y.0)];
+    let (mut gx, mut gy, mut gz) = (Vec::with_capacity(10), Vec::with_capacity(10), Vec::with_capacity(10));
+    for &(px, py) in &ring {
+        for zz in [z.0, z.1] {
+            gx.push(px);
+            gy.push(py);
+            gz.push(zz);
+        }
+    }
+    let mut spec = matplot::LineSpec::new();
+    spec.color = Some(color);
+    fig.push_grid(matplot::SeriesKind::Surf, gx, gy, gz, 2, 5, Vec::new(), spec.clone());
+    let top_x = vec![x.0, x.0, x.1, x.1];
+    let top_y = vec![y.0, y.1, y.0, y.1];
+    fig.push_grid(matplot::SeriesKind::Surf, top_x, top_y, vec![z.1; 4], 2, 2, Vec::new(), spec);
+    let n = fig.series.len();
+    for srf in fig.series.iter_mut().skip(n - 2) {
+        srf.colors = vec![color];
+        srf.face = face.clone();
+    }
+}
+
+/// Bivariate bin counts for `histogram2`/`histcounts2`: counts (x bins by
+/// y bins) and the x and y edges. Takes a bin count (scalar or [nx ny]),
+/// edge vectors, or 'NumBins', 'XBinEdges', 'YBinEdges', 'BinWidth' pairs;
+/// otherwise each axis bins automatically.
+fn hist2_counts(v: &[Value], who: &str) -> Result<(Matrix, Vec<f64>, Vec<f64>), LangError> {
+    if v.len() < 2 {
+        return Err(LangError::new(format!("{who} needs x and y"), 0));
+    }
+    let (x, y) = (v[0].to_matrix()?, v[1].to_matrix()?);
+    if x.numel() != y.numel() {
+        return Err(LangError::new(format!("{who}: x and y must have the same number of elements"), 0));
+    }
+    let mut xo = HistOptions { method: "auto".into(), norm: "count".into(), ..HistOptions::default() };
+    let mut yo = HistOptions { method: "auto".into(), norm: "count".into(), ..HistOptions::default() };
+    let mut rest: Vec<Value> = v[2..].to_vec();
+    let numeric = |a: &Value| matches!(a, Value::Mat(_) | Value::Num(_));
+    if rest.len() >= 2 && numeric(&rest[0]) && numeric(&rest[1]) {
+        xo.edges = Some(rest[0].to_matrix()?.data().to_vec());
+        yo.edges = Some(rest[1].to_matrix()?.data().to_vec());
+        rest.drain(..2);
+    } else if rest.first().is_some_and(numeric) {
+        let nb = rest.remove(0).to_matrix()?;
+        let (a, b) = (nb.get_linear(0).unwrap_or(10.0), nb.get_linear(1).or(nb.get_linear(0)).unwrap_or(10.0));
+        xo.nbins = Some(a.max(1.0) as usize);
+        yo.nbins = Some(b.max(1.0) as usize);
+    }
+    for pair in rest.chunks(2) {
+        let (Some(Value::Str(k)), Some(val)) = (pair.first(), pair.get(1)) else {
+            return Err(LangError::new(format!("{who}: options come in name/value pairs"), 0));
+        };
+        let m = val.to_matrix()?;
+        let two = |m: &Matrix| (m.get_linear(0).unwrap_or(1.0), m.get_linear(1).or(m.get_linear(0)).unwrap_or(1.0));
+        match k.to_ascii_lowercase().as_str() {
+            "numbins" => {
+                let (a, b) = two(&m);
+                xo.nbins = Some(a.max(1.0) as usize);
+                yo.nbins = Some(b.max(1.0) as usize);
+            }
+            "binwidth" => {
+                let (a, b) = two(&m);
+                xo.width = Some(a);
+                yo.width = Some(b);
+            }
+            "xbinedges" => xo.edges = Some(m.data().to_vec()),
+            "ybinedges" => yo.edges = Some(m.data().to_vec()),
+            other => return Err(LangError::new(format!("{who}: unknown option '{other}'"), 0)),
+        }
+    }
+    for n in [xo.nbins, yo.nbins].into_iter().flatten() {
+        check_elems(n)?;
+    }
+    let (_, xe, xb) = hist_bins(x.data(), &xo)?;
+    let (_, ye, yb) = hist_bins(y.data(), &yo)?;
+    let (nx, ny) = (xe.len() - 1, ye.len() - 1);
+    check_elems(nx.saturating_mul(ny))?;
+    let mut n = Matrix::zeros(nx, ny);
+    for (bx, by) in xb.iter().zip(&yb) {
+        if *bx >= 1.0 && *by >= 1.0 {
+            let (i, j) = (*bx as usize - 1, *by as usize - 1);
+            let cur = n.get(i, j).unwrap_or(0.0);
+            let _ = n.set(i, j, cur + 1.0);
+        }
+    }
+    Ok((n, xe, ye))
+}
+
+/// Triangle rows (1-based indices into `n` points) as 0-based triples.
+fn tri_rows(t: &Matrix, n: usize, who: &str) -> Result<Vec<[usize; 3]>, LangError> {
+    if t.cols() != 3 {
+        return Err(LangError::new(format!("{who}: T must have three columns"), 0));
+    }
+    (0..t.rows())
+        .map(|r| {
+            let mut tri = [0usize; 3];
+            for (c, slot) in tri.iter_mut().enumerate() {
+                let k = t.get(r, c).unwrap_or(f64::NAN);
+                if !(k >= 1.0 && k <= n as f64 && k.fract() == 0.0) {
+                    return Err(LangError::new(format!("{who}: T holds {k}, which is not a point index"), 0));
+                }
+                *slot = k as usize - 1;
+            }
+            Ok(tri)
+        })
+        .collect()
+}
+
+/// 2-D Delaunay triangulation (Bowyer-Watson): 0-based vertex triples,
+/// counter-clockwise. Repeated and non-finite points are skipped.
+fn delaunay2(px: &[f64], py: &[f64]) -> Vec<[usize; 3]> {
+    let n = px.len().min(py.len());
+    let span = |v: &[f64]| v.iter().filter(|a| a.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &x| (a.min(x), b.max(x)));
+    let ((x0, x1), (y0, y1)) = (span(&px[..n]), span(&py[..n]));
+    if n < 3 || !x0.is_finite() || !y0.is_finite() {
+        return Vec::new();
+    }
+    // A unit box keeps the in-circle test well conditioned; a large
+    // triangle around it seeds the triangulation.
+    let sc = (x1 - x0).max(y1 - y0).max(f64::MIN_POSITIVE);
+    let mut pts: Vec<(f64, f64)> = (0..n).map(|i| ((px[i] - x0) / sc, (py[i] - y0) / sc)).collect();
+    pts.extend([(-10.0, -10.0), (30.0, -10.0), (-10.0, 30.0)]);
+    let orient = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+    let in_circle = |a: (f64, f64), b: (f64, f64), c: (f64, f64), p: (f64, f64)| {
+        let (ax, ay, bx, by, cx, cy) = (a.0 - p.0, a.1 - p.1, b.0 - p.0, b.1 - p.1, c.0 - p.0, c.1 - p.1);
+        let det = (ax * ax + ay * ay) * (bx * cy - cx * by) - (bx * bx + by * by) * (ax * cy - cx * ay) + (cx * cx + cy * cy) * (ax * by - bx * ay);
+        if orient(a, b, c) > 0.0 {
+            det > 1e-12
+        } else {
+            det < -1e-12
+        }
+    };
+    let mut tris: Vec<[usize; 3]> = vec![[n, n + 1, n + 2]];
+    let mut seen = std::collections::HashSet::new();
+    for i in 0..n {
+        if !(pts[i].0.is_finite() && pts[i].1.is_finite()) || !seen.insert((pts[i].0.to_bits(), pts[i].1.to_bits())) {
+            continue;
+        }
+        let p = pts[i];
+        let bad: Vec<usize> = (0..tris.len()).filter(|&k| in_circle(pts[tris[k][0]], pts[tris[k][1]], pts[tris[k][2]], p)).collect();
+        // The hole's boundary: edges of exactly one removed triangle.
+        let mut edges: Vec<(usize, usize)> = Vec::new();
+        for &k in &bad {
+            let t = tris[k];
+            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                match edges.iter().position(|&(c, d)| (c == b && d == a) || (c == a && d == b)) {
+                    Some(at) => {
+                        edges.swap_remove(at);
+                    }
+                    None => edges.push((a, b)),
+                }
+            }
+        }
+        for &k in bad.iter().rev() {
+            tris.swap_remove(k);
+        }
+        for (a, b) in edges {
+            tris.push(if orient(pts[a], pts[b], p) >= 0.0 { [a, b, i] } else { [b, a, i] });
+        }
+    }
+    tris.retain(|t| t.iter().all(|&v| v < n) && orient(pts[t[0]], pts[t[1]], pts[t[2]]).abs() > 1e-14);
+    tris
+}
+
+/// The isosurface `V = iso` of a volume on the grid `xv` (columns) by `yv`
+/// (rows) by `zv` (pages): marching tetrahedra, six per grid cell, with
+/// shared vertices welded. Returns vertices and 0-based triangles.
+fn isosurface_mesh(vol: &[f64], xv: &[f64], yv: &[f64], zv: &[f64], iso: f64) -> (Vec<[f64; 3]>, Vec<[usize; 3]>) {
+    let (ny, nx, nz) = (yv.len(), xv.len(), zv.len());
+    let pos = |g: usize| [xv[(g / ny) % nx], yv[g % ny], zv[g / (ny * nx)]];
+    let mut verts: Vec<[f64; 3]> = Vec::new();
+    let mut faces: Vec<[usize; 3]> = Vec::new();
+    let mut welded: std::collections::HashMap<(usize, usize), usize> = std::collections::HashMap::new();
+    // The point where V crosses iso between grid points a (inside) and b.
+    let mut edge = |a: usize, b: usize, fa: f64, fb: f64, verts: &mut Vec<[f64; 3]>| -> usize {
+        let key = if fb == 0.0 { (b, b) } else { (a.min(b), a.max(b)) };
+        *welded.entry(key).or_insert_with(|| {
+            let t = if fa == fb { 0.5 } else { fa / (fa - fb) };
+            let (pa, pb) = (pos(a), pos(b));
+            verts.push([0, 1, 2].map(|k| pa[k] + t * (pb[k] - pa[k])));
+            verts.len() - 1
+        })
+    };
+    const PERMS: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+    for p in 0..nz.saturating_sub(1) {
+        for c in 0..nx.saturating_sub(1) {
+            for r in 0..ny.saturating_sub(1) {
+                for perm in PERMS {
+                    // The tetrahedron walking from the cell's low corner to
+                    // its high corner one axis (x, y, z) at a time.
+                    let mut off = [0usize; 3];
+                    let mut tet = [r + ny * (c + nx * p); 4];
+                    for k in 0..3 {
+                        off[perm[k]] = 1;
+                        tet[k + 1] = (r + off[1]) + ny * ((c + off[0]) + nx * (p + off[2]));
+                    }
+                    let f = tet.map(|g| vol[g] - iso);
+                    if f.iter().any(|v| !v.is_finite()) {
+                        continue;
+                    }
+                    let ins: Vec<usize> = (0..4).filter(|&k| f[k] > 0.0).collect();
+                    let outs: Vec<usize> = (0..4).filter(|&k| f[k] <= 0.0).collect();
+                    let mut e = |a: usize, b: usize| edge(tet[a], tet[b], f[a], f[b], &mut verts);
+                    match (ins.len(), outs.len()) {
+                        (1, 3) => faces.push([e(ins[0], outs[0]), e(ins[0], outs[1]), e(ins[0], outs[2])]),
+                        (3, 1) => {
+                            let tri = [e(ins[0], outs[0]), e(ins[1], outs[0]), e(ins[2], outs[0])];
+                            faces.push(tri);
+                        }
+                        (2, 2) => {
+                            let q = [e(ins[0], outs[0]), e(ins[0], outs[1]), e(ins[1], outs[1]), e(ins[1], outs[0])];
+                            faces.push([q[0], q[1], q[2]]);
+                            faces.push([q[0], q[2], q[3]]);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    faces.retain(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2]);
+    (verts, faces)
+}
+
+/// Polygons to triangles (fans), with a mask of the edges on each polygon's
+/// outline (bits 0, 1, 2: edges 0-1, 1-2, 2-0) so diagonals stay hidden.
+fn fan_triangles(polys: &[Vec<usize>]) -> (Vec<[usize; 3]>, Vec<u8>) {
+    let (mut tris, mut mask) = (Vec::new(), Vec::new());
+    for poly in polys {
+        let k = poly.len();
+        for i in 1..k.saturating_sub(1) {
+            tris.push([poly[0], poly[i], poly[i + 1]]);
+            mask.push(if i == 1 { 1 } else { 0 } | 2 | if i + 2 == k { 4 } else { 0 });
+        }
+    }
+    (tris, mask)
+}
+
+/// The two components for `compass`/`feather`: `(u, v)`, or the real and
+/// imaginary parts of one complex array.
+fn complex_pair(v: &[Value], who: &str) -> Result<(Matrix, Matrix), LangError> {
+    match v {
+        [Value::Cplx(z)] => Ok((z.re(), z.im())),
+        [one] => {
+            let u = one.to_matrix()?;
+            Ok((u.clone(), Matrix::zeros(u.rows(), u.cols())))
+        }
+        [a, b, ..] => {
+            let (u, w) = (a.to_matrix()?, b.to_matrix()?);
+            if u.numel() != w.numel() {
+                return Err(LangError::new(format!("{who}: U and V must have the same number of elements"), 0));
+            }
+            Ok((u, w))
+        }
+        [] => Err(LangError::new(format!("{who} needs U and V or a complex array"), 0)),
+    }
+}
+
+/// `pcolor` grid coordinates: a vector of `n` values, or a meshgrid-style
+/// matrix whose rows (for X) or columns (for Y) repeat; `None` for anything
+/// else (a curved grid).
+fn pcolor_axis(m: &Matrix, n: usize, along_rows: bool) -> Option<Vec<f64>> {
+    if m.numel() == n && (m.rows() == 1 || m.cols() == 1) {
+        return Some(m.data().to_vec());
+    }
+    let line: Vec<f64> = if along_rows {
+        (0..m.cols()).map(|c| m.get(0, c).unwrap_or(0.0)).collect()
+    } else {
+        (0..m.rows()).map(|r| m.get(r, 0).unwrap_or(0.0)).collect()
+    };
+    let rectangular = (0..m.rows()).all(|r| (0..m.cols()).all(|c| m.get(r, c) == line.get(if along_rows { c } else { r }).copied()));
+    (line.len() == n && rectangular).then_some(line)
 }
 
 /// Every name `builtin()` recognises — used by `exist` and by the engine's
 /// function catalogue. Keep in sync with the `match` above.
+/// Take `'FaceColor'`, `'EdgeColor'`, `'FaceAlpha'` and `'LineWidth'`
+/// pairs out of `v` for a filled chart (`bar`, `histogram`): the face
+/// style and an explicit face colour ('flat', the default, keeps the
+/// series colour).
+fn take_face_props(v: &mut Vec<Value>, who: &str) -> Result<(matplot::FaceStyle, Option<matplot::Rgb>), LangError> {
+    let mut face = matplot::FaceStyle::default();
+    let mut face_color = None;
+    let mut i = 0;
+    while i < v.len() {
+        let key = match v.get(i) {
+            Some(Value::Str(s)) if matches!(s.to_ascii_lowercase().as_str(), "facecolor" | "edgecolor" | "facealpha" | "linewidth") => {
+                s.to_ascii_lowercase()
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let val = v.get(i + 1).cloned().ok_or_else(|| LangError::new(format!("{who}: '{key}' needs a value"), 0))?;
+        let flat = matches!(&val, Value::Str(w) if w.trim().eq_ignore_ascii_case("flat"));
+        match key.as_str() {
+            "facecolor" if flat => {}
+            "facecolor" => match color_value(&val, who)? {
+                Some(c) => face_color = Some(c),
+                None => face.no_face = true,
+            },
+            "edgecolor" => match color_value(&val, who)? {
+                Some(c) => face.edge = Some(c),
+                None => face.no_edge = true,
+            },
+            "facealpha" => face.alpha = Some(val.scalar()?.clamp(0.0, 1.0)),
+            _ => {}
+        }
+        v.drain(i..(i + 2).min(v.len()));
+    }
+    Ok((face, face_color))
+}
+
+/// `surf`/`mesh` name/value pairs: the face style, a fixed face colour,
+/// and whether 'FaceColor', 'interp' asked for interpolated shading.
+fn surface_props(props: &[Value], who: &str) -> Result<(matplot::FaceStyle, Option<matplot::Rgb>, bool), LangError> {
+    let mut face = matplot::FaceStyle::default();
+    let (mut face_color, mut interp) = (None, false);
+    for pair in props.chunks(2) {
+        let (Some(Value::Str(key)), Some(val)) = (pair.first(), pair.get(1)) else {
+            return Err(LangError::new(format!("{who}: options come in name/value pairs"), 0));
+        };
+        let word = match val {
+            Value::Str(w) => w.trim().to_ascii_lowercase(),
+            _ => String::new(),
+        };
+        match key.trim().to_ascii_lowercase().as_str() {
+            "facecolor" => match word.as_str() {
+                "flat" => {}
+                "interp" => interp = true,
+                "none" => face.no_face = true,
+                _ => face_color = color_value(val, who)?,
+            },
+            "edgecolor" => match word.as_str() {
+                "flat" | "interp" => {}
+                "none" => face.no_edge = true,
+                _ => face.edge = color_value(val, who)?,
+            },
+            "linestyle" if word == "none" => face.no_edge = true,
+            "facealpha" => face.alpha = Some(val.scalar()?.clamp(0.0, 1.0)),
+            "linestyle" | "linewidth" | "edgealpha" | "facelighting" | "edgelighting" | "meshstyle" | "displayname" | "tag" | "ambientstrength"
+            | "diffusestrength" | "specularstrength" => {}
+            other => return Err(LangError::new(format!("{who}: unknown property '{other}'"), 0)),
+        }
+    }
+    Ok((face, face_color, interp))
+}
+
+/// `bar`/`barh` options beyond the data: stacking, `BarWidth` and the
+/// face/edge properties.
+struct BarOptions {
+    stacked: bool,
+    width: Option<f64>,
+    face: matplot::FaceStyle,
+    face_color: Option<matplot::Rgb>,
+}
+
+/// Builtins that return a value (a graphics handle) only when the caller
+/// asks for one: as a bare statement they print nothing and leave `ans`.
+const QUIET_AS_STATEMENT: &[&str] = &[
+    "figure",
+    "subplot",
+    "axes",
+    "tiledlayout",
+    "nexttile",
+    "quiver",
+    "quiver3",
+    "dendrogram",
+    "imshow",
+    "venn",
+    "volcano",
+    "clustergram",
+    "gplot",
+    "annotation",
+    "waitbar",
+    "pcolor",
+    "line",
+    "fplot",
+    "polarplot",
+    "compass",
+    "feather",
+    "bubblechart",
+    "gscatter",
+    "camlight",
+    "bar3",
+    "histogram2",
+    "ribbon",
+    "slice",
+    "swarmchart",
+    "plotmatrix",
+    "scatterhist",
+    "pareto",
+    "trisurf",
+    "trimesh",
+    "fill3",
+    "waterfall",
+];
+
 pub const BUILTIN_NAMES: &[&str] = &[
     "zeros",
     "ones",
@@ -17390,6 +20138,14 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "isnumeric",
     "ischar",
     "islogical",
+    "isinteger",
+    "isfloat",
+    "intmax",
+    "intmin",
+    "flintmax",
+    "cast",
+    "idivide",
+    "im2uint8",
     "isreal",
     "complex",
     "real",
@@ -17626,6 +20382,10 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "degree",
     "conncomp",
     "neighbors",
+    "indegree",
+    "outdegree",
+    "successors",
+    "predecessors",
     "shortestpath",
     "distances",
     "bfsearch",
@@ -17836,6 +20596,17 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "hsv",
     "parula",
     "cool",
+    "jet",
+    "hot",
+    "gray",
+    "bone",
+    "copper",
+    "pink",
+    "spring",
+    "summer",
+    "autumn",
+    "winter",
+    "white",
     "gcf",
     "clf",
     "close",
@@ -17868,6 +20639,9 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "text",
     "rectangle",
     "patch",
+    "fill",
+    "scatter3",
+    "shading",
     "daspect",
     "pie",
     "contour",
@@ -17885,6 +20659,33 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "meshgrid",
     "errorbar",
     "histogram",
+    "histcounts2",
+    "delaunay",
+    "trisurf",
+    "trimesh",
+    "isosurface",
+    "fill3",
+    "waterfall",
+    "yyaxis",
+    "pareto",
+    "swarmchart",
+    "plotmatrix",
+    "scatterhist",
+    "bar3",
+    "histogram2",
+    "ribbon",
+    "slice",
+    "polarplot",
+    "compass",
+    "feather",
+    "bubblechart",
+    "gscatter",
+    "alpha",
+    "camlight",
+    "material",
+    "pcolor",
+    "line",
+    "fplot",
     "semilogx",
     "semilogy",
     "loglog",
@@ -19058,6 +21859,7 @@ pub fn describe(v: &Value) -> String {
         }
         Value::Sparse(s) => format!("{}x{} sparse double", s.rows(), s.cols()),
         Value::Func(_) => "1x1 function_handle".into(),
+        Value::Typed(t) => format!("{} {}", dims_text(t.m.dims()), t.class.name()),
     }
 }
 
@@ -19071,6 +21873,7 @@ impl Scalar for Value {
         match self {
             Value::Num(v) => Ok(*v),
             Value::Mat(m) => m.as_scalar().ok_or_else(|| LangError::new("expected a scalar", 0)),
+            Value::Typed(t) => t.m.as_scalar().ok_or_else(|| LangError::new("expected a scalar", 0)),
             // A complex scalar reads as its real part when the imaginary
             // part is zero (`dim` args etc.); genuinely complex errors.
             Value::Cplx(m) => {
@@ -19260,7 +22063,105 @@ fn fmt_cell_item(v: &Value, long: bool) -> String {
         }
         Value::Sparse(s) => format!("{}x{} sparse double", s.rows(), s.cols()),
         Value::Func(h) => func_text(h),
+        Value::Typed(t) => typed::typed_item(t),
     }
+}
+
+/// A number as a table shows it: integers whole, others with up to five
+/// significant digits.
+fn table_num(v: f64) -> String {
+    if v.is_nan() {
+        return "NaN".into();
+    }
+    if v.is_infinite() {
+        return if v > 0.0 { "Inf".into() } else { "-Inf".into() };
+    }
+    if v == v.trunc() && v.abs() < 1e15 {
+        return format!("{}", v as i64);
+    }
+    let mag = v.abs().log10().floor();
+    if !(-4.0..5.0).contains(&mag) {
+        return format!("{v:.4e}");
+    }
+    let decimals = (4.0 - mag).max(0.0) as usize;
+    let t = format!("{v:.decimals$}");
+    if t.contains('.') {
+        t.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        t
+    }
+}
+
+/// MATLAB's table display: the size, then the variable names centred over
+/// underlines, then one line per row (text in a cell as `{'abc'}`).
+fn fmt_table(f: &mut fmt::Formatter<'_>, o: &MObject) -> fmt::Result {
+    let names = table_var_names(o);
+    let props = o.props_map();
+    let cols: Vec<(String, Vec<String>, bool)> = names
+        .iter()
+        .map(|name| {
+            let val = props.field_at(0, name).cloned().unwrap_or(Value::Mat(Matrix::zeros(0, 0)));
+            let (cells, text): (Vec<String>, bool) = match &val {
+                Value::Num(x) => (vec![table_num(*x)], false),
+                Value::Mat(m) => (
+                    (0..m.rows())
+                        .map(|r| (0..m.cols()).map(|c| table_num(m.get(r, c).unwrap_or(f64::NAN))).collect::<Vec<_>>().join("    "))
+                        .collect(),
+                    false,
+                ),
+                Value::Cell(c) => (
+                    c.items
+                        .iter()
+                        .map(|it| match it {
+                            Value::Str(t) => format!("{{'{t}'}}"),
+                            Value::Num(x) => format!("{{[{}]}}", table_num(*x)),
+                            other => format!("{{{}}}", fmt_cell_item(other, false)),
+                        })
+                        .collect(),
+                    true,
+                ),
+                Value::Str(t) => (vec![t.clone()], true),
+                other => (vec![fmt_cell_item(other, false).to_string()], true),
+            };
+            (name.clone(), cells, text)
+        })
+        .collect();
+    let height = cols.first().map(|c| c.1.len()).unwrap_or(0);
+    writeln!(f, "  {}x{} table", height, cols.len())?;
+    if cols.is_empty() {
+        return Ok(());
+    }
+    writeln!(f)?;
+    let widths: Vec<usize> =
+        cols.iter().map(|(n, cells, _)| cells.iter().map(|c| c.chars().count()).chain([n.chars().count()]).max().unwrap_or(0)).collect();
+    let centre = |t: &str, w: usize| {
+        let pad = w.saturating_sub(t.chars().count());
+        format!("{}{}{}", " ".repeat(pad / 2), t, " ".repeat(pad - pad / 2))
+    };
+    let line = |parts: Vec<String>| format!("    {}", parts.join("    ")).trim_end().to_string();
+    writeln!(f, "{}", line(cols.iter().zip(&widths).map(|((n, _, _), &w)| centre(n, w)).collect()))?;
+    writeln!(f, "{}", line(cols.iter().zip(&widths).map(|((n, _, _), &w)| centre(&"_".repeat(n.chars().count()), w)).collect()))?;
+    writeln!(f)?;
+    const MAX_ROWS: usize = 200;
+    for r in 0..height.min(MAX_ROWS) {
+        let parts = cols
+            .iter()
+            .zip(&widths)
+            .map(|((_, cells, text), &w)| {
+                let c = cells.get(r).map(String::as_str).unwrap_or("");
+                if *text {
+                    format!("{c:<w$}")
+                } else {
+                    format!("{c:>w$}")
+                }
+            })
+            .collect();
+        writeln!(f, "{}", line(parts))?;
+    }
+    if height > MAX_ROWS {
+        writeln!(f, "    ... {} more rows", height - MAX_ROWS)?;
+    }
+    Ok(())
 }
 
 pub fn fmt_value(v: &Value, long: bool) -> impl fmt::Display + '_ {
@@ -19287,6 +22188,7 @@ pub fn fmt_value(v: &Value, long: bool) -> impl fmt::Display + '_ {
                     Ok(())
                 }
                 Value::Str(s) => write!(f, "{s}"),
+                Value::Typed(t) => typed::fmt_typed(f, t),
                 Value::Func(h) => write!(f, "   {}", func_text(h)),
                 Value::Sparse(s) => {
                     // MATLAB's disp form for sparse: a (row, col) value list.
@@ -19298,6 +22200,7 @@ pub fn fmt_value(v: &Value, long: bool) -> impl fmt::Display + '_ {
                     }
                     Ok(())
                 }
+                Value::Object(o) if o.class_name == "table" => fmt_table(f, o),
                 Value::Object(o) => {
                     // `Foo` object with properties: — class tag + field list.
                     let props = o.props_map();
@@ -19417,6 +22320,7 @@ fn split_format_args(v: &[Value]) -> Result<(String, Vec<FmtArg>), LangError> {
         match a {
             Value::Num(n) => args.push(FmtArg::Num(*n)),
             Value::Mat(m) => args.extend(m.data().iter().map(|&x| FmtArg::Num(x))),
+            Value::Typed(t) => args.extend(t.m.data().iter().map(|&x| FmtArg::Num(x))),
             // `%f` on complex prints the real part (M-code behaviour).
             Value::Cplx(m) => args.extend(m.data().iter().map(|z| FmtArg::Num(z.re))),
             Value::Str(s) => args.push(FmtArg::Txt(s.clone())),
@@ -19569,6 +22473,1070 @@ mod tests {
     }
 
     #[test]
+    fn unary_minus_binds_looser_than_power() {
+        let mut s = Session::new();
+        s.run("a = 2; b = 1; v1 = -a^2; v2 = -a.^2 - b.^2; v3 = 2^3^2; v4 = 2^-2; v5 = -2^-2; v6 = 2*-3^2; v7 = exp(-a.^2);").unwrap();
+        for (name, want) in [("v1", -4.0), ("v2", -5.0), ("v3", 64.0), ("v4", 0.25), ("v5", -0.25), ("v6", -18.0), ("v7", (-4.0f64).exp())] {
+            match s.get(name) {
+                Some(Value::Num(v)) => assert!((v - want).abs() < 1e-12, "{name} = {v}, want {want}"),
+                other => panic!("{name}: unexpected {other:?}"),
+            }
+        }
+        // Inside a matrix literal the sign still applies after the power.
+        s.run("m = [1 -2^2 3];").unwrap();
+        match s.get("m") {
+            Some(Value::Mat(m)) => assert_eq!(m.get(0, 1), Some(-4.0)),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    fn mat_of(s: &Session, name: &str) -> Vec<f64> {
+        match s.get(name) {
+            Some(Value::Mat(m)) => m.data().to_vec(),
+            Some(Value::Typed(t)) => t.m.data().to_vec(),
+            Some(Value::Num(v)) => vec![*v],
+            other => panic!("{name}: unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gradient_vectors_matrices_and_spacing() {
+        let mut s = Session::new();
+        s.run("g1 = gradient([1 4 9 16 25]); g2 = gradient([1;4;9;16;25]); g3 = gradient([1 4 9], 0.5); g4 = gradient([0 1 4], [0 1 3]);").unwrap();
+        assert_eq!(mat_of(&s, "g1"), vec![3.0, 4.0, 6.0, 8.0, 9.0]);
+        // A column vector is differentiated along its length (was all zeros).
+        assert_eq!(mat_of(&s, "g2"), vec![3.0, 4.0, 6.0, 8.0, 9.0]);
+        assert_eq!(mat_of(&s, "g3"), vec![6.0, 8.0, 10.0]);
+        let g4 = mat_of(&s, "g4");
+        assert!((g4[1] - 4.0 / 3.0).abs() < 1e-12 && g4[0] == 1.0 && g4[2] == 1.5);
+        // Two outputs: FX along rows, FY down columns, per-direction spacing.
+        s.run("F = [1 2 3; 4 6 8; 9 12 15]; [FX, FY] = gradient(F); [GX, GY] = gradient(F, 2, 0.5);").unwrap();
+        // Column-major data.
+        assert_eq!(mat_of(&s, "FX"), vec![1.0, 2.0, 3.0, 1.0, 2.0, 3.0, 1.0, 2.0, 3.0]);
+        assert_eq!(mat_of(&s, "FY"), vec![3.0, 4.0, 5.0, 4.0, 5.0, 6.0, 5.0, 6.0, 7.0]);
+        assert_eq!(mat_of(&s, "GX"), vec![0.5, 1.0, 1.5, 0.5, 1.0, 1.5, 0.5, 1.0, 1.5]);
+        assert_eq!(mat_of(&s, "GY"), vec![6.0, 8.0, 10.0, 8.0, 10.0, 12.0, 10.0, 12.0, 14.0]);
+        assert!(s.run("gradient([1 2 3], [0 1])").is_err());
+    }
+
+    #[test]
+    fn bar_groups_stacks_and_widths() {
+        use matplot::SeriesKind;
+        let mut s = Session::new();
+        // Matrix columns of one call are grouped side by side.
+        s.run("bar([1 2 3; 4 5 6]);").unwrap();
+        let groups: Vec<_> = s.figures()[0].series.iter().map(|x| x.bar.group).collect();
+        assert_eq!(groups, vec![Some((0, 3)), Some((1, 3)), Some((2, 3))]);
+        // A scalar after the data is the bar width, not y data.
+        s.run("bar([3 5 2 7], 0.4);").unwrap();
+        let f = &s.figures()[0];
+        assert_eq!(f.series.len(), 1);
+        assert_eq!(f.series[0].bar.width, Some(0.4));
+        assert_eq!(f.series[0].y, vec![3.0, 5.0, 2.0, 7.0]);
+        // Stacked: positives and negatives accumulate separately.
+        s.run("bar([1 2 3; -1 2 -2], 'stacked');").unwrap();
+        let f = &s.figures()[0];
+        assert_eq!(f.series[0].y, vec![1.0, -1.0]);
+        assert_eq!(f.series[2].y, vec![6.0, -3.0]);
+        assert_eq!(f.series[2].bar.base, vec![3.0, -1.0]);
+        assert!(f.series.iter().all(|x| x.bar.group.is_none()));
+        // barh of a row vector is one series at y = 1..n.
+        s.run("barh([3 5 2 7]);").unwrap();
+        let f = &s.figures()[0];
+        assert_eq!(f.series.len(), 1);
+        assert_eq!(f.series[0].kind, SeriesKind::BarH);
+        assert_eq!(f.series[0].y, vec![1.0, 2.0, 3.0, 4.0]);
+        // Bars under hold overlay instead of grouping.
+        s.run("bar([1 2 3]); hold on; bar([3 2 1]); hold off;").unwrap();
+        assert!(s.figures()[0].series.iter().all(|x| x.bar.group.is_none()));
+        // The limits leave room for the end bars: [0.5, 4.5] padded.
+        s.run("bar([3 5 2 7]);").unwrap();
+        let (x0, x1, _, _) = matplot::view_limits(&s.figures()[0]);
+        assert!(x0 < 0.6 && x1 > 4.4, "{x0} {x1}");
+    }
+
+    #[test]
+    fn handle_calls_and_cd_print_nothing_as_statements() {
+        let mut s = Session::new();
+        // Graphics calls return a handle only when asked for one.
+        let out = s.run("figure\nsubplot(2,1,1)\nimshow(magic(3))\nquiver(1,1,1,1)").unwrap();
+        assert!(!out.contains("ans"), "{out}");
+        assert!(s.get("ans").is_none());
+        s.run("h = figure;").unwrap();
+        assert_eq!(mat_of(&s, "h"), vec![2.0]);
+        // `cd(folder)` is silent and `old = cd(folder)` gives the folder it
+        // left; a bare `cd` shows the current folder without `ans`.
+        let here = std::env::current_dir().unwrap().display().to_string();
+        let out = s.run("cd(pwd)\nold = cd(pwd);\ncd").unwrap();
+        assert!(!out.contains("ans") && out.contains(&here), "{out}");
+        assert_eq!(s.get("old").map(|v| matches!(v, Value::Str(d) if *d == here)), Some(true));
+    }
+
+    #[test]
+    fn bars_and_histograms_take_matlab_styles() {
+        let mut s = Session::new();
+        // histogram: touching bars, translucent face, dark-grey edges.
+        s.run("histogram([1 2 2 3 3 3]);").unwrap();
+        let h = s.figures()[0].series[0].clone();
+        assert_eq!((h.bar.width, h.face.alpha, h.face.edge), (Some(1.0), Some(0.6), Some(matplot::Rgb(38, 38, 38))));
+        // bar face and edge properties.
+        s.run("figure; bar(1:3, 'FaceColor', 'r', 'EdgeColor', 'none', 'FaceAlpha', 0.5);").unwrap();
+        let b = s.figures()[1].series[0].clone();
+        assert_eq!(b.spec.color, Some(matplot::Rgb(255, 0, 0)));
+        assert!(b.face.no_edge && b.face.alpha == Some(0.5));
+        let svg = matplot::to_svg(&s.figures()[1]);
+        assert!(svg.contains("fill=\"#ff0000\" fill-opacity=\"0.50\" stroke=\"none\""), "{svg}");
+        // hist counts each column of a matrix over shared bins, and as a
+        // statement draws the bars instead of printing the counts.
+        s.run("n = hist([1 2 2 3; 4 4 5 6]', 2);").unwrap();
+        assert_eq!(mat_of(&s, "n"), vec![4.0, 0.0, 0.0, 4.0]);
+        let out = s.run("figure; hist([1 2 2 3])").unwrap();
+        assert!(!out.contains("ans"), "{out}");
+        let f = &s.figures()[2];
+        assert_eq!(f.series.len(), 1);
+        assert_eq!(f.series[0].y, vec![1.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(f.series[0].bar.width, Some(1.0));
+    }
+
+    #[test]
+    fn image_labels_crops_edges_and_display_range() {
+        let mut s = Session::new();
+        // bwlabel numbers objects in column-scan order: the left blob first
+        // even though the right one starts on an earlier row.
+        s.run("B = zeros(6, 8); B(4:5, 2:3) = 1; B(1:2, 6:7) = 1; L = bwlabel(B); a = L(4, 2); b = L(1, 6);").unwrap();
+        assert_eq!((mat_of(&s, "a"), mat_of(&s, "b")), (vec![1.0], vec![2.0]));
+        // imcrop's rectangle is spatial: [20 20 40 30] keeps 31x41 pixels.
+        s.run("c = size(imcrop(zeros(60, 80), [20 20 40 30]));").unwrap();
+        assert_eq!(mat_of(&s, "c"), vec![31.0, 41.0]);
+        // Sobel edges are thinned to one pixel per step unless asked not to.
+        s.run("S = zeros(8); S(:, 5:8) = 1; e = edge(S, 'sobel'); f = edge(S, 'sobel', 'nothinning'); ne = sum(e(4, :)); nf = sum(f(4, :));")
+            .unwrap();
+        assert_eq!(mat_of(&s, "ne"), vec![1.0]);
+        assert_eq!(mat_of(&s, "nf"), vec![2.0]);
+        // A [0, 1] image that overshoots slightly (bicubic ringing) still
+        // displays on the [0, 1] scale, not as 8-bit data.
+        s.run("imshow(cat(3, [0 1.04; 0.5 0.2], [0 1; 0.5 0.2], [0 1; 0.5 0.2]));").unwrap();
+        let img = s.figures()[0].series.last().cloned().unwrap();
+        assert!(img.rgba.as_ref().and_then(|p| p.get(4..7)).is_some_and(|px| px.iter().all(|&v| v > 100)), "{:?}", img.rgba);
+        // cat with one array returns it; page slices are 2-D.
+        s.run("x = cat(3, [1 2]); P = ones(2, 2, 3); d = size(P(:, :, 2));").unwrap();
+        assert_eq!(mat_of(&s, "x"), vec![1.0, 2.0]);
+        assert_eq!(mat_of(&s, "d"), vec![2.0, 2.0]);
+        // Dilation reflects the structuring element and erosion does not,
+        // both about its centre, so closing never loses a pixel.
+        s.run("cl = imclose([0 1 0; 0 0 0], ones(2)); dl = imdilate([0 0 0; 0 1 0; 0 0 0], [1 1 0]); er = imerode([0 1 1 0], [1 1 0]);").unwrap();
+        assert_eq!(mat_of(&s, "cl"), vec![0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(mat_of(&s, "dl"), vec![0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(mat_of(&s, "er"), vec![0.0, 0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn graph_plots_components_and_digraph_queries() {
+        let mut s = Session::new();
+        // Components: a row of bin numbers and a row of sizes; a digraph
+        // splits into strong components unless 'Type','weak' is given.
+        s.run("[b, z] = conncomp(graph([1 3], [2 4])); D = digraph([1 2 3 3], [2 3 1 4]); [bd, zd] = conncomp(D); bw = conncomp(D, 'Type', 'weak');")
+            .unwrap();
+        assert_eq!(s.get("b").map(|v| v.dims_vec()), Some(vec![1, 4]));
+        assert_eq!(mat_of(&s, "b"), vec![1.0, 1.0, 2.0, 2.0]);
+        assert_eq!(mat_of(&s, "z"), vec![2.0, 2.0]);
+        assert_eq!((mat_of(&s, "bd"), mat_of(&s, "zd")), (vec![1.0, 1.0, 1.0, 2.0], vec![3.0, 1.0]));
+        assert_eq!(mat_of(&s, "bw"), vec![1.0; 4]);
+        // In- and out-degrees, successors and predecessors of a digraph.
+        s.run("E = digraph([1 1 2], [2 3 3]); ind = indegree(E); outd = outdegree(E); sc = successors(E, 1); pr = predecessors(E, 3);").unwrap();
+        assert_eq!(mat_of(&s, "ind"), vec![0.0, 1.0, 2.0]);
+        assert_eq!(mat_of(&s, "outd"), vec![2.0, 1.0, 0.0]);
+        assert_eq!((mat_of(&s, "sc"), mat_of(&s, "pr")), (vec![2.0, 3.0], vec![1.0, 2.0]));
+        assert!(s.run("indegree(graph([0 1; 1 0]))").is_err());
+        // gplot draws lines only; [X, Y] = gplot returns the segments.
+        s.run("[X, Y] = gplot([0 1; 1 0], [0 0; 1 0]); figure; gplot([0 1; 1 0], [0 0; 1 0]);").unwrap();
+        assert_eq!(mat_of(&s, "X").len(), 6);
+        assert_eq!(s.figures()[0].series[0].kind, matplot::SeriesKind::Line);
+        // A graph plot draws every node in one colour with translucent edges.
+        s.run("figure; plot(graph([1 2], [2 3]));").unwrap();
+        let svg = matplot::to_svg(&s.figures()[1]);
+        assert_eq!(svg.matches("r=\"3\" fill=\"#0072bd\"").count(), 3, "{svg}");
+        assert!(svg.contains("stroke-opacity=\"0.5\""));
+        // clustergram labels rows and columns with their original numbers.
+        s.run("figure; clustergram([1 2 3; 9 9 9; 2 3 4; 8 8 9]);").unwrap();
+        let f = &s.figures()[2];
+        let rows = f.yticklabels.clone().unwrap_or_default();
+        assert_eq!(rows.len(), 4);
+        assert!(rows.iter().any(|r| r == "4") && f.title.is_none(), "{rows:?}");
+    }
+
+    #[test]
+    fn peaks_takes_a_size_a_vector_or_points() {
+        let mut s = Session::new();
+        s.run("a = peaks(3); [X, Y] = meshgrid(-3:3:3); b = peaks(X, Y); c = peaks([-3 0 3]); d = peaks(0, 0); [P, Q, R] = peaks([1 2]);").unwrap();
+        let a = mat_of(&s, "a");
+        assert_eq!(a, mat_of(&s, "b"));
+        assert_eq!(a, mat_of(&s, "c"));
+        // The centre value is 3/e - 1/(3e).
+        assert!((mat_of(&s, "d")[0] - (8.0 / 3.0) / std::f64::consts::E).abs() < 1e-12);
+        assert_eq!(mat_of(&s, "P"), vec![1.0, 1.0, 2.0, 2.0]);
+        assert_eq!(mat_of(&s, "Q"), vec![1.0, 2.0, 1.0, 2.0]);
+        assert_eq!(mat_of(&s, "R").len(), 4);
+        assert!(s.run("peaks([1 2], [1 2 3])").is_err());
+    }
+
+    #[test]
+    fn pcolor_draws_curved_grids() {
+        let mut s = Session::new();
+        // A polar grid: X and Y give every grid point; each cell becomes a
+        // quadrilateral through its four corners.
+        s.run("[T, R] = meshgrid(linspace(0, pi/2, 3), [1 2]); pcolor(R.*cos(T), R.*sin(T), [1 2 3; 4 5 6]); xl = xlim;").unwrap();
+        let f = &s.figures()[0];
+        let g = &f.series[0];
+        assert!(matplot::image_is_curved(g) && matplot::image_has_edges(g));
+        assert_eq!((g.zshape, g.z.clone()), ((1, 2), vec![1.0, 2.0]));
+        // Limits fit the grid's extent; the colour axis spans all of C.
+        let xl = mat_of(&s, "xl");
+        assert!(xl[0].abs() < 1e-12 && (xl[1] - 2.0).abs() < 1e-12, "{xl:?}");
+        assert_eq!(matplot::caxis(f), (1.0, 6.0));
+        let svg = matplot::to_svg(f);
+        assert_eq!(svg.matches("Z\" fill=").count(), 2);
+        assert!(s.run("pcolor([1 2; 3 4], [1 2 3], ones(2))").is_err());
+    }
+
+    #[test]
+    fn pcolor_line_fplot_and_histogram_bins() {
+        let mut s = Session::new();
+        // pcolor: cells between grid points, coloured from C's lower-left
+        // corners, with the colour axis spanning all of C; y runs upward.
+        s.run("[X, Y] = meshgrid([1 2 4], [0 1]); pcolor(X, Y, [1 2 3; 4 5 12]); cl = caxis;").unwrap();
+        let f = &s.figures()[0];
+        assert_eq!((f.series[0].zshape, f.series[0].z.clone()), ((1, 2), vec![1.0, 2.0]));
+        assert_eq!(f.series[0].x, vec![1.0, 2.0, 4.0]);
+        assert!(!f.yrev && matplot::image_has_edges(&f.series[0]));
+        assert_eq!(mat_of(&s, "cl"), vec![1.0, 12.0]);
+        assert!(matplot::to_svg(f).contains("stroke=\"#000000\""));
+        assert!(s.run("pcolor([1 2; 3 4; 5 6], [1 2; 2 1; 1 1], magic(3))").is_err());
+        // line adds without clearing, in the first colour unless told;
+        // plot pairs the columns of two same-size matrices.
+        s.run("figure; plot(1:3, 'r'); line([1 3], [3 1]); line([0 1; 0 1], [0 0; 1 1], 'Color', 'g'); h = ishold;").unwrap();
+        let f = &s.figures()[1];
+        assert_eq!(f.series.len(), 4);
+        assert_eq!(f.series[1].spec.color, Some(matplot::Rgb(0x00, 0x72, 0xBD)));
+        assert_eq!(f.series[2].spec.color, Some(matplot::Rgb(0, 255, 0)));
+        assert_eq!(f.series[2].y, vec![0.0, 1.0]);
+        assert_eq!(mat_of(&s, "h"), vec![0.0]);
+        // fplot samples the handle over the interval and fixes the x limits;
+        // a function that is not vectorised is called point by point.
+        s.run("figure; fplot(@(x) x.^2, [0 2]); xl = xlim; figure; fplot(@(x) max(x, 0)); figure; fplot(@cos, @sin, [0 pi]);").unwrap();
+        assert_eq!(mat_of(&s, "xl"), vec![0.0, 2.0]);
+        let sq = &s.figures()[2].series[0];
+        assert!((sq.y.last().copied().unwrap_or(0.0) - 4.0).abs() < 1e-12 && sq.y.len() > 100);
+        assert_eq!(s.figures()[3].series[0].y.first().copied(), Some(0.0));
+        assert!((s.figures()[4].series[0].x.last().copied().unwrap_or(0.0) + 1.0).abs() < 1e-12);
+        // Bin rules: given edges (left edge in, last bin closed), widths,
+        // normalisation, one bin per integer for integer data.
+        s.run("[N, E, B] = histcounts([1 2 2 3 5], [0 2 4 6]); N2 = histcounts([1 2 2 3 5], 'BinWidth', 2); P = histcounts([1 2 2 3 5], 2, 'Normalization', 'probability'); [Ni, Ei] = histcounts([1 1 2 4]); C = histcounts([1 2 2 3], 'Normalization', 'cdf', 'NumBins', 3);").unwrap();
+        assert_eq!((mat_of(&s, "N"), mat_of(&s, "B")), (vec![1.0, 3.0, 1.0], vec![1.0, 2.0, 2.0, 2.0, 3.0]));
+        assert_eq!(mat_of(&s, "N2"), vec![1.0, 3.0, 1.0]);
+        assert_eq!(mat_of(&s, "P"), vec![0.6, 0.4]);
+        assert_eq!((mat_of(&s, "Ni"), mat_of(&s, "Ei")), (vec![2.0, 1.0, 0.0, 1.0], vec![0.5, 1.5, 2.5, 3.5, 4.5]));
+        assert_eq!(mat_of(&s, "C"), vec![0.25, 0.75, 1.0]);
+        // Uneven histogram bins draw one outline; options are honoured.
+        s.run("figure; histogram([1 2 3 7], [0 1 4 8], 'FaceColor', 'r', 'FaceAlpha', 0.3);").unwrap();
+        let hs = &s.figures()[5].series[0];
+        assert_eq!((hs.kind, hs.spec.color, hs.face.alpha), (matplot::SeriesKind::Patch, Some(matplot::Rgb(255, 0, 0)), Some(0.3)));
+    }
+
+    #[test]
+    fn surfaces_take_colour_data_and_face_edge_options() {
+        let mut s = Session::new();
+        // surf(X, Y, Z, C) colours by C: the colour axis follows C, not Z.
+        s.run("[X, Y] = meshgrid(1:3, 1:2); Z = [0 1 0; 1 2 1]; surf(X, Y, Z, 10 * X); cl = caxis;").unwrap();
+        assert_eq!(mat_of(&s, "cl"), vec![10.0, 30.0]);
+        assert_eq!(s.figures()[0].series[0].cdata.len(), 6);
+        // Face and edge options.
+        s.run("figure; surf(Z, 'FaceColor', 'r', 'EdgeColor', 'none', 'FaceAlpha', 0.4);").unwrap();
+        let srf = &s.figures()[1].series[0];
+        assert_eq!(srf.colors, vec![matplot::Rgb(255, 0, 0)]);
+        assert!(srf.face.no_edge && srf.face.alpha == Some(0.4));
+        let svg = matplot::to_svg(&s.figures()[1]);
+        assert!(svg.contains("fill=\"#ff0000\" fill-opacity=\"0.40\" stroke=\"none\""), "{svg}");
+        s.run("figure; surf(Z, 'FaceColor', 'interp');").unwrap();
+        assert_eq!(s.figures()[2].shading, matplot::Shading::Interp);
+        assert!(s.run("surf(Z, 'Bogus', 1)").is_err());
+        assert!(s.run("surf(Z, [1 2])").is_err());
+        // A mesh paints white faces (hiding what is behind) under
+        // colormapped edges.
+        s.run("figure; mesh(Z);").unwrap();
+        let look = matplot::SurfaceLook::of(&s.figures()[3].series[0], matplot::Shading::Faceted);
+        let (face, edge) = look.colors(matplot::Rgb(10, 20, 30), 1.0);
+        assert_eq!((face, edge), (Some(matplot::Rgb(255, 255, 255)), Some(matplot::Rgb(10, 20, 30))));
+    }
+
+    #[test]
+    fn triangulations_isosurfaces_and_3d_patches() {
+        let mut s = Session::new();
+        // delaunay: no point inside any triangle's circumcircle, triangles
+        // counter-clockwise, 2n - 2 - (hull points) of them.
+        s.run("rng(7); x = rand(40, 1); y = rand(40, 1); T = delaunay(x, y);").unwrap();
+        let (x, y, t) = (mat_of(&s, "x"), mat_of(&s, "y"), s.get("T").unwrap().to_matrix().unwrap());
+        assert_eq!(t.cols(), 3);
+        for r in 0..t.rows() {
+            let [a, b, c] = [0, 1, 2].map(|k| t.get(r, k).unwrap() as usize - 1);
+            let o = (x[b] - x[a]) * (y[c] - y[a]) - (y[b] - y[a]) * (x[c] - x[a]);
+            assert!(o > 0.0, "triangle {r} is not counter-clockwise");
+            for p in 0..x.len() {
+                let (ax, ay, bx, by, cx, cy) = (x[a] - x[p], y[a] - y[p], x[b] - x[p], y[b] - y[p], x[c] - x[p], y[c] - y[p]);
+                let det =
+                    (ax * ax + ay * ay) * (bx * cy - cx * by) - (bx * bx + by * by) * (ax * cy - cx * ay) + (cx * cx + cy * cy) * (ax * by - bx * ay);
+                assert!(det <= 1e-9, "point {p} inside the circumcircle of triangle {r}");
+            }
+        }
+        s.run("S = delaunay([0 1 0 1], [0 0 1 1]);").unwrap();
+        assert_eq!(s.get("S").unwrap().to_matrix().unwrap().rows(), 2);
+        // isosurface of a sphere: every vertex close to the radius.
+        s.run("[X, Y, Z] = meshgrid(-1:0.1:1); fv = isosurface(X, Y, Z, X.^2 + Y.^2 + Z.^2, 0.49); [f, v] = isosurface(X, Y, Z, X.^2 + Y.^2 + Z.^2, 0.49);").unwrap();
+        let v = s.get("v").unwrap().to_matrix().unwrap();
+        let f = s.get("f").unwrap().to_matrix().unwrap();
+        assert!(v.rows() > 100 && v.cols() == 3 && f.cols() == 3);
+        for r in 0..v.rows() {
+            let d = (0..3).map(|c| v.get(r, c).unwrap().powi(2)).sum::<f64>().sqrt();
+            assert!((d - 0.7).abs() < 0.02, "vertex {r} at distance {d}");
+        }
+        assert!(f.data().iter().all(|&k| k >= 1.0 && k <= v.rows() as f64));
+        assert!(matches!(s.get("fv"), Some(Value::Struct(st)) if st.field_at(0, "faces").is_some() && st.field_at(0, "vertices").is_some()));
+        // As a statement it draws one lit, edgeless triangle surface.
+        s.run("isosurface(X, Y, Z, X.^2 + Y.^2 + Z.^2, 0.49)").unwrap();
+        let fig = &s.figures()[0];
+        assert_eq!(fig.series.len(), 1);
+        assert_eq!(fig.series[0].kind, matplot::SeriesKind::TriSurf);
+        assert!(fig.series[0].face.no_edge && fig.lighting);
+        // patch adds a 3-D surface without clearing the axes.
+        s.run("figure; plot3([0 1], [0 1], [0 1]); patch(fv, 'FaceColor', 'r', 'EdgeColor', 'none');").unwrap();
+        let fig = &s.figures()[1];
+        assert_eq!(fig.series.len(), 2);
+        assert_eq!(fig.series[1].colors, vec![matplot::Rgb(255, 0, 0)]);
+        // fill3: a square becomes two triangles with only its outline edged
+        // (no diagonal), in both the export and the 3-D window.
+        s.run("figure; fill3([0 1 1 0], [0 0 1 1], [0 0 0 0], 'c');").unwrap();
+        let fig = &s.figures()[2];
+        assert_eq!((fig.series[0].tris.len(), fig.series[0].tri_edges.iter().map(|m| m.count_ones()).sum::<u32>()), (2, 4));
+        let svg = matplot::to_svg(fig);
+        assert_eq!(svg.matches("stroke=\"#000000\" stroke-width=\"0.8\"").count(), 4);
+        // Two-column vertices make a flat 2-D patch.
+        s.run("figure; patch('Faces', [1 2 3], 'Vertices', [0 0; 1 0; 0 1], 'FaceColor', 'g');").unwrap();
+        assert_eq!(s.figures()[3].series[0].kind, matplot::SeriesKind::Patch);
+        // trisurf / trimesh take T, x, y, z and colour data.
+        s.run("figure; trisurf([1 2 3; 2 4 3], [0 1 0 1], [0 0 1 1], [0 1 1 2], [5 6 7 8]);").unwrap();
+        let ts = &s.figures()[4].series[0];
+        assert_eq!((ts.tris.clone(), ts.cdata.clone()), (vec![[0, 1, 2], [1, 3, 2]], vec![5.0, 6.0, 7.0, 8.0]));
+        assert!(s.run("trimesh([1 2 9], [0 1 0], [0 0 1], [0 0 0])").is_err());
+        // waterfall: one curtain per row, two triangles per column step,
+        // edged along the top curve, the bottom and the two ends only.
+        s.run("figure; waterfall([1 2 3; 2 4 1]);").unwrap();
+        let w = &s.figures()[5].series[0];
+        assert_eq!((w.kind, w.tris.len()), (matplot::SeriesKind::TriMesh, 8));
+        assert_eq!(w.tri_edges.iter().map(|m| m.count_ones()).sum::<u32>(), 2 * (2 + 2 + 2));
+        assert_eq!((w.z.iter().cloned().fold(f64::INFINITY, f64::min), w.levels.clone()), (1.0, vec![1.0]));
+    }
+
+    #[test]
+    fn tables_display_their_rows() {
+        let mut s = Session::new();
+        let out = s.run("T = table([1;2], [3.5;4], {'red';'green'}, 'VariableNames', {'a','bvalue','colour'})").unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(lines.contains(&"  2x3 table"), "{out}");
+        assert!(lines.contains(&"    a    bvalue     colour"), "{out}");
+        assert!(lines.contains(&"    _    ______     ______"), "{out}");
+        assert!(lines.contains(&"    1       3.5    {'red'}"), "{out}");
+        assert!(lines.contains(&"    2         4    {'green'}"), "{out}");
+        // A two-column variable shows both values on its row.
+        let out = s.run("G = digraph([1 2], [2 3], [5 7]); E = G.Edges").unwrap();
+        assert!(out.lines().any(|l| l.trim_start().starts_with("1    2") && l.trim_end().ends_with('5')), "{out}");
+    }
+
+    #[test]
+    fn graph_layouts_layered_force_and_circle() {
+        let mut s = Session::new();
+        // A directed acyclic graph lays out in layers: sources on top, each
+        // node one layer below its furthest predecessor.
+        s.run("T = digraph([1 1 2 2 3 3 4 5], [2 3 4 5 6 7 8 8]); plot(T);").unwrap();
+        let g = &s.figures()[0].series[0];
+        assert_eq!(g.y, vec![0.0, -1.0, -1.0, -2.0, -2.0, -2.0, -2.0, -3.0]);
+        // Within a layer, children sit under their parents: 4 and 5 (of 2)
+        // left of 6 and 7 (of 3).
+        assert!(g.x[3].max(g.x[4]) < g.x[5].min(g.x[6]), "{:?}", g.x);
+        // An undirected grid: force-directed, no folds, even edge lengths.
+        s.run("s = []; t = []; for r = 1:4, for c = 1:4, k = (r-1)*4 + c; if c < 4, s(end+1) = k; t(end+1) = k+1; end; if r < 4, s(end+1) = k; t(end+1) = k+4; end; end; end; figure; plot(graph(s, t));").unwrap();
+        let g = &s.figures()[1].series[0];
+        let (ss, tt) = (mat_of(&s, "s"), mat_of(&s, "t"));
+        let len: Vec<f64> = ss
+            .iter()
+            .zip(&tt)
+            .map(|(&a, &b)| ((g.x[a as usize - 1] - g.x[b as usize - 1]).powi(2) + (g.y[a as usize - 1] - g.y[b as usize - 1]).powi(2)).sqrt())
+            .collect();
+        let (lo, hi) = len.iter().fold((f64::INFINITY, 0.0f64), |(a, b), &l| (a.min(l), b.max(l)));
+        assert!(hi / lo < 1.6, "edge lengths {lo}..{hi}");
+        // 'Layout','circle' puts the nodes on the unit circle.
+        s.run("figure; plot(graph([1 2], [2 3]), 'Layout', 'circle');").unwrap();
+        let g = &s.figures()[2].series[0];
+        assert!(g.x.iter().zip(&g.y).all(|(a, b)| (a * a + b * b - 1.0).abs() < 1e-12));
+        assert!(s.run("plot(graph([1 2], [2 3]), 'Layout', 'spiral')").is_err());
+    }
+
+    #[test]
+    fn graph_plots_take_labels_positions_and_colours() {
+        let mut s = Session::new();
+        // Edge labels go in G.Edges order: (1,2) (1,3) (1,4) (2,3) (3,4).
+        s.run("H = graph([1 2 3 4 1], [2 3 4 1 3]); plot(H, 'XData', [0 1 1 0], 'YData', [0 0 1 1], 'EdgeLabel', {'a','b','c','d','e'}, 'NodeColor', 'r', 'EdgeColor', [0 0 0], 'LineWidth', 2);").unwrap();
+        let f = &s.figures()[0];
+        let g = &f.series[0];
+        assert_eq!((g.x.clone(), g.y.clone()), (vec![0.0, 1.0, 1.0, 0.0], vec![0.0, 0.0, 1.0, 1.0]));
+        assert_eq!(g.colors, vec![matplot::Rgb(255, 0, 0); 4]);
+        assert_eq!(g.spec.color, Some(matplot::Rgb(0, 0, 0)));
+        let svg = matplot::to_svg(f);
+        // Label 'c' sits on the edge from node 1 (0,0) to node 4 (0,1): at
+        // the left edge, halfway up.
+        let at = |label: &str| {
+            let k = svg.find(&format!(">{label}</text>")).unwrap();
+            let open = svg[..k].rfind("<text").unwrap();
+            let x: f64 = svg[open..k].split("x=\"").nth(1).unwrap().split('"').next().unwrap().parse().unwrap();
+            let y: f64 = svg[open..k].split("y=\"").nth(1).unwrap().split('"').next().unwrap().parse().unwrap();
+            (x, y)
+        };
+        let (c, a, e) = (at("c"), at("a"), at("e"));
+        assert!(c.0 < a.0 && (a.0 - e.0).abs() < 1e-6 && a.1 > c.1 && c.1 > e.1, "{c:?} {a:?} {e:?}");
+        // Numeric edge labels and no node labels.
+        s.run("figure; D = digraph([1 2], [2 3], [5 7]); plot(D, 'EdgeLabel', D.Edges.Weight, 'NodeLabel', {});").unwrap();
+        let svg = matplot::to_svg(&s.figures()[1]);
+        assert!(svg.contains(">5</text>") && svg.contains(">7</text>"));
+        assert!(!svg.contains("font-size=\"10\" fill=\"#262626\">1</text>"), "node labels are off");
+        assert!(s.run("plot(D, 'EdgeLabel', {'x'})").is_err());
+        assert!(s.run("plot(D, 'Layout', 'spiral')").is_err());
+        assert!(s.run("plot(D, 'Wobble', 1)").is_err());
+    }
+
+    #[test]
+    fn two_y_axes_and_pareto_charts() {
+        let mut s = Session::new();
+        // Existing plots stay left; the right axis has its own limits,
+        // name and colour, and its own lines cycle line styles.
+        s.run("plot(0:10, 0:10); yyaxis right; plot(0:10, 100:-10:0); hold on; plot(0:10, 50 * ones(1, 11)); ylabel('R'); legend('a', 'b', 'c'); r = ylim; yyaxis left; l = ylim;").unwrap();
+        let f = &s.figures()[0];
+        assert_eq!(f.series.iter().map(|x| x.right).collect::<Vec<_>>(), vec![false, true, true]);
+        assert_eq!(f.series[1].spec.color, Some(matplot::CYCLE[1]));
+        assert_eq!((f.series[1].spec.dash, f.series[2].spec.dash), (matplot::DashStyle::Solid, matplot::DashStyle::Dashed));
+        assert_eq!(f.yy.as_ref().and_then(|y| y.ylabel_right.clone()), Some("R".to_string()));
+        assert_eq!(mat_of(&s, "r"), vec![-4.0, 104.0]);
+        assert_eq!(mat_of(&s, "l"), vec![-0.4, 10.4]);
+        let svg = matplot::to_svg(f);
+        // The dashed line and its legend sample.
+        assert_eq!(svg.matches("stroke-dasharray=\"8,4\"").count(), 2);
+        assert!(
+            svg.contains(&format!("fill=\"{}\" text-anchor=\"start\">100<", {
+                let c = matplot::CYCLE[1];
+                format!("#{:02x}{:02x}{:02x}", c.0, c.1, c.2)
+            })),
+            "{svg}"
+        );
+        // hold off on one side replaces only that side's plots.
+        s.run("hold off; yyaxis right; plot(1:3, [7 8 9]); ylim([0 20]); yl = ylim;").unwrap();
+        let f = &s.figures()[0];
+        assert_eq!(f.series.len(), 2);
+        assert_eq!(mat_of(&s, "yl"), vec![0.0, 20.0]);
+        assert_eq!(f.ylim, None);
+        assert!(s.run("yyaxis middle").is_err());
+        // pareto: sorted bars on [0 total], cumulative percent on [0 100],
+        // bars making up 95% of the total.
+        s.run("figure; pareto([1 5 3 40 1], {'a','b','c','d','e'}); xl = xticklabels;").unwrap();
+        let f = &s.figures()[1];
+        assert_eq!(f.series[0].y, vec![40.0, 5.0, 3.0]);
+        assert_eq!(f.series[1].y.len(), 3);
+        assert!((f.series[1].y[2] - 4800.0 / 50.0).abs() < 1e-9);
+        assert_eq!(f.ylim, Some((0.0, 50.0)));
+        assert_eq!(f.yy.as_ref().and_then(|y| y.ylim_right), Some((0.0, 100.0)));
+        assert_eq!(f.xticklabels, Some(vec!["d".to_string(), "b".to_string(), "c".to_string()]));
+        // xticks/xticklabels report what is shown, without changing it.
+        assert!(matches!(s.get("xl"), Some(Value::Cell(c)) if c.items.len() == 3 && c.rows == 3));
+        s.run("figure; plot(0:10, 0:10); t = xticks; yl = yticklabels;").unwrap();
+        assert_eq!(mat_of(&s, "t"), vec![0.0, 2.0, 4.0, 6.0, 8.0, 10.0]);
+        assert!(matches!(s.get("yl"), Some(Value::Cell(c)) if c.items.first() == Some(&Value::Str("0".into()))));
+        assert_eq!(s.figures()[2].xticks, None);
+    }
+
+    #[test]
+    fn swarm_scatter_matrix_and_marginal_histograms() {
+        let mut s = Session::new();
+        // swarmchart keeps y, spreads x within the band around each value.
+        s.run("swarmchart([1 1 1 1 2 2], [1 2 2 3 5 6]);").unwrap();
+        let f = &s.figures()[0];
+        assert_eq!(f.series[0].y, vec![1.0, 2.0, 2.0, 3.0, 5.0, 6.0]);
+        assert!(f.series[0].x.iter().zip([1.0, 1.0, 1.0, 1.0, 2.0, 2.0]).all(|(a, b)| (a - b).abs() <= 0.45));
+        assert!(f.series[0].x.iter().zip([1.0, 1.0, 1.0, 1.0]).any(|(a, b)| a != &b));
+        s.run("figure; swarmchart([1 1 2], [1 2 3], 'XJitter', 'none');").unwrap();
+        assert_eq!(s.figures()[1].series[0].x, vec![1.0, 1.0, 2.0]);
+        assert!(s.run("swarmchart(1, 1, 'XJitter', 'wobble')").is_err());
+        // plotmatrix(X): p-by-p panels, histograms on the diagonal.
+        s.run("figure; plotmatrix([1 2 3; 2 3 1; 4 1 2; 3 3 3]);").unwrap();
+        let f = &s.figures()[2];
+        let sub = f.sub.as_ref().unwrap();
+        assert_eq!((sub.rows, sub.cols, sub.tiles.len() + 1), (3, 3, 9));
+        // plotmatrix(X, Y): Y columns down, X columns across.
+        s.run("figure; plotmatrix([1 2; 3 4], [5; 6]);").unwrap();
+        let f = &s.figures()[3];
+        assert_eq!(f.sub.as_ref().map(|t| (t.rows, t.cols)), Some((1, 2)));
+        assert_eq!((f.series[0].x.clone(), f.series[0].y.clone()), (vec![2.0, 4.0], vec![5.0, 6.0]));
+        // scatterhist: the scatter axes stays current; the margins share
+        // its limits.
+        s.run("figure; scatterhist([1 2 3 4 5], [2 1 4 3 5]); xl = xlim;").unwrap();
+        let f = &s.figures()[4];
+        assert_eq!(f.series[0].x, vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+        let top = f.sub.as_ref().unwrap().tiles.iter().find(|t| t.r0 == 0).unwrap();
+        assert_eq!(top.axes.xlim.map(|(a, b)| vec![a, b]), Some(mat_of(&s, "xl")));
+    }
+
+    #[test]
+    fn three_d_bars_bivariate_histograms_ribbons_and_slices() {
+        let mut s = Session::new();
+        // 3-D meshgrid: ny-by-nx-by-nz grids.
+        s.run("[X, Y, Z] = meshgrid(1:3, 1:2, 1:4); a = size(X); z = squeeze(Z(1, 1, :))'; x = X(2, :, 3); [P, Q, R] = meshgrid(1:2); b = size(R);")
+            .unwrap();
+        assert_eq!(mat_of(&s, "a"), vec![2.0, 3.0, 4.0]);
+        assert_eq!(mat_of(&s, "z"), vec![1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(mat_of(&s, "x"), vec![1.0, 2.0, 3.0]);
+        assert_eq!(mat_of(&s, "b"), vec![2.0, 2.0, 2.0]);
+        // histcounts2: x bins down, y bins across.
+        s.run("[N, xe, ye] = histcounts2([1 2 2 3], [1 1 2 2], [0.5 1.5 2.5 3.5], [0.5 1.5 2.5]);").unwrap();
+        assert_eq!(mat_of(&s, "N"), vec![1.0, 1.0, 0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(mat_of(&s, "ye"), vec![0.5, 1.5, 2.5]);
+        s.run("N2 = histcounts2([1 2 3], [1 2 3], 'NumBins', [3 1]);").unwrap();
+        assert_eq!(mat_of(&s, "N2"), vec![1.0, 1.0, 1.0]);
+        // bar3: a solid bar (sides + top) per non-zero element, one colour
+        // per column of Z.
+        s.run("bar3([1 0; 3 4]);").unwrap();
+        let f = &s.figures()[0];
+        assert_eq!(f.series.len(), 3 * 2);
+        assert!(f.series.iter().all(|x| x.kind == matplot::SeriesKind::Surf));
+        assert_ne!(f.series[0].colors, f.series[5].colors);
+        // histogram2: a bar per non-empty bin, as tall as its count.
+        s.run("figure; histogram2([1 2 2], [1 1 1], [0.5 1.5 2.5], [0.5 1.5]);").unwrap();
+        let f = &s.figures()[1];
+        assert_eq!(f.series.len(), 4);
+        assert_eq!(f.series[3].z.iter().cloned().fold(0.0, f64::max), 2.0);
+        // ribbon: one strip per column; slice: one plane per cut.
+        s.run("figure; ribbon(magic(4)); figure; slice(rand(3, 4, 5), [1.5 4], 2, []);").unwrap();
+        assert_eq!(s.figures()[2].series.len(), 4);
+        let sl = &s.figures()[3];
+        assert_eq!(sl.series.len(), 3);
+        assert_eq!(sl.series[0].zshape, (3, 5));
+        assert!(sl.series[0].x.iter().all(|&x| x == 1.5));
+        assert!(s.run("slice(ones(2,2), 1, 1, 1)").is_err());
+    }
+
+    #[test]
+    fn polar_grouped_bubble_and_arrow_plots() {
+        let mut s = Session::new();
+        // polarplot: points at rho*(cos, sin) on round-numbered rings, with
+        // degree labels and equal, tick-free axes.
+        s.run("polarplot([0 pi/2 pi], [1 2 1]); xl = xlim;").unwrap();
+        let f = &s.figures()[0];
+        assert!((f.series[0].y[1] - 2.0).abs() < 1e-12 && f.series[0].x[1].abs() < 1e-12);
+        assert_eq!(f.polar, Some((2.0, 0.5)));
+        assert!(f.axis_off && f.equal_aspect);
+        assert_eq!(mat_of(&s, "xl"), vec![-2.4, 2.4]);
+        let svg = matplot::to_svg(f);
+        assert!(svg.contains(">90&#176;<") && svg.matches("<ellipse").count() == 4, "{svg}");
+        // compass: arrows from the origin; feather: arrows along x, with
+        // limits that take in the arrow tips.
+        s.run("figure; compass([3 0], [0 1]); figure; feather([1 0], [0 2]); yl = ylim;").unwrap();
+        assert_eq!(s.figures()[1].polar.map(|p| p.0), Some(3.0));
+        assert!(mat_of(&s, "yl")[1] >= 2.0);
+        // gscatter: one marker series per group, legend of group names,
+        // numeric groups ascending.
+        s.run("figure; gscatter([1 2 3 4], [1 2 3 4], [2 1 2 1]);").unwrap();
+        let g = &s.figures()[3];
+        assert_eq!(g.legend, vec!["1".to_string(), "2".to_string()]);
+        assert_eq!((g.series[0].x.clone(), g.series[0].spec.dash), (vec![2.0, 4.0], matplot::DashStyle::None));
+        assert!(matplot::to_svg(g).contains("<circle"));
+        // bubblechart maps sizes onto 5-20 point diameters.
+        s.run("figure; bubblechart([1 2], [1 2], [10 1000]);").unwrap();
+        assert_eq!(s.figures()[4].series[0].sizes, vec![25.0, 400.0]);
+        // alpha, camlight, material.
+        s.run("figure; surf(peaks(4)); alpha(0.3); camlight; material dull;").unwrap();
+        assert_eq!((s.figures()[5].series[0].face.alpha, s.figures()[5].lighting), (Some(0.3), true));
+        assert!(s.run("material sparkly").is_err());
+    }
+
+    #[test]
+    fn graph_tables_names_and_node_queries() {
+        let mut s = Session::new();
+        // Edges/Nodes tables: weighted edges in source order, unweighted
+        // edge lists without a Weight variable.
+        s.run("D = digraph([3 1 2], [1 2 3], [5 6 7]); en = D.Edges.EndNodes; w = D.Edges.Weight; G = graph([1 2], [2 3]); vn = G.Edges.Properties.VariableNames;").unwrap();
+        assert_eq!(mat_of(&s, "en"), vec![1.0, 2.0, 3.0, 2.0, 3.0, 1.0]);
+        assert_eq!(mat_of(&s, "w"), vec![6.0, 7.0, 5.0]);
+        assert_eq!(s.get("vn").map(|v| matches!(v, Value::Cell(c) if c.numel() == 1)), Some(true));
+        // Nodes named by the edge list, in order of first appearance.
+        s.run("H = graph({'x','x','y'}, {'y','z','z'}); nm = H.Nodes.Name; p = shortestpath(H, 'x', 'z'); q = shortestpath(H, 1, 3); nb = neighbors(H, 'y'); b = bfsearch(H, 1);").unwrap();
+        let names = |v: &str| match s.get(v) {
+            Some(Value::Cell(c)) => c.items.iter().map(|x| format!("{x:?}")).collect::<Vec<_>>().join(","),
+            other => format!("{other:?}"),
+        };
+        assert!(names("nm").contains("x") && names("nm").ends_with("\"z\")"), "{}", names("nm"));
+        assert_eq!(s.get("p").map(|v| matches!(v, Value::Cell(c) if c.numel() == 2)), Some(true));
+        // Numeric queries answer with node indices; searches return columns.
+        assert_eq!(mat_of(&s, "q"), vec![1.0, 3.0]);
+        assert_eq!(s.get("nb").map(|v| matches!(v, Value::Cell(c) if c.numel() == 2 && c.cols == 1)), Some(true));
+        match s.get("b") {
+            Some(Value::Mat(m)) => assert_eq!(m.shape(), (3, 1)),
+            other => panic!("{other:?}"),
+        }
+        assert!(s.run("shortestpath(H, 'x', 'nope')").is_err());
+    }
+
+    #[test]
+    fn image_files_resize_and_threshold() {
+        let dir = std::env::temp_dir().join(format!("matcraft_img_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("gray.png").to_string_lossy().replace('\\', "/");
+        let mut s = Session::new();
+        // A 2-D image round-trips (it was written as all zeros).
+        s.run(&format!("imwrite(uint8(200*ones(4,6)), '{f}'); g = imread('{f}'); v = g(2,3); sz = size(g);")).unwrap();
+        assert_eq!(s.get("v"), Some(&Typed::scalar(NumClass::UInt8, 200.0)));
+        assert_eq!(mat_of(&s, "sz"), vec![4.0, 6.0]);
+        let _ = std::fs::remove_file(&f);
+        let _ = std::fs::remove_dir(&dir);
+        // NaN in the output size keeps the aspect ratio.
+        s.run("r = size(imresize(zeros(48, 64), [12 NaN])); c = size(imresize(zeros(48, 64), [NaN 16]));").unwrap();
+        assert_eq!(mat_of(&s, "r"), vec![12.0, 16.0]);
+        assert_eq!(mat_of(&s, "c"), vec![12.0, 16.0]);
+        assert!(s.run("imresize(zeros(4), [NaN NaN])").is_err());
+        // 0-255 data thresholds on the same scale as its Otsu level.
+        s.run("b = imbinarize([10 20 200 210]);").unwrap();
+        assert_eq!(mat_of(&s, "b"), vec![0.0, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn imshow_image_and_axis_shape() {
+        let mut s = Session::new();
+        // imshow hides the axes and keeps pixels square.
+        s.run("clf; imshow(magic(4), []);").unwrap();
+        let fig = &s.figures()[0];
+        assert!(fig.axis_off && fig.equal_aspect);
+        let (_, _, w, h) = matplot::axes_rect(fig);
+        assert!((w - h).abs() < 1e-6, "{w} {h}");
+        let svg = matplot::to_svg(fig);
+        assert!(svg.contains("image-rendering=\"optimizeSpeed\""));
+        assert!(!svg.contains("text-anchor=\"end\""), "no tick labels");
+        // image() of an M-by-N-by-3 array is true colour.
+        s.run("clf; image(cat(3, ones(2), zeros(2), zeros(2)));").unwrap();
+        assert_eq!(s.figures()[0].series[0].kind, matplot::SeriesKind::ImageRgb);
+        assert_eq!(s.figures()[0].series[0].rgba.as_ref().map(|p| p[..4].to_vec()), Some(vec![255, 0, 0, 255]));
+        // axis equal: a 2:1 data range gives a 2:1 box; axis normal undoes it.
+        s.run("clf; plot([0 2], [0 1]); axis equal;").unwrap();
+        let (_, _, w, h) = matplot::axes_rect(&s.figures()[0]);
+        let (x0, x1, y0, y1) = matplot::view_limits(&s.figures()[0]);
+        assert!(((w / h) - (x1 - x0) / (y1 - y0)).abs() < 1e-6);
+        s.run("axis normal; axis off;").unwrap();
+        assert!(!s.figures()[0].equal_aspect && s.figures()[0].axis_off);
+        s.run("axis on").unwrap();
+        assert!(!s.figures()[0].axis_off);
+    }
+
+    #[test]
+    fn limit_getters_report_automatic_limits() {
+        let mut s = Session::new();
+        // Automatic limits are reported, not NaN: data 0..10 padded by 4%.
+        s.run("clf; plot(0:10, (0:10).^2); xl = xlim; yl = ylim; zl = zlim; a = axis;").unwrap();
+        let xl = mat_of(&s, "xl");
+        assert!((xl[0] + 0.4).abs() < 1e-9 && (xl[1] - 10.4).abs() < 1e-9, "{xl:?}");
+        assert_eq!(mat_of(&s, "zl"), vec![-1.0, 1.0]);
+        assert_eq!(mat_of(&s, "a").len(), 4);
+        // Log axes report data units; set limits come back as set.
+        s.run("clf; semilogy(1:3, [1 10 100]); ylim([1 1000]); yl = ylim;").unwrap();
+        assert_eq!(mat_of(&s, "yl"), vec![1.0, 1000.0]);
+        // 3-D axes report all three, and `axis` gives six values.
+        s.run("clf; surf(peaks(5)); a = axis;").unwrap();
+        assert_eq!(mat_of(&s, "a").len(), 6);
+        // `axis auto` restores automatic limits but keeps the y direction.
+        s.run("clf; imagesc(magic(3)); xlim([0 2]); axis auto; xl = xlim; yl = ylim;").unwrap();
+        assert!(s.figures()[0].yrev);
+        assert_eq!(mat_of(&s, "xl"), vec![0.5, 3.5]);
+        assert_eq!(mat_of(&s, "yl"), vec![3.5, 0.5]);
+    }
+
+    #[test]
+    fn scatter_sizes_colours_and_filled_markers() {
+        let mut s = Session::new();
+        // Size and colour arguments style the points instead of adding series.
+        s.run("clf; scatter(1:4, [4 5 6 7], 100, [0 1 2 3], 'filled');").unwrap();
+        let fig = &s.figures()[0];
+        assert_eq!(fig.series.len(), 1);
+        let p = &fig.series[0];
+        assert_eq!((p.sizes.clone(), p.colors.len(), p.face.marker_fill), (vec![100.0], 4, true));
+        // The colour values span the colormap.
+        assert_eq!(p.colors[0], fig.cmap.map(0.0));
+        assert_eq!(p.colors[3], fig.cmap.map(1.0));
+        let svg = matplot::to_svg(fig);
+        assert!(svg.contains("r=\"6.00\""), "{svg}");
+        // Default markers are hollow; a colour name and a marker apply.
+        s.run("clf; scatter(1:3, 1:3, [], 'r', 'd');").unwrap();
+        let p = &s.figures()[0].series[0];
+        assert_eq!((p.spec.color, p.spec.marker, p.face.marker_fill), (Some(matplot::Rgb(255, 0, 0)), Some(matplot::Marker::Diamond), false));
+        assert!(matplot::to_svg(&s.figures()[0]).contains("fill=\"none\" stroke=\"#ff0000\""));
+        // One RGB row per point.
+        s.run("clf; scatter(1:2, 1:2, 36, [1 0 0; 0 0 1]);").unwrap();
+        assert_eq!(s.figures()[0].series[0].colors, vec![matplot::Rgb(255, 0, 0), matplot::Rgb(0, 0, 255)]);
+        assert!(s.run("scatter(1:3, 1:2)").is_err());
+        assert!(s.run("scatter(1:3, 1:3, [1 2])").is_err());
+        // scatter3 is a marker-only 3-D series.
+        s.run("clf; scatter3([1 2 3], [1 2 3], [1 4 9], 'filled');").unwrap();
+        let p = &s.figures()[0].series[0];
+        assert_eq!((p.kind, p.spec.dash, p.spec.marker), (matplot::SeriesKind::Line3, matplot::DashStyle::None, Some(matplot::Marker::Circle)));
+        let svg = matplot::to_svg(&s.figures()[0]);
+        assert_eq!(svg.matches("<circle").count(), 3);
+        // MarkerFaceColor fills plot markers.
+        s.run("clf; plot(1:3, 1:3, 'o', 'MarkerFaceColor', 'g', 'MarkerSize', 10);").unwrap();
+        let svg = matplot::to_svg(&s.figures()[0]);
+        assert!(svg.contains("r=\"6.00\" fill=\"#00ff00\""), "{svg}");
+    }
+
+    /// `class(expr)` as a Rust string.
+    fn class_of_expr(s: &mut Session, e: &str) -> String {
+        match eval_to(s, &format!("class({e})")) {
+            Value::Str(c) => c,
+            v => panic!("class({e}) gave {v:?}"),
+        }
+    }
+
+    #[test]
+    fn integer_and_logical_classes_flow_through_operators_and_functions() {
+        let mut s = Session::new();
+        for (e, want) in [
+            ("int8(5)", "int8"),
+            ("true", "logical"),
+            ("1 > 0", "logical"),
+            ("[1 2] == [1 3]", "logical"),
+            ("~0", "logical"),
+            ("true && false", "logical"),
+            ("isempty([])", "logical"),
+            ("any([0 1])", "logical"),
+            ("strcmp('a', 'a')", "logical"),
+            ("true + true", "double"),
+            ("sum([true true])", "double"),
+            ("uint8(3) * 2.5", "uint8"),
+            ("abs(int16(-3))", "int16"),
+            ("sum(int8([1 2]))", "int8"),
+            ("mean(int8([1 2]))", "double"),
+            ("double(int8(5))", "double"),
+            ("reshape(int8(1:4), 2, 2)", "int8"),
+            ("int8([1 2])'", "int8"),
+            ("[int8(1) 2.6]", "int8"),
+            ("[true false]", "logical"),
+            ("[true 2]", "double"),
+            ("zeros(2, 'uint16')", "uint16"),
+            ("ones(2, 'like', int32(1))", "int32"),
+            ("true(2)", "logical"),
+            ("intmax", "int32"),
+            ("cast(2, 'like', uint64(1))", "uint64"),
+        ] {
+            assert_eq!(class_of_expr(&mut s, e), want, "class({e})");
+        }
+        // Integer arithmetic rounds half away from zero and saturates.
+        for (e, want) in [
+            ("int8(5) / int8(2)", 3.0),
+            ("int8(-5) / 2", -3.0),
+            ("int8(200)", 127.0),
+            ("uint8(3) - uint8(5)", 0.0),
+            ("-int8(-128)", 127.0),
+            ("int8(NaN)", 0.0),
+            ("sum(int8([100 100]))", 127.0),
+            ("idivide(int32(7), int32(2))", 3.0),
+            ("idivide(int32(-7), int32(2), 'floor')", -4.0),
+            ("intmin('int16')", -32768.0),
+        ] {
+            assert_eq!(eval_to(&mut s, e), Value::Num(want), "{e}");
+        }
+        let e = s.run("x = int8(1) + int16(1);").unwrap_err();
+        assert!(e.to_string().contains("same class"), "{e}");
+        assert!(s.run("x = int8([1 2]) * int8([1; 2]);").is_err());
+        assert!(s.run("x = logical(NaN);").is_err());
+        // Predicates.
+        let m = eval_to(
+            &mut s,
+            "[islogical(1) islogical(true) isinteger(int8(1)) isinteger(1) isfloat(1) isfloat(true) isnumeric(true) isnumeric(int8(1)) isa(uint8(1), 'integer') isa(1, 'float')]",
+        );
+        assert_eq!(m.to_matrix().unwrap().data(), &[0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        // Loop variables and function arguments keep their class.
+        s.run("for k = int8(1:2), last = class(k); end; g = @(v) class(v); viah = g(uint16(1));").unwrap();
+        assert_eq!(s.get("last"), Some(&Value::Str("int8".into())));
+        assert_eq!(s.get("viah"), Some(&Value::Str("uint16".into())));
+        // Functions that store or pass on values keep their classes.
+        for (e, want) in [
+            ("getfield(struct('a', true), 'a')", "logical"),
+            ("feval(@(v) v, int16(2))", "int16"),
+            ("num2cell(int8([1 2])){2}", "int8"),
+            ("cellfun(@isempty, {1, [], 'a'})", "logical"),
+            ("arrayfun(@(x) x * 2, int8([1 100]))", "int8"),
+        ] {
+            assert_eq!(class_of_expr(&mut s, e), want, "class({e})");
+        }
+        s.run("[p, q] = deal(true, uint8(4));").unwrap();
+        assert_eq!(class_of_expr(&mut s, "p"), "logical");
+        assert_eq!(class_of_expr(&mut s, "q"), "uint8");
+        assert_eq!(eval_to(&mut s, "jsonencode(struct('a', true, 'c', int8(3)))"), Value::Str("{\"a\":true,\"c\":3.0}".into()));
+    }
+
+    #[test]
+    fn logical_masks_and_typed_assignment() {
+        let mut s = Session::new();
+        // A logical mask of any length selects where it is true; an
+        // all-true mask selects everything.
+        s.run("x = 10:10:50; a = x(true(1,5)); b = x(logical([0 1])); m = false(1,5); m(2) = 7; c = x(m); x(x > 30) = 0;").unwrap();
+        assert_eq!(mat_of(&s, "a"), vec![10.0, 20.0, 30.0, 40.0, 50.0]);
+        assert_eq!(mat_of(&s, "b"), vec![20.0]);
+        assert_eq!(mat_of(&s, "c"), vec![20.0]);
+        assert_eq!(mat_of(&s, "x"), vec![10.0, 20.0, 30.0, 0.0, 0.0]);
+        assert_eq!(class_of_expr(&mut s, "m"), "logical");
+        // Writes convert to the target's class; an integer turns a double
+        // target into its class; indexing keeps the class.
+        s.run("y = int8([1 2 3]); y(2) = 300.4; z = [1 2 3]; z(2) = uint8(9); w = y(2:3); y(1) = [];").unwrap();
+        assert_eq!(mat_of(&s, "y"), vec![127.0, 3.0]);
+        assert_eq!(class_of_expr(&mut s, "y"), "int8");
+        assert_eq!(class_of_expr(&mut s, "z"), "uint8");
+        assert_eq!(class_of_expr(&mut s, "w"), "int8");
+    }
+
+    #[test]
+    fn integer_and_logical_display_save_and_images() {
+        let out = run("a = int8(5)\nb = [1 2 3] > 1\nc = uint8([1 2; 3 4])\ndisp(int16([1 -20]))\nq = intmax('int64')");
+        assert!(out.contains("a =\n\n  int8\n\n   5\n"), "{out}");
+        assert!(out.contains("b =\n\n  1×3 logical array\n\n   0   1   1\n"), "{out}");
+        assert!(out.contains("c =\n\n  2×2 uint8 matrix\n\n   1   2\n   3   4\n"), "{out}");
+        assert!(out.contains("     1   -20\n"), "{out}");
+        assert!(out.contains("   9223372036854775807"), "{out}");
+        // MAT files keep the classes.
+        let dir = std::env::temp_dir().join(format!("matcraft_typed_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("typed.mat").to_string_lossy().replace('\\', "/");
+        let mut s = Session::new();
+        s.run(&format!("a = int16([-3 400]); b = [true false]; save('{f}', 'a', 'b'); clear a b; load('{f}');")).unwrap();
+        assert_eq!(class_of_expr(&mut s, "a"), "int16");
+        assert_eq!(mat_of(&s, "a"), vec![-3.0, 400.0]);
+        assert_eq!(class_of_expr(&mut s, "b"), "logical");
+        // A uint8 image is written as is (no [0,1] rescaling) and reads
+        // back as uint8; im2double and im2uint8 follow the class.
+        let png = dir.join("small.png").to_string_lossy().replace('\\', "/");
+        s.run(&format!("imwrite(uint8([0 1; 1 0]), '{png}'); g = imread('{png}'); d = im2double(uint8(255)); u = im2uint8(0.5);")).unwrap();
+        assert_eq!(class_of_expr(&mut s, "g"), "uint8");
+        assert_eq!(mat_of(&s, "g"), vec![0.0, 1.0, 1.0, 0.0]);
+        assert_eq!(s.get("d"), Some(&Value::Num(1.0)));
+        assert_eq!(s.get("u"), Some(&Typed::scalar(NumClass::UInt8, 128.0)));
+        let _ = std::fs::remove_file(&f);
+        let _ = std::fs::remove_file(&png);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn line_width_and_line_properties_reach_2d_and_3d_plots() {
+        let mut s = Session::new();
+        // 'LineWidth' thickens the line by 4/3 px per point past 0.5.
+        s.run("plot(1:3, [1 3 2], 'LineWidth', 2);").unwrap();
+        let f = &s.figures()[0];
+        assert_eq!(f.series[0].spec.width, Some(2.0));
+        assert!(matplot::to_svg(f).contains("stroke-width=\"3.6\""));
+        // plot3 takes the same properties; 'LineWidth' is not a line spec.
+        s.run("figure; plot3(1:3, 1:3, [1 3 2], 'LineWidth', 2);").unwrap();
+        let g = &s.figures()[1].series[0];
+        assert_eq!((g.spec.width, g.spec.marker), (Some(2.0), None));
+        s.run("figure; plot3(1:3, 1:3, [1 3 2], 'r--o', 'MarkerSize', 4);").unwrap();
+        let g = &s.figures()[2].series[0];
+        assert_eq!((g.spec.marker, g.spec.size, g.spec.color), (Some(matplot::Marker::Circle), Some(4.0), Some(matplot::Rgb(255, 0, 0))));
+        assert!(s.run("plot3(1:3, 1:3, 1:3, 'LineWidth')").is_err());
+        assert!(s.run("plot3(1:3, 1:3, 1:3, 'b', 'Bogus', 1)").is_err());
+        assert!(s.run("plot(1:3, 1:3, 'LineWidth', 0)").is_err());
+    }
+
+    #[test]
+    fn errorbar_draws_a_connecting_line_without_markers() {
+        let mut s = Session::new();
+        s.run("clf; errorbar(1:3, [2 3 2], [0.5 0.5 0.5]);").unwrap();
+        let svg = matplot::to_svg(&s.figures()[0]);
+        assert!(svg.contains("stroke-width=\"1.6\""), "no connecting line");
+        assert!(!svg.contains("<circle"));
+        s.run("clf; errorbar(1:3, [2 3 2], [0.5 0.5 0.5], 'o');").unwrap();
+        let svg = matplot::to_svg(&s.figures()[0]);
+        assert_eq!(svg.matches("<circle").count(), 3);
+    }
+
+    #[test]
+    fn surface_contours_and_shading() {
+        let mut s = Session::new();
+        // surfc's base contours follow meshgrid X/Y, not the first column.
+        s.run("clf; [x, y] = meshgrid(-2:0.5:2); surfc(x, y, x.*exp(-x.^2-y.^2));").unwrap();
+        let base = &s.figures()[0].series[1];
+        let segs = matplot::contour_segments(base, 0.1);
+        assert!(!segs.is_empty());
+        assert!(segs.iter().all(|(a, b)| a.0 > 0.0 && b.0 > 0.0), "{segs:?}");
+        // contour3 colours each level from the colormap.
+        s.run("clf; contour3(peaks(10), 4);").unwrap();
+        let svg = matplot::to_svg(&s.figures()[0]);
+        let strokes: std::collections::HashSet<&str> =
+            svg.match_indices("stroke-width=\"1.1\"").map(|(i, _)| &svg[i.saturating_sub(20)..i]).collect();
+        assert!(strokes.len() >= 3, "{strokes:?}");
+        s.run("clf; surf(peaks(5)); shading interp;").unwrap();
+        assert_eq!(s.figures()[0].shading, matplot::Shading::Interp);
+        assert!(!matplot::to_svg(&s.figures()[0]).contains("stroke=\"#333333\""));
+        s.run("shading faceted").unwrap();
+        assert!(matplot::to_svg(&s.figures()[0]).contains("stroke=\"#333333\""));
+        assert!(s.run("shading glossy").is_err());
+    }
+
+    #[test]
+    fn percentiles_follow_the_midpoint_rule_per_column() {
+        let mut s = Session::new();
+        // Sorted values sit at the (i - 0.5)/n quantiles.
+        s.run("a = prctile([1 2 3 4], [25 50 75]); b = quantile([4 1 3 2], 0.1); c = iqr([1 2 3 4]); d = prctile([1 4; 2 5; 3 6], 50);").unwrap();
+        assert_eq!(mat_of(&s, "a"), vec![1.5, 2.5, 3.5]);
+        assert_eq!(s.get("b"), Some(&Value::Num(1.0)));
+        assert_eq!(s.get("c"), Some(&Value::Num(2.0)));
+        // A matrix works down its columns.
+        assert_eq!(mat_of(&s, "d"), vec![2.0, 5.0]);
+        assert!(s.run("prctile([1 2 3], 120)").is_err());
+    }
+
+    #[test]
+    fn boxplot_draws_one_box_per_column_or_group_in_matlab_colours() {
+        let mut s = Session::new();
+        // A row vector is one box; 100 is an outlier.
+        s.run("clf; boxplot([1 2 3 4 5 6 7 8 100]);").unwrap();
+        let fig = &s.figures()[0];
+        assert_eq!(fig.xticks, Some(vec![1.0]));
+        let box_ = fig.series.iter().find(|p| p.x.len() == 5).map(|p| (p.y.clone(), p.spec.color));
+        // Quartiles 2.75 and 7.25 by the midpoint rule; blue edges.
+        assert_eq!(box_, Some((vec![2.75, 2.75, 7.25, 7.25, 2.75], Some(matplot::Rgb(0, 0, 255)))));
+        let out = fig.series.iter().find(|p| p.spec.marker == Some(matplot::Marker::Plus)).map(|p| (p.y.clone(), p.spec.color));
+        assert_eq!(out, Some((vec![100.0], Some(matplot::Rgb(255, 0, 0)))));
+        // A grouping variable gives one labelled box per group.
+        s.run("clf; boxplot([1 2 3 10 11 12], [2 2 2 1 1 1]);").unwrap();
+        let fig = &s.figures()[0];
+        assert_eq!(fig.xticklabels, Some(vec!["1".to_string(), "2".to_string()]));
+        let medians: Vec<f64> =
+            fig.series.iter().filter(|p| p.spec.color == Some(matplot::Rgb(255, 0, 0)) && p.x.len() == 2).map(|p| p.y[0]).collect();
+        assert_eq!(medians, vec![11.0, 2.0]);
+        s.run("clf; boxplot(magic(4), 'Labels', {'a','b','c','d'});").unwrap();
+        assert_eq!(s.figures()[0].xticks, Some(vec![1.0, 2.0, 3.0, 4.0]));
+        assert!(s.run("boxplot([1 2 3], [1 2])").is_err());
+    }
+
+    #[test]
+    fn quiver_scales_arrows_to_the_grid() {
+        let mut s = Session::new();
+        s.run("clf; [x, y] = meshgrid(0:0.5:1, 0:0.5:1); quiver(x, y, 10*ones(3), zeros(3));").unwrap();
+        let q = &s.figures()[0].series[0];
+        // Longest arrow reaches 0.9 of the 0.5 grid step.
+        assert!(q.vectors.iter().all(|v| (v.0 - 0.45).abs() < 1e-12 && v.1 == 0.0), "{:?}", q.vectors);
+        // A scale multiplies the fit; 0 turns scaling off.
+        s.run("clf; quiver(x, y, 10*ones(3), zeros(3), 2);").unwrap();
+        assert!((s.figures()[0].series[0].vectors[0].0 - 0.9).abs() < 1e-12);
+        s.run("clf; quiver(x, y, 10*ones(3), zeros(3), 0, 'r');").unwrap();
+        let q = &s.figures()[0].series[0];
+        assert_eq!(q.vectors[0].0, 10.0);
+        assert_eq!(q.spec.color, matplot::LineSpec::parse("r").color);
+        // U, V alone: positions are the column and row indices.
+        s.run("clf; quiver([1 2; 3 4], [0 0; 0 0], 'AutoScale', 'off');").unwrap();
+        let q = &s.figures()[0].series[0];
+        assert_eq!(q.x, vec![1.0, 1.0, 2.0, 2.0]);
+        assert_eq!(q.y, vec![1.0, 2.0, 1.0, 2.0]);
+        assert_eq!(q.vectors[1].0, 3.0);
+        assert!(s.run("quiver([1 2], [1 2 3])").is_err());
+        // quiver3 on a surface: Z is not a grid axis, the X/Y step rules.
+        s.run("clf; [x, y] = meshgrid(0:0.5:1); quiver3(x, y, x.*y + 0.01*rand(3), zeros(3), zeros(3), 2*ones(3));").unwrap();
+        assert!((s.figures()[0].series[0].vectors[0].2 - 0.45).abs() < 1e-12);
+        // Scattered points use the typical spacing: 4 points in a 2x2 square.
+        s.run("clf; quiver([0 1.9 0.1 2], [0 0.1 2.1 2], [1 1 1 1], [0 0 0 0]);").unwrap();
+        let k = s.figures()[0].series[0].vectors[0].0;
+        assert!(k > 0.8 && k < 1.0, "{k}");
+    }
+
+    #[test]
+    fn patch_and_fill_draw_filled_polygons() {
+        let mut s = Session::new();
+        s.run("clf; patch([0 1 1], [0 0 1], 'r');").unwrap();
+        let svg = matplot::to_svg(&s.figures()[0]);
+        // A closed path filled red with the default black edge.
+        assert!(svg.contains("Z\" fill=\"#ff0000\" fill-opacity=\"1.000\" stroke=\"#000000\""), "{svg}");
+        // Matrix columns give one polygon each; properties style them.
+        s.run("clf; fill([0 2; 1 3; 1 3], [0 0; 0 0; 1 1], [0 0 1], 'FaceAlpha', 0.5, 'EdgeColor', 'none');").unwrap();
+        let fig = &s.figures()[0];
+        assert_eq!(fig.series.len(), 2);
+        assert!(fig.series.iter().all(|p| p.kind == matplot::SeriesKind::Patch && p.face.no_edge && p.face.alpha == Some(0.5)));
+        assert_eq!(fig.series[1].spec.color, Some(matplot::Rgb(0, 0, 255)));
+        s.run("clf; patch([0 1 1], [0 0 1], 'g', 'FaceColor', 'none');").unwrap();
+        assert!(s.figures()[0].series[0].face.no_face);
+        assert!(s.run("patch([0 1], [0 0 1], 'r')").is_err());
+        assert!(s.run("patch([0 1 1], [0 0 1], [2 0 0])").is_err());
+    }
+
+    #[test]
+    fn view_returns_azimuth_and_elevation() {
+        let mut s = Session::new();
+        s.run("surf(peaks(5)); view(30, 45); [az, el] = view; [a2, e2] = view();").unwrap();
+        assert_eq!(s.get("az"), Some(&Value::Num(30.0)));
+        assert_eq!(s.get("el"), Some(&Value::Num(45.0)));
+        assert_eq!(s.get("a2"), Some(&Value::Num(30.0)));
+        assert_eq!(s.get("e2"), Some(&Value::Num(45.0)));
+        // A variable on the right is not a call.
+        s.run("c = {1, 2};").unwrap();
+        assert!(s.run("[p, q] = c;").is_err());
+    }
+
+    #[test]
+    fn colormap_tables_names_and_matrices() {
+        let mut s = Session::new();
+        s.run("c = cool(3); j = size(jet); clf; imagesc(magic(3)); colormap(hot(4)); r = colormap; colormap summer; n = size(colormap);").unwrap();
+        // cool = [t, 1-t, 1] at t = 0, 0.5, 1 (8-bit rounded).
+        let c = mat_of(&s, "c");
+        let want = [0.0, 128.0 / 255.0, 1.0, 1.0, 128.0 / 255.0, 0.0, 1.0, 1.0, 1.0];
+        assert!(c.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9), "{c:?}");
+        assert_eq!(mat_of(&s, "j"), vec![256.0, 3.0]);
+        // A matrix colormap keeps its rows; a name gives 256.
+        match s.get("r") {
+            Some(Value::Mat(m)) => assert_eq!(m.shape(), (4, 3)),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(mat_of(&s, "n"), vec![256.0, 3.0]);
+        assert!(s.run("colormap([1 2 3])").is_err());
+        assert!(s.run("colormap('nosuchmap')").is_err());
+        // Values outside [0, 1] are rejected.
+        assert!(s.run("colormap([0 0 2])").is_err());
+    }
+
+    #[test]
+    fn eval_statement_strings_and_catch_form() {
+        let mut s = Session::new();
+        // A call with no outputs is fine when eval is a statement.
+        let out = s.run("eval('disp(42)')").unwrap();
+        assert!(out.contains("42"), "{out}");
+        s.run("v = eval('2+3'); eval('w = 4;');").unwrap();
+        assert_eq!(s.get("v"), Some(&Value::Num(5.0)));
+        assert_eq!(s.get("w"), Some(&Value::Num(4.0)));
+        // eval(try, catch) runs the second string on error.
+        s.run("eval('error(''boom'')', 'caught = 1;');").unwrap();
+        assert_eq!(s.get("caught"), Some(&Value::Num(1.0)));
+        // Asking for a value from a call that has none still errors.
+        assert!(s.run("z = eval('disp(1)');").is_err());
+    }
+
+    #[test]
+    fn bare_variable_echoes_its_own_name_and_keeps_ans() {
+        let mut s = Session::new();
+        let out = s.run("x = 3; ans = 7; x").unwrap();
+        assert!(out.contains("x =\n\n   3"), "{out}");
+        assert!(!out.contains("ans ="), "{out}");
+        assert_eq!(s.get("ans"), Some(&Value::Num(7.0)));
+        // An expression still goes through `ans`.
+        let out = s.run("x + 1").unwrap();
+        assert!(out.contains("ans =\n\n   4"), "{out}");
+    }
+
+    #[test]
     fn matrix_build_and_index() {
         let mut s = Session::new();
         s.run("A = [1 2; 3 4]; y = A(2,1)").unwrap();
@@ -19699,10 +23667,10 @@ mod tests {
     fn logical_operators() {
         let mut s = Session::new();
         s.run("a = 1 && 0; b = 0 || 1; c = [1 0] & [1 1]; d = c | 0").unwrap();
-        assert_eq!(s.get("a"), Some(&Value::Num(0.0)));
-        assert_eq!(s.get("b"), Some(&Value::Num(1.0)));
+        assert_eq!(s.get("a"), Some(&typed::logical_scalar(false)));
+        assert_eq!(s.get("b"), Some(&typed::logical_scalar(true)));
         match s.get("d") {
-            Some(Value::Mat(m)) => assert_eq!(m.data(), &[1.0, 0.0]),
+            Some(Value::Typed(t)) if t.class == NumClass::Logical => assert_eq!(t.m.data(), &[1.0, 0.0]),
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -19713,8 +23681,8 @@ mod tests {
         // If short-circuiting didn't work, these would error on the
         // unknown function instead of returning 0/1.
         s.run("r = 0 && undefinedfn(1); q = 1 || undefinedfn(2)").unwrap();
-        assert_eq!(s.get("r"), Some(&Value::Num(0.0)));
-        assert_eq!(s.get("q"), Some(&Value::Num(1.0)));
+        assert_eq!(s.get("r"), Some(&typed::logical_scalar(false)));
+        assert_eq!(s.get("q"), Some(&typed::logical_scalar(true)));
     }
 
     #[test]
@@ -19804,7 +23772,7 @@ mod tests {
 legend('sig'); grid on; saveas('{f}')"
             ))
             .unwrap();
-        assert!(out.contains("wrote"));
+        assert!(out.trim().is_empty(), "exports print nothing: {out}");
         let svg = std::fs::read_to_string(&f).unwrap();
         assert!(svg.contains("<svg") && svg.contains("demo") && svg.contains("sig"));
         let _ = std::fs::remove_file(&f);
@@ -20133,8 +24101,8 @@ legend('sig'); grid on; saveas('{f}')"
                e = strfind('hello world', 'o'); f = str2double('3.5'); g = strcat('a', 'b'); h = strtrim('  x  ')",
         )
         .unwrap();
-        assert_eq!(s.get("a"), Some(&Value::Num(1.0)));
-        assert_eq!(s.get("b"), Some(&Value::Num(1.0)));
+        assert_eq!(s.get("a"), Some(&typed::logical_scalar(true)));
+        assert_eq!(s.get("b"), Some(&typed::logical_scalar(true)));
         assert_eq!(s.get("c"), Some(&Value::Str("HI".into())));
         assert_eq!(s.get("d"), Some(&Value::Str("aa cc".into())));
         match s.get("e") {
@@ -20260,10 +24228,11 @@ legend('sig'); grid on; saveas('{f}')"
         assert_eq!(fig.zlabel.as_deref(), Some("h"));
         assert_eq!(fig.clim, Some((0.0, 2.0)));
 
-        // axis([..]) set + query, axis ij/xy, box off.
+        // axis([..]) set + query, axis ij/xy, box off. These axes are 3-D
+        // (surfc), so the query also reports the z limits set above.
         s.run("axis([0 10 -1 1]); v = axis; axis ij; box off").unwrap();
         if let Some(Value::Mat(m)) = s.get("v") {
-            assert_eq!(m.data(), &[0.0, 10.0, -1.0, 1.0]);
+            assert_eq!(m.data(), &[0.0, 10.0, -1.0, 1.0, 0.0, 5.0]);
         } else {
             panic!("axis query failed");
         }
@@ -20342,7 +24311,7 @@ legend('sig'); grid on; saveas('{f}')"
         let mut s = Session::new();
         s.run("plot(0:3, [0 1 0 1])").unwrap();
         let out = s.run(&format!("print('-dpng', '{png}'); print('-dpdf', '{pdf}')")).unwrap();
-        assert!(out.contains("wrote"));
+        assert!(out.trim().is_empty(), "exports print nothing: {out}");
         let png_b = std::fs::read(&png).unwrap();
         assert_eq!(&png_b[..4], &[0x89, 0x50, 0x4e, 0x47]);
         let pdf_b = std::fs::read(&pdf).unwrap();
@@ -20358,12 +24327,12 @@ legend('sig'); grid on; saveas('{f}')"
     fn predicates() {
         let mut s = Session::new();
         s.run("a = isscalar(5); b = isvector([1 2]); c = ischar('x'); d = isnan(nan); e = isempty([]); f = isequal([1 2], [1 2])").unwrap();
-        assert_eq!(s.get("a"), Some(&Value::Num(1.0)));
-        assert_eq!(s.get("b"), Some(&Value::Num(1.0)));
-        assert_eq!(s.get("c"), Some(&Value::Num(1.0)));
-        assert_eq!(s.get("d"), Some(&Value::Num(1.0)));
-        assert_eq!(s.get("e"), Some(&Value::Num(1.0)));
-        assert_eq!(s.get("f"), Some(&Value::Num(1.0)));
+        assert_eq!(s.get("a"), Some(&typed::logical_scalar(true)));
+        assert_eq!(s.get("b"), Some(&typed::logical_scalar(true)));
+        assert_eq!(s.get("c"), Some(&typed::logical_scalar(true)));
+        assert_eq!(s.get("d"), Some(&typed::logical_scalar(true)));
+        assert_eq!(s.get("e"), Some(&typed::logical_scalar(true)));
+        assert_eq!(s.get("f"), Some(&typed::logical_scalar(true)));
     }
 
     fn cell_of(s: &Session, name: &str) -> CellArray {
@@ -20428,9 +24397,9 @@ legend('sig'); grid on; saveas('{f}')"
         let mut s = Session::new();
         s.run("c = {'a' 'b'}; e = cell(2,2); n = numel(e); p = iscell(c); q = iscellstr(c); r = iscellstr({1 'x'});").unwrap();
         assert_eq!(s.get("n"), Some(&Value::Num(4.0)));
-        assert_eq!(s.get("p"), Some(&Value::Num(1.0)));
-        assert_eq!(s.get("q"), Some(&Value::Num(1.0)));
-        assert_eq!(s.get("r"), Some(&Value::Num(0.0)));
+        assert_eq!(s.get("p"), Some(&typed::logical_scalar(true)));
+        assert_eq!(s.get("q"), Some(&typed::logical_scalar(true)));
+        assert_eq!(s.get("r"), Some(&typed::logical_scalar(false)));
         s.run("d = num2cell([1 2 3]); v = cell2mat({1 2; 3 4});").unwrap();
         assert_eq!(cell_of(&s, "d").numel(), 3);
         match s.get("v") {
@@ -20467,9 +24436,11 @@ legend('sig'); grid on; saveas('{f}')"
         }
     }
 
+    /// The value of `expr`, integer and logical values as plain doubles
+    /// (`class(...)` checks the class).
     fn eval_to(s: &mut Session, expr: &str) -> Value {
         s.run(&format!("__t = {expr};")).unwrap();
-        s.get("__t").cloned().unwrap_or(Value::Num(f64::NAN))
+        s.get("__t").cloned().map(typed::strip).unwrap_or(Value::Num(f64::NAN))
     }
 
     #[test]
@@ -20903,9 +24874,9 @@ legend('sig'); grid on; saveas('{f}')"
         let mut s = Session::new();
         s.run("a = 'a' + 1; e = 'a' == 'a'; v = 'abc' == 'abc'; n = -'a';").unwrap();
         assert_eq!(s.get("a"), Some(&Value::Num(98.0)));
-        assert_eq!(s.get("e"), Some(&Value::Num(1.0)));
+        assert_eq!(s.get("e"), Some(&typed::logical_scalar(true)));
         match s.get("v") {
-            Some(Value::Mat(m)) => assert_eq!(m.data(), &[1.0, 1.0, 1.0]),
+            Some(Value::Typed(t)) if t.class == NumClass::Logical => assert_eq!(t.m.data(), &[1.0, 1.0, 1.0]),
             other => panic!("unexpected {other:?}"),
         }
         assert_eq!(s.get("n"), Some(&Value::Num(-97.0)));
@@ -20952,7 +24923,7 @@ legend('sig'); grid on; saveas('{f}')"
             Some(Value::Mat(m)) => assert_eq!(m.data(), &[0.0, 0.0]),
             other => panic!("unexpected {other:?}"),
         }
-        assert_eq!(s.get("e"), Some(&Value::Num(1.0)));
+        assert_eq!(s.get("e"), Some(&typed::logical_scalar(true)));
     }
 
     #[test]
@@ -21938,10 +25909,10 @@ legend('sig'); grid on; saveas('{f}')"
         assert_eq!(s.get("v"), Some(&Value::Num(432.0)));
         assert_eq!(s.get("w"), Some(&Value::Num(432.0)));
         assert_eq!(s.get("p"), Some(&Value::Num(132.0)));
-        // Page selection x(:,:,k) keeps [r c 1] dims (stored-dims rule).
+        // Page selection x(:,:,k) is 2-D: trailing singleton dims drop.
         s.run("pg = x(:,:,2);").unwrap();
         let pg = get_mat(&s, "pg");
-        assert_eq!(pg.dims(), &[2, 3, 1]);
+        assert_eq!(pg.dims(), &[2, 3]);
         assert_eq!(pg.get(0, 0), Some(211.0));
         assert_eq!(pg.get(1, 2), Some(232.0));
         // Colon in the first dims collapses to a flat column.
@@ -21966,10 +25937,10 @@ legend('sig'); grid on; saveas('{f}')"
     #[test]
     fn nd_index_write_and_growth() {
         let mut s = Session::new();
-        // Scalar write extends a 2-D matrix into 3-D (singleton pad).
+        // A write with a trailing subscript of 1 keeps a matrix 2-D.
         s.run("A = [1 2; 3 4]; A(1,1,1) = 9;").unwrap();
         let m = get_mat(&s, "A");
-        assert_eq!(m.dims(), &[2, 2, 1]);
+        assert_eq!(m.dims(), &[2, 2]);
         assert_eq!(m.get_nd(&[0, 0, 0]), Some(9.0));
         assert_eq!(m.get_nd(&[1, 1, 0]), Some(4.0));
         // Writing past a dim grows it, zero-padding.
@@ -22080,13 +26051,13 @@ legend('sig'); grid on; saveas('{f}')"
         assert_eq!(s2.dims(), &[2, 1, 4]);
         assert_eq!(s2.get_nd(&[1, 0, 0]), Some(3.0));
         let s3 = get_mat(&s, "s3");
-        assert_eq!(s3.dims(), &[2, 3, 1]);
+        assert_eq!(s3.dims(), &[2, 3]);
         assert_eq!(s3.get_nd(&[0, 2, 0]), Some(4.0));
         assert_eq!(s.get("sa"), Some(&Value::Num(24.0)));
         // mean/prod/min/max follow the same shape rule.
         s.run("mm = mean(x,3); mx = max(x,[],1); pd = prod(2*ones(1,2,2),2);").unwrap();
         let mm = get_mat(&s, "mm");
-        assert_eq!(mm.dims(), &[2, 3, 1]);
+        assert_eq!(mm.dims(), &[2, 3]);
         assert_eq!(mm.get_nd(&[0, 0, 0]), Some(1.0));
         let mx = get_mat(&s, "mx");
         assert_eq!(mx.dims(), &[1, 3, 4]);
@@ -22279,10 +26250,10 @@ end",
         // class / isa / isobject.
         s.run("n = class(c); t1 = isa(c,'Counter'); t2 = isa(c,'Nope'); t3 = isobject(c); t4 = isobject(3);").unwrap();
         assert_eq!(s.get("n"), Some(&Value::Str("Counter".into())));
-        assert_eq!(s.get("t1"), Some(&Value::Num(1.0)));
-        assert_eq!(s.get("t2"), Some(&Value::Num(0.0)));
-        assert_eq!(s.get("t3"), Some(&Value::Num(1.0)));
-        assert_eq!(s.get("t4"), Some(&Value::Num(0.0)));
+        assert_eq!(s.get("t1"), Some(&typed::logical_scalar(true)));
+        assert_eq!(s.get("t2"), Some(&typed::logical_scalar(false)));
+        assert_eq!(s.get("t3"), Some(&typed::logical_scalar(true)));
+        assert_eq!(s.get("t4"), Some(&typed::logical_scalar(false)));
     }
 
     #[test]
@@ -22807,8 +26778,8 @@ end",
         assert_eq!(s.get("b"), Some(&Value::Num(3.0)));
         assert_eq!(s.get("c"), Some(&Value::Num(30.0)));
         s.run("t = isa(k,'Base'); u = isa(k,'Kid');").unwrap();
-        assert_eq!(s.get("t"), Some(&Value::Num(1.0)));
-        assert_eq!(s.get("u"), Some(&Value::Num(1.0)));
+        assert_eq!(s.get("t"), Some(&typed::logical_scalar(true)));
+        assert_eq!(s.get("u"), Some(&typed::logical_scalar(true)));
     }
 
     #[test]
@@ -22861,7 +26832,7 @@ end",
         s.run("h2 = h; h2.n = 9; b = h.n;").unwrap();
         assert_eq!(s.get("b"), Some(&Value::Num(9.0)));
         s.run("t = isa(h,'handle');").unwrap();
-        assert_eq!(s.get("t"), Some(&Value::Num(1.0)));
+        assert_eq!(s.get("t"), Some(&typed::logical_scalar(true)));
     }
 
     #[test]
@@ -22924,7 +26895,7 @@ end",
         assert_eq!(s.get("ca"), Some(&Value::Str("Col".into())));
         assert_eq!(s.get("va"), Some(&Value::Num(1.0)));
         assert_eq!(s.get("vb"), Some(&Value::Num(2.0)));
-        assert_eq!(s.get("eq"), Some(&Value::Num(0.0)));
+        assert_eq!(s.get("eq"), Some(&typed::logical_scalar(false)));
     }
 
     #[test]
@@ -22953,7 +26924,7 @@ end",
         .unwrap();
         s.run("a = V(2); b = V(3); s = a + b; t = (a == V(2));").unwrap();
         assert_eq!(s.get("s"), Some(&Value::Num(5.0)));
-        assert_eq!(s.get("t"), Some(&Value::Num(1.0)));
+        assert_eq!(s.get("t"), Some(&typed::logical_scalar(true)));
     }
 
     #[test]
@@ -22979,7 +26950,7 @@ end",
         s.run("c = twice(1);").unwrap();
         assert_eq!(s.get("c"), Some(&Value::Num(101.0)));
         s.run("d = isa(w,'Widget'); e = class(w);").unwrap();
-        assert_eq!(s.get("d"), Some(&Value::Num(1.0)));
+        assert_eq!(s.get("d"), Some(&typed::logical_scalar(true)));
         assert_eq!(s.get("e"), Some(&Value::Str("Widget".into())));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -23057,8 +27028,8 @@ end",
         } else {
             panic!("metaclass(o) is not a struct");
         }
-        assert_eq!(s.get("im"), Some(&Value::Num(1.0)));
-        assert_eq!(s.get("ip"), Some(&Value::Num(1.0)));
+        assert_eq!(s.get("im"), Some(&typed::logical_scalar(true)));
+        assert_eq!(s.get("ip"), Some(&typed::logical_scalar(true)));
     }
 
     #[test]
@@ -24045,7 +28016,7 @@ end",
              wsz = size(W1); wmin = min(W1(:)); rng(8); L1 = lognrnd(0, 0.5, 2, 2); lsz = size(L1); lmin = min(L1(:));",
         )
         .unwrap();
-        assert_eq!(s.get("weq"), Some(&Value::Num(1.0)));
+        assert_eq!(s.get("weq"), Some(&typed::logical_scalar(true)));
         assert_eq!(s.get("wsz").and_then(|v| v.to_matrix().ok()).map(|m| m.data().to_vec()), Some(vec![2.0, 3.0]));
         assert!(scalar(&s, "wmin") > 0.0);
         assert_eq!(s.get("lsz").and_then(|v| v.to_matrix().ok()).map(|m| m.data().to_vec()), Some(vec![2.0, 2.0]));
@@ -24143,7 +28114,7 @@ end",
         assert_eq!(s.get("zsz").and_then(|v| v.to_matrix().ok()).map(|m| m.data().to_vec()), Some(vec![40.0, 3.0]));
         assert!(scalar(&s, "sep") > 10.0, "cluster separation = {}", scalar(&s, "sep"));
         assert_eq!(scalar(&s, "bad"), 0.0);
-        assert_eq!(s.get("same"), Some(&Value::Num(1.0)));
+        assert_eq!(s.get("same"), Some(&typed::logical_scalar(true)));
         assert!(scalar(&s, "L") == scalar(&s, "L"), "loss is NaN");
 
         s.run("try, tsne(X, 'Distance', 'cosine'); catch e, msg = e.message; end").unwrap();
@@ -24279,7 +28250,7 @@ end",
         s.run("clf; venn({'a','b','c'}, {'b','c','d'}, {'c','e'}); vc = venncounts({'a','b','c'}, {'b','c','d'}, {'c','e'});").unwrap();
         assert_eq!(s.figs[0].series[0].kind, SeriesKind::Venn);
         assert_eq!(s.get("vc").map(|v| v.dims()), Some((8, 4)));
-        assert!(matplot::to_svg(&s.figs[0]).contains("<circle"));
+        assert!(matplot::to_svg(&s.figs[0]).contains("<ellipse"));
 
         s.run("clf; quiver(1:3, 1:3, ones(1,3), zeros(1,3));").unwrap();
         assert_eq!(s.figs[0].series[0].kind, SeriesKind::Quiver);
@@ -24298,29 +28269,25 @@ end",
         s.run("clf; heatmap(magic(5));").unwrap();
         assert_eq!(s.figs[0].series[0].kind, SeriesKind::Image);
         assert!(s.figs[0].colorbar);
-        assert_eq!(s.figs[0].title.as_deref(), Some("heatmap"));
+        // No made-up title; each cell's value is printed in it.
+        assert_eq!(s.figs[0].title, None);
+        assert_eq!(s.figs[0].series.iter().filter(|p| p.kind == SeriesKind::Text).count(), 25);
         assert_eq!(s.figs.len(), 1);
 
         s.run("clf; [mx, my] = meshgrid(-1:1); surfl(mx.^2 + my.^2);").unwrap();
         assert_eq!(s.figs[0].series[0].kind, SeriesKind::Surf);
         assert!(s.figs[0].lighting);
 
-        s.run("G = graph([0 1 1 0;1 0 1 0;1 1 0 1;0 0 1 0]); nn = numnodes(G); ne = numedges(G); dg = degree(G); cc = conncomp(G); [p, dist] = shortestpath(G, 1, 4); pstr = strjoin(p, ','); nb = neighbors(G, 1); clf; plot(G); G2 = graph([0 2 0;0 0 3;0 0 0], {'a','b','c'}); G3 = digraph([0 2 0;0 0 3;0 0 0]); dg3 = degree(G3); G4 = graph([1 0;0 1], 'omitselfloops'); ne4 = numedges(G4);").unwrap();
+        s.run("G = graph([0 1 1 0;1 0 1 0;1 1 0 1;0 0 1 0]); nn = numnodes(G); ne = numedges(G); dg = degree(G); cc = conncomp(G); [p, dist] = shortestpath(G, 1, 4); pstr = mat2str(p); nb = neighbors(G, 1); clf; plot(G); G2 = graph([0 2 0;0 0 3;0 0 0], {'a','b','c'}); G3 = digraph([0 2 0;0 0 3;0 0 0]); dg3 = degree(G3); G4 = graph([1 0;0 1], 'omitselfloops'); ne4 = numedges(G4);").unwrap();
         assert_eq!(scalar(&s, "nn"), 4.0);
         assert_eq!(scalar(&s, "ne"), 4.0);
         assert_eq!(vec(&s, "dg"), vec![2.0, 2.0, 3.0, 1.0]);
         assert_eq!(vec(&s, "cc"), vec![1.0, 1.0, 1.0, 1.0]);
-        assert_eq!(s.get("pstr"), Some(&Value::Str("1,3,4".into())));
+        assert_eq!(s.get("pstr"), Some(&Value::Str("[1 3 4]".into())));
         assert_eq!(vec(&s, "dg3"), vec![1.0, 2.0, 1.0]);
         assert_eq!(scalar(&s, "ne4"), 0.0);
         assert_eq!(scalar(&s, "dist"), 2.0);
-        assert_eq!(
-            s.get("nb").and_then(|v| match v {
-                Value::Cell(c) => Some(c.numel()),
-                _ => None,
-            }),
-            Some(2)
-        );
+        assert_eq!(vec(&s, "nb"), vec![2.0, 3.0]);
         assert_eq!(s.figs[0].series[0].kind, SeriesKind::Graph);
         let svg = matplot::to_svg(&s.figs[0]);
         assert!(svg.contains("<circle") && svg.contains("<line"));
@@ -24352,7 +28319,7 @@ end",
 
         s.run("clf; clustergram([1 2 3; 4 5 6; 7 8 9; 10 11 12]);").unwrap();
         assert_eq!(s.figs[0].series[0].kind, SeriesKind::Image);
-        assert_eq!(s.figs[0].title.as_deref(), Some("clustergram"));
+        assert_eq!(s.figs[0].title, None);
         assert!(matplot::to_svg(&s.figs[0]).contains("<rect"));
 
         s.run("clf; [X,Y] = meshgrid(1:3,1:3); U = ones(3); V = zeros(3); streamline(X,Y,U,V,1,1);").unwrap();
@@ -24391,8 +28358,8 @@ end",
         assert_eq!(scalar(&s, "p6"), 3.0);
 
         s.run("q = iqr([1 2 3 4]); qm = iqr([1 1; 2 2; 3 3; 4 4]);").unwrap();
-        assert!((scalar(&s, "q") - 1.5).abs() < 1e-12);
-        assert_eq!(vec(&s, "qm"), vec![1.5, 1.5]);
+        assert!((scalar(&s, "q") - 2.0).abs() < 1e-12);
+        assert_eq!(vec(&s, "qm"), vec![2.0, 2.0]);
 
         s.run("[R, P] = corrcoef([1;2;3], [2;4;6]); Rv = corrcoef([1 2 3]);").unwrap();
         assert_eq!(vec(&s, "R"), vec![1.0, 1.0, 1.0, 1.0]);
@@ -24668,7 +28635,7 @@ end",
         }
 
         s.run("rng(7); A = umap(X, 'NumNeighbors', 3); rng(7); B = umap(X, 'NumNeighbors', 3); same = isequal(A, B);").unwrap();
-        assert_eq!(s.get("same"), Some(&Value::Num(1.0)));
+        assert_eq!(s.get("same"), Some(&typed::logical_scalar(true)));
         s.run("Z = umap(X, 'NumNeighbors', 3, 'NumComponents', 3, 'NumEpochs', 40);").unwrap();
         assert_eq!(s.get("Z").unwrap().dims(), (8, 3));
     }
@@ -25228,7 +29195,7 @@ end",
         assert!(svg_text.contains("compat title"));
         assert!(svg_text.contains(">A<"));
         assert!(svg_text.matches("stroke-width=\"1.2\"").count() >= 2);
-        assert!(svg_text.contains("fill-opacity=\"0.75\""));
+        assert!(svg_text.contains("fill-opacity=\"1.00\" stroke=\"#000000\""));
 
         // table conversions and editing
         s.run("T=table([1;2;3],{'a';'b';'c'},'VariableNames',{'x','name'}); C=table2cell(T); T2=cell2table(C,'VariableNames',{'x','name'}); S=struct('x',[1;2],'name',{'a';'b'}); T3=struct2table(S); C2=struct2cell(S); D=cell2struct({'a',1;'b',2},{'name','v'},2); T4=addvars(T,[4;5;6],'NewVariableNames',{'z'}); T5=setvartype(T,{'x'},'char'); h2=height(T2); h3=height(T3); w4=width(T4);")
@@ -25510,11 +29477,11 @@ end",
         assert_eq!(s.get("Sd").unwrap().dims(), (3, 3));
         assert_eq!(vec(&s, "Sd").iter().filter(|v| **v == 1.0).count(), 5);
 
-        // 90-degree rotation matches rot90, and crop uses 1-based pixel coordinates.
+        // 90-degree rotation matches rot90, and crop takes a spatial rectangle (width + 1 by height + 1 pixels).
         s.run("R = imrotate([1 2 3; 4 5 6], 90, 'nearest', 'loose'); Cr = imcrop([1 2 3 4; 5 6 7 8; 9 10 11 12; 13 14 15 16], [2 2 2 2]);").unwrap();
         assert_eq!(s.get("R").unwrap().dims(), (3, 2));
         assert_eq!(vec(&s, "R"), vec![3.0, 2.0, 1.0, 6.0, 5.0, 4.0]);
-        assert_eq!(vec(&s, "Cr"), vec![6.0, 10.0, 7.0, 11.0]);
+        assert_eq!(vec(&s, "Cr"), vec![6.0, 10.0, 14.0, 7.0, 11.0, 15.0, 8.0, 12.0, 16.0]);
 
         // Colour morphology keeps the third dimension.
         s.run("A = zeros(3,3,3); A(:,:,1) = 1; A(:,:,2) = 0.5; Dr = imdilate(A, strel('square',3)); Rt = imrotate(A, 45, 'nearest');").unwrap();

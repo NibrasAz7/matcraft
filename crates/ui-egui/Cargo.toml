@@ -21,7 +21,7 @@ path = "src/lib.rs"
 matlang = { path = "../matlang" }
 matplot = { path = "../matplot" }
 matcraft_engine = { path = "../engine" }
-craft-quit = { path = "../../../craft-libs/crates/quit", features = ["egui"] }
+craft-quit = { path = "../../../craft-libs/crates/quit", features = ["ui"] }
 craft-settings = { path = "../../../craft-libs/crates/settings" }
 egui = "0.37"
 eframe = "0.37"
@@ -39,3 +39,7 @@ craft-atomic = { path = "../../../craft-libs/crates/atomic" }
 # AI panel: BYO endpoints and curated model downloads (registry rendering).
 craft-ai = { path = "../../../craft-libs/crates/ai" }
 rfd = "0.17"
+
+[dev-dependencies]
+# Blocks on wgpu adapter/device requests in the offscreen render tests.
+pollster = "0.4"

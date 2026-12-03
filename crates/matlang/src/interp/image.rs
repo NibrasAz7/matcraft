@@ -277,10 +277,18 @@ fn binary_matrix(m: &Matrix) -> Result<Matrix, LangError> {
     Ok(out)
 }
 
+/// True when image values look like 8-bit data (0 to 255) held as
+/// doubles rather than intensities in [0, 1]. Whole numbers above 1 are
+/// 8-bit data; a filtered or resized [0, 1] image may overshoot 1 a little
+/// (bicubic ringing), so other values count as 8-bit only past 1.5.
+pub(crate) fn byte_scaled(data: &[f64]) -> bool {
+    let max = data.iter().copied().filter(|v| v.is_finite()).fold(f64::NEG_INFINITY, f64::max);
+    max > 1.5 || (max > 1.0 && data.iter().all(|v| !v.is_finite() || v.fract() == 0.0))
+}
+
 fn otsu_threshold(m: &Matrix) -> Result<f64, LangError> {
     let g = rgb2gray_matrix(m)?;
-    let maxv = g.data().iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let scale = if maxv > 1.0 { 255.0 } else { 1.0 };
+    let scale = if byte_scaled(g.data()) { 255.0 } else { 1.0 };
     let mut hist = [0usize; 256];
     for &v in g.data() {
         let bin = ((v / scale).clamp(0.0, 1.0) * 255.0).round() as usize;
@@ -346,9 +354,18 @@ impl Session {
                     let s = spec.data().first().copied().unwrap_or(1.0).max(0.0);
                     ((rows as f64 * s).round().max(1.0) as usize, (cols as f64 * s).round().max(1.0) as usize)
                 } else {
-                    let r = spec.data().first().copied().unwrap_or(rows as f64).max(1.0) as usize;
-                    let c = spec.data().get(1).copied().unwrap_or(cols as f64).max(1.0) as usize;
-                    (r, c)
+                    // [rows cols]; one of them NaN keeps the aspect ratio.
+                    let (r, c) = (spec.data().first().copied().unwrap_or(f64::NAN), spec.data().get(1).copied().unwrap_or(f64::NAN));
+                    let (r, c) = match (r.is_nan(), c.is_nan()) {
+                        (false, false) => (r, c),
+                        (false, true) => (r, cols as f64 * r / rows.max(1) as f64),
+                        (true, false) => (rows as f64 * c / cols.max(1) as f64, c),
+                        (true, true) => return Err(LangError::new("imresize: at most one of the output dimensions may be NaN", 0)),
+                    };
+                    if !(r.is_finite() && c.is_finite()) {
+                        return Err(LangError::new("imresize: the output size must be finite", 0));
+                    }
+                    (r.round().max(1.0) as usize, c.round().max(1.0) as usize)
                 };
                 check_elems(out_rows.saturating_mul(out_cols).saturating_mul(3))?;
                 Ok(vec![mat_or_num(resize_image(&m, out_rows, out_cols, interp)?)])
@@ -461,7 +478,8 @@ impl Session {
                 let gy = filter_channel(&m, &hy, Boundary::Replicate, false, false)?;
                 let mag = gx.elemwise(&gy, |a, b| (a * a + b * b).sqrt()).map_err(lang)?;
                 let maxv = mag.data().iter().copied().fold(0.0f64, f64::max);
-                let th = match argv.get(2) {
+                let thin = !argv.iter().any(|a| matches!(a, Value::Str(s) if s.eq_ignore_ascii_case("nothinning")));
+                let th = match argv.get(2).filter(|v| !matches!(v, Value::Str(_))) {
                     Some(v) => {
                         let t = v.to_numeric()?;
                         if t.numel() > 1 {
@@ -473,10 +491,27 @@ impl Session {
                     None => 0.1 * maxv,
                 };
                 let th = if th > 0.0 { th } else { f64::INFINITY };
+                let at = |r: isize, c: isize| -> f64 {
+                    if r < 0 || c < 0 {
+                        return 0.0;
+                    }
+                    mag.get(r as usize, c as usize).unwrap_or(0.0)
+                };
                 let mut out = Matrix::zeros(m.rows(), m.cols());
                 for r in 0..m.rows() {
                     for c in 0..m.cols() {
-                        let _ = out.set(r, c, if mag.get(r, c).unwrap_or(0.0) >= th { 1.0 } else { 0.0 });
+                        let v = mag.get(r, c).unwrap_or(0.0);
+                        let mut on = v >= th;
+                        if on && thin {
+                            // Thinning: keep only the peak across the edge
+                            // (along the stronger gradient axis), so a step
+                            // gives a one-pixel line.
+                            let (ri, ci) = (r as isize, c as isize);
+                            let horizontal = gx.get(r, c).unwrap_or(0.0).abs() >= gy.get(r, c).unwrap_or(0.0).abs();
+                            let (before, after) = if horizontal { (at(ri, ci - 1), at(ri, ci + 1)) } else { (at(ri - 1, ci), at(ri + 1, ci)) };
+                            on = v > before && v >= after;
+                        }
+                        let _ = out.set(r, c, if on { 1.0 } else { 0.0 });
                     }
                 }
                 Ok(vec![mat_or_num(out)])
@@ -547,10 +582,14 @@ impl Session {
                     _ => otsu_threshold(&m)?,
                 };
                 let g = rgb2gray_matrix(&m)?;
+                // The level is normalized to [0, 1]; 0-255 data (an 8-bit
+                // image held as doubles) is compared on the same scale, as
+                // `graythresh` measures it.
+                let scale = if byte_scaled(g.data()) { 255.0 } else { 1.0 };
                 let mut out = Matrix::zeros(g.rows(), g.cols());
                 for r in 0..g.rows() {
                     for c in 0..g.cols() {
-                        let _ = out.set(r, c, if g.get(r, c).unwrap_or(0.0) > t { 1.0 } else { 0.0 });
+                        let _ = out.set(r, c, if g.get(r, c).unwrap_or(0.0) / scale > t { 1.0 } else { 0.0 });
                     }
                 }
                 Ok(vec![mat_or_num(out)])
@@ -839,13 +878,18 @@ fn morph_image(m: &Matrix, se: &Matrix, dilate: bool) -> Result<Matrix, LangErro
     let (rows, cols, channels) = image_shape(m)?;
     let kh = se.rows();
     let kw = se.cols();
-    let ar = kh / 2;
-    let ac = kw / 2;
+    // The element's origin is its centre, floor((size + 1) / 2) in 1-based
+    // terms: the top-left of the middle four for even sizes.
+    let ar = kh.saturating_sub(1) / 2;
+    let ac = kw.saturating_sub(1) / 2;
+    // Dilation reads through the reflected element (A(z - b)), erosion
+    // through the element itself (A(z + b)).
+    let sign: isize = if dilate { -1 } else { 1 };
     let mut offsets: Vec<(isize, isize)> = Vec::new();
     for kr in 0..kh {
         for kc in 0..kw {
             if se.get(kr, kc).unwrap_or(0.0) != 0.0 {
-                offsets.push((kr as isize - ar as isize, kc as isize - ac as isize));
+                offsets.push((sign * (kr as isize - ar as isize), sign * (kc as isize - ac as isize)));
             }
         }
     }
@@ -953,8 +997,12 @@ fn crop_image(m: &Matrix, rect: Option<&Matrix>) -> Result<Matrix, LangError> {
     if x0 > cols || y0 > rows {
         return Err(LangError::new("imcrop rectangle starts outside the image", 0));
     }
-    let out_cols = (w.round().max(1.0) as usize).min(cols.saturating_sub(x0).saturating_add(1));
-    let out_rows = (h.round().max(1.0) as usize).min(rows.saturating_sub(y0).saturating_add(1));
+    // The rectangle is in spatial coordinates: it covers pixels x0 through
+    // x0 + width, so [20 20 40 30] gives 31 rows and 41 columns.
+    let x1 = ((x0 as f64 - 1.0 + w).round().max(0.0) as usize + 1).min(cols);
+    let y1 = ((y0 as f64 - 1.0 + h).round().max(0.0) as usize + 1).min(rows);
+    let out_cols = x1.saturating_sub(x0).saturating_add(1).max(1);
+    let out_rows = y1.saturating_sub(y0).saturating_add(1).max(1);
     check_elems(out_rows.saturating_mul(out_cols).saturating_mul(channels))?;
     let mut data = Vec::with_capacity(out_rows.saturating_mul(out_cols).saturating_mul(channels));
     for ch in 0..channels {
@@ -1225,8 +1273,9 @@ fn label_components(bw: &Matrix, conn: usize) -> Result<(Matrix, usize), LangErr
     let mut next = 0usize;
     let neighbors: &[(isize, isize)] =
         if conn == 4 { &[(-1, 0), (1, 0), (0, -1), (0, 1)] } else { &[(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)] };
-    for r0 in 0..rows {
-        for c0 in 0..cols {
+    // Objects are numbered in the order a column-by-column scan meets them.
+    for c0 in 0..cols {
+        for r0 in 0..rows {
             if bw.get(r0, c0).unwrap_or(0.0) == 0.0 || labels.get(r0, c0).unwrap_or(0.0) != 0.0 {
                 continue;
             }

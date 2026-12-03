@@ -21,6 +21,6 @@ G = graph([0 1 1 0; 1 0 1 0; 1 1 0 1; 0 0 1 0]);
 fprintf('nodes=%d edges=%d\n', numnodes(G), numedges(G));
 disp(degree(G)');
 [p, d] = shortestpath(G, 1, 4);
-fprintf('path %s, distance %d\n', strjoin(p, ' -> '), d);
+fprintf('path %s, distance %d\n', mat2str(p), d);
 fprintf('adjacency:\n');
 disp(adjacency(G));

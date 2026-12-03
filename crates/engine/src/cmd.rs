@@ -46,11 +46,11 @@ pub const FUNCTION_GROUPS: &[(&str, &str)] = &[
     ("running/sorting", "cumsum cumprod diff sort sortrows unique find hist histc"),
     ("sets", "union intersect setdiff setxor ismember"),
     ("bits", "bitand bitor bitxor bitcmp bitget bitset bitshift"),
-    ("casts", "int8 int16 int32 int64 uint8 uint16 uint32 uint64 single class"),
+    ("casts", "int8 int16 int32 int64 uint8 uint16 uint32 uint64 single class cast intmax intmin flintmax idivide"),
     ("elementwise", "abs sqrt exp log log10 log2 expm1 log1p sin cos tan asin acos atan atan2 sind cosd tand asind acosd atand atan2d sinh cosh tanh sech csch coth floor ceil round fix sign mod rem hypot nthroot nextpow2 pow2 deg2rad rad2deg db2pow pow2db"),
-    ("types/predicates", "isnan isinf isfinite isempty isscalar isvector isrow iscolumn ismatrix isnumeric ischar islogical isreal isa isequal isequaln"),
+    ("types/predicates", "isnan isinf isfinite isempty isscalar isvector isrow iscolumn ismatrix isnumeric ischar islogical isinteger isfloat isreal isa isequal isequaln"),
     ("complex", "complex real imag conj angle"),
-    ("poly/signal", "polyval polyfit roots poly conv deconv interp1 trapz histcounts"),
+    ("poly/signal", "polyval polyfit roots poly conv deconv interp1 trapz histcounts histcounts2 delaunay"),
     ("dsp", "fft ifft fft2 ifft2 fftshift ifftshift dftmtx filter xcorr freqz unwrap hamming hann blackman bartlett rectwin triang kaiser gausswin sinc rectpuls tripuls fir1"),
     (
         "solvers",
@@ -62,7 +62,7 @@ pub const FUNCTION_GROUPS: &[(&str, &str)] = &[
     ),
     (
         "graph objects",
-        "graph digraph gplot numnodes numedges degree conncomp neighbors shortestpath distances bfsearch dfsearch adjacency incidence isgraph",
+        "graph digraph gplot numnodes numedges degree indegree outdegree conncomp neighbors successors predecessors shortestpath distances bfsearch dfsearch adjacency incidence isgraph",
     ),
     (
         "distances and clustering",
@@ -101,13 +101,13 @@ pub const FUNCTION_GROUPS: &[(&str, &str)] = &[
     ("system", "version computer ispc isunix ismac getenv setenv system dos unix ver license diary beep"),
     ("ffi", "loadlibrary unloadlibrary libisloaded libpointer calllib libfunctions libfunctionsview"),
     ("graphics objects", "get set drawnow waitbar gca ishandle findobj findall ishold"),
-    ("image io", "imread imwrite im2double fspecial"),
+    ("image io", "imread imwrite im2double im2uint8 fspecial"),
     ("workspace/env", "eval evalc evalin assignin error warning lasterror exist which clc home tic toc pause nargin nargout narginchk nargoutchk nargchk disp display format fprintf sprintf input who whos clear assert rng normrnd mfilename help doc global persistent import argv"),
     (
         "files/path",
         "save load type addpath rmpath savepath path pwd cd dir ls genpath fullfile fileparts filesep isdir isfile tempdir tempname csvread mkdir",
     ),
-    ("plotting", "figure gcf clf close subplot plot scatter stem bar histogram area stairs errorbar contourf contour3 semilogx semilogy loglog hold grid title xlabel ylabel zlabel legend xlim ylim zlim xscale yscale view colormap colorbar lighting light lines volcano dendrogram clustergram venn venncounts quiver quiver3 streamline streamslice heatmap validatecolor caxis clim axis box daspect imagesc image imshow text rectangle patch axes boxplot xticks yticks xticklabels yticklabels xtickangle ytickangle sgtitle tiledlayout nexttile yline barh annotation gobjects isgraphics allchild ancestor getappdata setappdata gcp cla colororder getpixelposition savefig hsv parula cool pie contour plot3 surf surfl surfc mesh vline xline saveas exportgraphics print"),
+    ("plotting", "figure gcf clf close subplot plot scatter scatter3 stem bar bar3 histogram histogram2 ribbon slice swarmchart plotmatrix scatterhist yyaxis pareto trisurf trimesh isosurface fill3 waterfall pcolor line fplot polarplot compass feather bubblechart gscatter alpha camlight material area stairs errorbar contourf contour3 semilogx semilogy loglog hold grid title xlabel ylabel zlabel legend xlim ylim zlim xscale yscale view colormap colorbar lighting light shading lines volcano dendrogram clustergram venn venncounts quiver quiver3 streamline streamslice heatmap validatecolor caxis clim axis box daspect imagesc image imshow text rectangle patch fill axes boxplot xticks yticks xticklabels yticklabels xtickangle ytickangle sgtitle tiledlayout nexttile yline barh annotation gobjects isgraphics allchild ancestor getappdata setappdata gcp cla colororder getpixelposition savefig hsv parula cool jet hot gray bone copper pink spring summer autumn winter white pie contour plot3 surf surfl surfc mesh vline xline saveas exportgraphics print"),
 ];
 
 /// Every builtin name listed in [`FUNCTION_GROUPS`] — used by tests.
@@ -229,6 +229,7 @@ fn value_size(v: &Value) -> (usize, usize) {
     match v {
         Value::Num(_) => (1, 1),
         Value::Mat(m) => (m.rows(), m.cols()),
+        Value::Typed(t) => (t.m.rows(), t.m.cols()),
         Value::Cplx(m) => (m.rows(), m.cols()),
         Value::Str(s) => (1, s.chars().count()),
         Value::Cell(c) => c.shape(),
@@ -249,6 +250,13 @@ fn value_to_json(v: &Value, long: bool) -> Json {
         Value::Str(s) => json!({"class": class, "size": [r, c], "display": display, "data": s}),
         Value::Mat(m) => {
             // Row-major nested arrays, matching `workspace.set` input.
+            let rows: Vec<Json> =
+                (0..m.rows()).map(|r| Json::Array((0..m.cols()).map(|c| json!(m.get(r, c).unwrap_or(f64::NAN))).collect())).collect();
+            json!({"class": class, "size": [r, c], "display": display, "data": rows})
+        }
+        // Integer and logical arrays: their numbers, like a double array.
+        Value::Typed(t) => {
+            let m = &t.m;
             let rows: Vec<Json> =
                 (0..m.rows()).map(|r| Json::Array((0..m.cols()).map(|c| json!(m.get(r, c).unwrap_or(f64::NAN))).collect())).collect();
             json!({"class": class, "size": [r, c], "display": display, "data": rows})

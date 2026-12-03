@@ -1066,7 +1066,7 @@ impl Parser {
     }
 
     fn mul(&mut self, depth: usize) -> Result<Expr, LangError> {
-        let mut left = self.power(depth)?;
+        let mut left = self.unary(depth)?;
         loop {
             let op = match self.peek() {
                 Tok::Star => BinOp::Mul,
@@ -1077,41 +1077,76 @@ impl Parser {
                 _ => return Ok(left),
             };
             self.next();
-            let right = self.power(depth)?;
+            let right = self.unary(depth)?;
             left = Expr::Binary(op, Box::new(left), Box::new(right));
         }
     }
 
-    fn power(&mut self, depth: usize) -> Result<Expr, LangError> {
-        let base = self.postfix(depth)?;
-        let op = match self.peek() {
-            Tok::Caret => BinOp::Pow,
-            Tok::DotCaret => BinOp::ElemPow,
-            _ => return Ok(base),
-        };
-        self.next();
-        let exp = self.power_rhs(depth)?;
-        Ok(Expr::Binary(op, Box::new(base), Box::new(exp)))
-    }
-
-    /// Exponent of `^`/`.^`: a leading sign binds inside (`x^-2` =
-    /// `x^(-2)`), postfix ops apply (`x.^s.d`, `(x.^2)'`), and the tail is
-    /// right-associative (`a^b^c` = `a^(b^c)`).
-    fn power_rhs(&mut self, depth: usize) -> Result<Expr, LangError> {
+    /// Prefix `-`/`+`/`~`. They bind looser than power and transpose, as
+    /// documented for M-code: `-a^2` is `-(a^2)` and `~a'` is `~(a')`.
+    fn unary(&mut self, depth: usize) -> Result<Expr, LangError> {
+        if depth > MAX_DEPTH {
+            return self.err("expression too deep");
+        }
         match self.peek() {
             Tok::Minus => {
                 self.next();
-                Ok(Expr::Unary(UnOp::Neg, Box::new(self.power_rhs(depth + 1)?)))
+                Ok(Expr::Unary(UnOp::Neg, Box::new(self.unary(depth + 1)?)))
             }
             Tok::Plus => {
                 self.next();
-                Ok(Expr::Unary(UnOp::Pos, Box::new(self.power_rhs(depth + 1)?)))
+                Ok(Expr::Unary(UnOp::Pos, Box::new(self.unary(depth + 1)?)))
+            }
+            Tok::Tilde => {
+                // Bare `~` before a separator is the ignored-output
+                // placeholder (`[~, b] = f()`), not logical not.
+                if matches!(self.peek2(), Tok::Comma | Tok::RBracket | Tok::Semicolon | Tok::Newline | Tok::Eof) {
+                    self.next();
+                    return Ok(Expr::Ident("~".into()));
+                }
+                self.next();
+                Ok(Expr::Unary(UnOp::Not, Box::new(self.unary(depth + 1)?)))
+            }
+            _ => self.power(depth),
+        }
+    }
+
+    /// `^`/`.^` chains are left-associative like every M-code binary
+    /// level: `2^3^2` is `(2^3)^2`.
+    fn power(&mut self, depth: usize) -> Result<Expr, LangError> {
+        let mut base = self.postfix(depth)?;
+        loop {
+            let op = match self.peek() {
+                Tok::Caret => BinOp::Pow,
+                Tok::DotCaret => BinOp::ElemPow,
+                _ => return Ok(base),
+            };
+            self.next();
+            let exp = self.power_operand(depth)?;
+            base = Expr::Binary(op, Box::new(base), Box::new(exp));
+        }
+    }
+
+    /// Exponent of `^`/`.^`: a leading sign binds inside (`x^-2` =
+    /// `x^(-2)`), and postfix ops apply (`x.^s.d`, `x.^(0:5)'`).
+    fn power_operand(&mut self, depth: usize) -> Result<Expr, LangError> {
+        if depth > MAX_DEPTH {
+            return self.err("expression too deep");
+        }
+        match self.peek() {
+            Tok::Minus => {
+                self.next();
+                Ok(Expr::Unary(UnOp::Neg, Box::new(self.power_operand(depth + 1)?)))
+            }
+            Tok::Plus => {
+                self.next();
+                Ok(Expr::Unary(UnOp::Pos, Box::new(self.power_operand(depth + 1)?)))
             }
             Tok::Tilde => {
                 self.next();
-                Ok(Expr::Unary(UnOp::Not, Box::new(self.power_rhs(depth + 1)?)))
+                Ok(Expr::Unary(UnOp::Not, Box::new(self.power_operand(depth + 1)?)))
             }
-            _ => self.power(depth + 1),
+            _ => self.postfix(depth + 1),
         }
     }
 
@@ -1145,7 +1180,7 @@ impl Parser {
     }
 
     fn postfix(&mut self, depth: usize) -> Result<Expr, LangError> {
-        let mut e = self.unary(depth)?;
+        let mut e = self.primary(depth)?;
         loop {
             // Inside a `[…]`/`{…}` literal, a `(`/`{` preceded by
             // whitespace opens the next element — subscripts must be
@@ -1200,30 +1235,6 @@ impl Parser {
             }
         }
         Ok(e)
-    }
-
-    fn unary(&mut self, depth: usize) -> Result<Expr, LangError> {
-        match self.peek() {
-            Tok::Minus => {
-                self.next();
-                Ok(Expr::Unary(UnOp::Neg, Box::new(self.unary(depth)?)))
-            }
-            Tok::Plus => {
-                self.next();
-                Ok(Expr::Unary(UnOp::Pos, Box::new(self.unary(depth)?)))
-            }
-            Tok::Tilde => {
-                // Bare `~` before a separator is the ignored-output
-                // placeholder (`[~, b] = f()`), not logical not.
-                if matches!(self.peek2(), Tok::Comma | Tok::RBracket | Tok::Semicolon | Tok::Newline | Tok::Eof) {
-                    self.next();
-                    return Ok(Expr::Ident("~".into()));
-                }
-                self.next();
-                Ok(Expr::Unary(UnOp::Not, Box::new(self.unary(depth)?)))
-            }
-            _ => self.primary(depth),
-        }
     }
 
     fn primary(&mut self, depth: usize) -> Result<Expr, LangError> {
@@ -1674,13 +1685,28 @@ mod tests {
     }
 
     #[test]
-    fn power_rhs_field_and_right_assoc() {
+    fn power_operand_field_and_left_assoc() {
         // `x.^s.d` reads the field as the exponent.
         assert!(parse("y = x.^s.d").is_ok());
-        // `a^b^c` is right-associative: a^(b^c).
+        // `a^b^c` is left-associative like every M-code level: (a^b)^c.
         match &parse("y = a^b^c").unwrap()[0] {
-            Stmt::Assign { value: Expr::Binary(BinOp::Pow, _, e2), .. } => {
-                assert!(matches!(**e2, Expr::Binary(BinOp::Pow, _, _)));
+            Stmt::Assign { value: Expr::Binary(BinOp::Pow, e1, e2), .. } => {
+                assert!(matches!(**e1, Expr::Binary(BinOp::Pow, _, _)));
+                assert!(matches!(**e2, Expr::Ident(_)));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Unary minus binds looser than power: -a^2 is -(a^2).
+        match &parse("y = -a^2").unwrap()[0] {
+            Stmt::Assign { value: Expr::Unary(UnOp::Neg, e), .. } => {
+                assert!(matches!(**e, Expr::Binary(BinOp::Pow, _, _)));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // ... and looser than transpose: ~a' is ~(a').
+        match &parse("y = ~a'").unwrap()[0] {
+            Stmt::Assign { value: Expr::Unary(UnOp::Not, e), .. } => {
+                assert!(matches!(**e, Expr::Transpose(..)), "{e:?}");
             }
             other => panic!("unexpected {other:?}"),
         }

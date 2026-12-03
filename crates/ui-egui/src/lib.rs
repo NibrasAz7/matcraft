@@ -155,6 +155,9 @@ pub struct MatApp {
     pub raster: Rasterizer,
     /// `ui.screenshot` requests waiting for a presented frame.
     pub pending_shots: Vec<(ControlRequest, Option<String>)>,
+    /// `ui.input` batches, one frame's events each, fed to egui in order by
+    /// `raw_input_hook` — scripted pointer/wheel/modifier input for tests.
+    pub input_queue: std::collections::VecDeque<Vec<egui::Event>>,
     /// Filled by the `Screenshot` viewport-command callback.
     pub shot_slot: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<egui::ColorImage>>>>,
     control_rx: Option<Receiver<ControlRequest>>,
@@ -190,10 +193,6 @@ pub struct MatApp {
     fig_3d: std::collections::HashMap<usize, gpufig::View3d>,
     /// Cached GPU vertex lists per figure, rebuilt with `figs_dirty`.
     fig_gpu: std::collections::HashMap<usize, std::sync::Arc<gpufig::Geom>>,
-    /// Orbit origin (az, el) captured when a 3-D drag begins.
-    fig_3d_from: Option<(f64, f64)>,
-    /// Pan origin captured when a 3-D pan drag begins.
-    fig_3d_pan_from: Option<[f32; 2]>,
     /// eframe is running on the wgpu backend (G26 viewport available).
     has_wgpu: bool,
     /// View-menu toggles for the docked panels.
@@ -253,6 +252,7 @@ impl MatApp {
             session: matcraft_engine::Session::new(),
             raster: Rasterizer::new(),
             pending_shots: Vec::new(),
+            input_queue: std::collections::VecDeque::new(),
             shot_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
             control_rx: opts.control_rx,
             repl: Repl::new(),
@@ -273,8 +273,6 @@ impl MatApp {
             fig_box_from: None,
             fig_3d: std::collections::HashMap::new(),
             fig_gpu: std::collections::HashMap::new(),
-            fig_3d_from: None,
-            fig_3d_pan_from: None,
             has_wgpu: false,
             show_left: true,
             show_right: true,
@@ -694,10 +692,14 @@ impl MatApp {
     fn restore_layout(&mut self) {
         let legacy = Self::layout_path()
             .map(|path| craft_settings::LegacyFile::<MatLayout> {
-                path,
+                paths: vec![path],
                 // The field names match `layout.json`'s keys, so the old
                 // file parses as a `MatLayout` directly.
-                parse: |bytes| serde_json::from_slice::<MatLayout>(bytes).map_err(|e| e.to_string()),
+                parse: |slots| match slots.first() {
+                    Some(Ok(Some(bytes))) => serde_json::from_slice::<MatLayout>(bytes).map(|layout| (layout, Vec::new())).map_err(|e| e.to_string()),
+                    Some(Err(e)) => Err(e.to_string()),
+                    Some(Ok(None)) | None => Err("no legacy layout.json".into()),
+                },
             })
             .into_iter()
             .collect();
@@ -851,7 +853,9 @@ impl MatApp {
             }
         }
         let Some((_, bounds)) = &mut self.fig_scene else { return };
-        egui::Scene::new().zoom_range(0.05..=20.0).show(ui, bounds, |ui| {
+        // The wheel zooms here too, like the line-plot and 3-D views (egui's
+        // Scene pans on a plain wheel by default).
+        egui::Scene::new().zoom_range(0.05..=20.0).scroll_zooms(true).show(ui, bounds, |ui| {
             ui.image(egui::load::SizedTexture::new(id, size));
         });
     }
@@ -866,33 +870,31 @@ impl MatApp {
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         let cur = self.session.lang().figures().get(idx).map(|f| f.view).unwrap_or((-37.5, 30.0));
         let view3d = *self.fig_3d.entry(idx).or_default();
-        if resp.drag_started_by(egui::PointerButton::Primary) || resp.drag_started_by(egui::PointerButton::Secondary) {
-            self.fig_3d_from = Some((cur.0, cur.1));
-            self.fig_3d_pan_from = Some(view3d.pan);
-        }
-        let mut next_view = cur;
+        // `drag_delta` is this frame's pointer motion, so both gestures add
+        // it to the current state; a resting pointer leaves the view still.
+        let d = resp.drag_delta();
         let shift = ui.input(|i| i.modifiers.shift);
-        if resp.dragged_by(egui::PointerButton::Primary) && !shift {
-            let (az0, el0) = self.fig_3d_from.unwrap_or(cur);
-            let d = resp.drag_delta();
-            next_view = (az0 + f64::from(d.x) * 0.5, (el0 - f64::from(d.y) * 0.5).clamp(-90.0, 90.0));
-        }
-        if (resp.dragged_by(egui::PointerButton::Secondary) || (shift && resp.dragged_by(egui::PointerButton::Primary))) && rect.height() > 0.0 {
-            let d = resp.drag_delta();
-            let base = self.fig_3d_pan_from.unwrap_or(view3d.pan);
-            let pan = [base[0] + d.x * 2.0 / rect.width().max(1.0), base[1] - d.y * 2.0 / rect.height().max(1.0)];
-            self.fig_3d.entry(idx).or_default().pan = pan;
-        }
-        if next_view != cur {
+        let orbit = resp.dragged_by(egui::PointerButton::Primary) && !shift;
+        let pan = resp.dragged_by(egui::PointerButton::Secondary) || (shift && resp.dragged_by(egui::PointerButton::Primary));
+        if orbit && d != egui::Vec2::ZERO {
+            // The scene turns with the pointer, like grabbing it: dragging
+            // right lowers the azimuth, dragging down raises the camera.
+            let next = ((cur.0 - f64::from(d.x) * 0.5) % 360.0, (cur.1 + f64::from(d.y) * 0.5).clamp(-90.0, 90.0));
             if let Some(f) = self.session.lang_mut().figures_mut().get_mut(idx) {
-                f.view = next_view;
+                f.view = next;
             }
+        }
+        if pan && d != egui::Vec2::ZERO && rect.width() > 0.0 && rect.height() > 0.0 {
+            let p = &mut self.fig_3d.entry(idx).or_default().pan;
+            p[0] += d.x * 2.0 / rect.width();
+            p[1] -= d.y * 2.0 / rect.height();
         }
         if resp.hovered() {
             let dy = ui.input(|i| i.smooth_scroll_delta.y);
             if dy != 0.0 {
+                // Exponential so a notch out undoes a notch in (~17 % each).
                 let z = self.fig_3d.entry(idx).or_default();
-                z.zoom = (z.zoom * (1.0 + dy * 0.001)).clamp(0.05, 20.0);
+                z.zoom = (z.zoom * (dy * 0.004).exp()).clamp(0.05, 20.0);
             }
         }
         if zoom_k != 0.0 {
@@ -912,31 +914,79 @@ impl MatApp {
             }
         }
         let Some(geom) = self.fig_gpu.get(&idx).cloned() else { return };
-        let aspect = (rect.width() / rect.height().max(1.0)).max(1e-3);
-        let cb = gpufig::GpuFig { geom: geom.clone(), az: azel.0, el: azel.1, view: view3d, aspect };
-        ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, cb));
-        // Tick labels on the three near-camera box edges — same edge
-        // selection as `to_svg` — painted over the GPU output.
-        let (_, _, cdir) = gpufig::view_basis(azel.0, azel.1);
+        let lang = self.session.lang();
+        let Some(fig) = lang.figures().get(idx) else { return };
+        // Same layout as the export: a strip for the title above and one for
+        // the colorbar on the right; the GPU scene fills the rest.
+        let top = if fig.title.is_some() { 30.0 } else { 0.0 };
+        let right = if matplot::has_colorbar(fig) { 64.0 } else { 0.0 };
+        let plot = egui::Rect::from_min_max(rect.min + egui::vec2(0.0, top), rect.max - egui::vec2(right, 0.0));
+        if plot.width() < 8.0 || plot.height() < 8.0 {
+            return;
+        }
+        let aspect = (plot.width() / plot.height().max(1.0)).max(1e-3);
+        let cb = gpufig::GpuFig { geom: geom.clone(), az: azel.0, el: azel.1, view: view3d, aspect, size: [plot.width(), plot.height()] };
+        ui.painter().add(egui_wgpu::Callback::new_paint_callback(plot, cb));
+        // Overlays are clipped to the figure area, so a zoomed or panned
+        // scene never paints labels over neighbouring panels.
+        let painter = ui.painter_at(rect);
+        let ink = ui.visuals().text_color();
         let [x0, x1, y0, y1, z0, z1] = geom.bounds;
-        let (xn_e, yn_e) = (if cdir[0] > 0.0 { x1 } else { x0 }, if cdir[1] > 0.0 { y1 } else { y0 });
         let norm = |v: f64, lo: f64, hi: f64| (v - (lo + hi) / 2.0) / (hi - lo).abs().max(f64::EPSILON) * 2.0;
-        let px_of = |x: f64, y: f64, z: f64| {
+        let px = |x: f64, y: f64, z: f64| {
             let n = (norm(x, x0, x1), norm(y, y0, y1), norm(z, z0, z1));
             let (nx, ny) = gpufig::to_ndc(azel.0, azel.1, view3d, aspect, n);
-            egui::pos2(rect.center().x + nx * rect.width() / 2.0, rect.center().y - ny * rect.height() / 2.0)
+            (f64::from(plot.center().x + nx * plot.width() / 2.0), f64::from(plot.center().y - ny * plot.height() / 2.0))
         };
-        let label = |ui: &egui::Ui, p: egui::Pos2, s: String, off: egui::Vec2| {
-            ui.painter().text(p + off, egui::Align2::CENTER_CENTER, s, egui::FontId::proportional(10.0), ui.visuals().text_color());
-        };
-        for tv in matplot::ticks(x0, x1, 4) {
-            label(ui, px_of(tv, yn_e, z0), matplot::tick_label(tv), egui::vec2(0.0, 12.0));
+        for l in matplot::labels3d(fig, geom.bounds, &px) {
+            let font = egui::FontId::proportional(if l.name { 13.0 } else { 10.0 });
+            let galley = painter.layout_no_wrap(l.text.clone(), font, ink);
+            let size = galley.size();
+            // `labels3d` positions follow SVG's text baseline; centre on it.
+            let c = egui::pos2(l.x as f32, l.y as f32 - if l.name { 4.0 } else { 3.5 });
+            let left = match l.anchor {
+                matplot::Anchor::Start => c.x,
+                matplot::Anchor::Middle => c.x - size.x / 2.0,
+                matplot::Anchor::End => c.x - size.x,
+            };
+            let mut shape = egui::epaint::TextShape::new(egui::pos2(left, c.y - size.y / 2.0), galley, ink);
+            if l.vertical {
+                shape = shape.with_angle_and_anchor(-std::f32::consts::FRAC_PI_2, egui::Align2::CENTER_CENTER);
+            }
+            painter.add(shape);
         }
-        for tv in matplot::ticks(y0, y1, 4) {
-            label(ui, px_of(xn_e, tv, z0), matplot::tick_label(tv), egui::vec2(0.0, 12.0));
+        if let Some(t) = &fig.title {
+            painter.text(egui::pos2(rect.center().x, rect.top() + 15.0), egui::Align2::CENTER_CENTER, t, egui::FontId::proportional(15.0), ink);
         }
-        for tv in matplot::ticks(z0, z1, 5) {
-            label(ui, px_of(xn_e, yn_e, tv), matplot::tick_label(tv), egui::vec2(-14.0, 0.0));
+        if right > 0.0 {
+            // Colorbar: a vertical strip of the colormap with nice ticks.
+            let (cl, ch) = matplot::caxis(fig);
+            let span = (ch - cl).abs().max(f64::EPSILON);
+            let bar =
+                egui::Rect::from_min_max(egui::pos2(plot.right() + 10.0, plot.top() + 10.0), egui::pos2(plot.right() + 24.0, plot.bottom() - 10.0));
+            let steps = 48;
+            for k in 0..steps {
+                let t0 = k as f32 / steps as f32;
+                let t1 = (k + 1) as f32 / steps as f32;
+                let c = fig.cmap.map(f64::from((t0 + t1) / 2.0));
+                let seg = egui::Rect::from_min_max(
+                    egui::pos2(bar.left(), bar.bottom() - t1 * bar.height()),
+                    egui::pos2(bar.right(), bar.bottom() - t0 * bar.height()),
+                );
+                painter.rect_filled(seg.expand(0.3), 0.0, egui::Color32::from_rgb(c.0, c.1, c.2));
+            }
+            painter.rect_stroke(bar, 0.0, egui::Stroke::new(0.6, ink), egui::StrokeKind::Outside);
+            for tv in matplot::ticks(cl, ch, 6) {
+                let y = bar.bottom() - ((tv - cl) / span) as f32 * bar.height();
+                painter.line_segment([egui::pos2(bar.right() - 3.0, y), egui::pos2(bar.right(), y)], egui::Stroke::new(0.6, ink));
+                painter.text(
+                    egui::pos2(bar.right() + 4.0, y),
+                    egui::Align2::LEFT_CENTER,
+                    matplot::tick_label(tv),
+                    egui::FontId::proportional(10.0),
+                    ink,
+                );
+            }
         }
     }
 
@@ -956,7 +1006,10 @@ impl MatApp {
 
         // The axes rectangle in display space: SVG-space rect scaled by the
         // fit factor.
-        let (ax, ay, aw, ah) = matplot::axes_rect();
+        let (ax, ay, aw, ah) = match self.session.lang().figures().get(idx) {
+            Some(f) => matplot::axes_rect(f),
+            None => matplot::axes_rect(&matplot::Figure::new()),
+        };
         let s = img.width() / sw;
         let axr = egui::Rect::from_min_size(img.min + egui::vec2(ax as f32 * s, ay as f32 * s), egui::vec2(aw as f32 * s, ah as f32 * s));
         if axr.width() < 4.0 || axr.height() < 4.0 {
@@ -1017,7 +1070,11 @@ impl MatApp {
         } else if box_drag {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ZoomIn);
             if let Some(hp) = resp.interact_pointer_pos() {
-                let from = self.fig_box_from.get_or_insert(hp);
+                // Anchor the band where the button went down: egui only
+                // reports a drag once the pointer has moved past a
+                // threshold, so the first dragged position is already off.
+                let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(hp);
+                let from = self.fig_box_from.get_or_insert(origin);
                 let r = egui::Rect::from_two_pos(*from, hp).intersect(axr);
                 ui.painter().rect_stroke(r, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0x00, 0x72, 0xBD)), egui::StrokeKind::Outside);
             }
@@ -1060,6 +1117,9 @@ impl MatApp {
             let mut marker: Option<egui::Pos2> = None;
             if let Some(fig) = self.session.lang().figures().get(idx) {
                 let mut best = f32::INFINITY;
+                // Right-axis (`yyaxis right`) values sit on the left axis
+                // scale through the same mapping the renderer uses.
+                let right = matplot::right_limits(fig).filter(|r| r.1 > r.0);
                 for s in &fig.series {
                     if !matches!(
                         s.kind,
@@ -1075,12 +1135,16 @@ impl MatApp {
                     if s.x.len() > 100_000 {
                         continue;
                     }
+                    let on_right = right.filter(|_| s.right);
                     for (px, py) in s.x.iter().zip(s.y.iter()) {
-                        let (txv, tyv) = (if xlog { px.log10() } else { *px }, if ylog { py.log10() } else { *py });
+                        let (txv, tyv) = (if xlog { px.log10() } else { *px }, if ylog && on_right.is_none() { py.log10() } else { *py });
                         if !txv.is_finite() || !tyv.is_finite() {
                             continue;
                         }
-                        let pos = to_px(txv, tyv);
+                        let pos = match on_right {
+                            Some((r0, r1)) => to_px(txv, y0 + (tyv - r0) / (r1 - r0) * span_y),
+                            None => to_px(txv, tyv),
+                        };
                         let d = hp.distance(pos);
                         if d < best {
                             best = d;
@@ -1116,13 +1180,25 @@ impl MatApp {
                 // `xlim([hi lo])` is how the interp stores XDir='reverse'.
                 let (la, lb) = if xrev { (b, a) } else { (a, b) };
                 let (lc, ld) = if yrev { (d, c) } else { (c, d) };
-                let code = format!(
+                let mut code = format!(
                     "xlim([{:.6e} {:.6e}]); ylim([{:.6e} {:.6e}])",
                     to_data(la, xlog),
                     to_data(lb, xlog),
                     to_data(lc, ylog),
                     to_data(ld, ylog)
                 );
+                // Two y axes move together: the right axis takes the same
+                // pan and zoom as the left one.
+                let yy = self.session.lang().figures().get(idx).and_then(|f| Some((f.yy.as_ref()?.right_active, matplot::right_limits(f)?)));
+                if let Some((right_active, (r0, r1))) = yy {
+                    let k = (r1 - r0) / span_y;
+                    code = format!(
+                        "yyaxis left; {code}; yyaxis right; ylim([{:.6e} {:.6e}]); yyaxis {}",
+                        r0 + (c - y0) * k,
+                        r0 + (d - y0) * k,
+                        if right_active { "right" } else { "left" }
+                    );
+                }
                 let _ = self.exec_command("eval.line", json!({"code": code}));
             }
         }
@@ -1139,14 +1215,19 @@ impl MatApp {
                 ui.weak("(variable no longer exists)");
                 return;
             };
-            // Sparse matrices edit through the dense grid (writes land via
-            // `name(r,c) = …`, which keeps the sparse class).
+            // Sparse, integer and logical arrays edit through the dense
+            // grid (writes land via `name(r,c) = …`, which keeps the class).
             let sparse_full;
-            let v = if let matlang::Value::Sparse(s) = v {
-                sparse_full = matlang::Value::Mat(s.full());
-                &sparse_full
-            } else {
-                v
+            let v = match v {
+                matlang::Value::Sparse(s) => {
+                    sparse_full = matlang::Value::Mat(s.full());
+                    &sparse_full
+                }
+                matlang::Value::Typed(t) => {
+                    sparse_full = matlang::Value::Mat(t.m.clone());
+                    &sparse_full
+                }
+                v => v,
             };
             match v {
                 matlang::Value::Mat(m) => {
@@ -1255,7 +1336,7 @@ impl MatApp {
                     }
                 }
                 // Sparse was materialized to dense above — never reached.
-                matlang::Value::Sparse(_) => {}
+                matlang::Value::Sparse(_) | matlang::Value::Typed(_) => {}
                 matlang::Value::Struct(m) => {
                     if m.is_scalar() {
                         ui.weak("struct — field list (read-only; edit via s.field = …):");
@@ -1288,7 +1369,35 @@ fn same_path(a: &str, b: &str) -> bool {
     a == b || a.replace('\\', "/") == b.replace('\\', "/")
 }
 
+/// When the root window was asked to close and nothing this frame cancelled
+/// it (the unsaved-buffers prompt sends `CancelClose`), quit through the
+/// platform's own path where it has one (macOS `terminate:`), keeping the
+/// window open for that quit to close. Elsewhere `craft_quit::quit` returns
+/// `false` and eframe closes the window as usual. Call last in `logic`.
+fn route_close_through_platform_quit(ctx: &egui::Context) {
+    if ctx.viewport_id() != egui::ViewportId::ROOT || !ctx.input(|i| i.viewport().close_requested()) {
+        return;
+    }
+    if ctx.viewport(|v| v.commands.contains(&egui::ViewportCommand::CancelClose)) {
+        return;
+    }
+    if craft_quit::quit() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+    }
+}
+
 impl eframe::App for MatApp {
+    /// Scripted input from `ui.input`: one queued batch per frame, after the
+    /// real events, so a drag sent as press/move/release spans frames.
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Some(batch) = self.input_queue.pop_front() {
+            raw_input.events.extend(batch);
+        }
+        if !self.input_queue.is_empty() {
+            ctx.request_repaint();
+        }
+    }
+
     /// Non-painting work: control requests, screenshot replies, figure
     /// texture refresh. Runs before `ui`, also while the window is hidden.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
@@ -1380,7 +1489,7 @@ impl eframe::App for MatApp {
         }
         // Last, so it sees our `CancelClose`: where the platform has its own
         // quit (macOS) the window close is routed through it.
-        craft_quit::on_close_request(ctx);
+        route_close_through_platform_quit(ctx);
         // Keep the app live while control requests may arrive.
         if self.control_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
@@ -2081,5 +2190,216 @@ mod tests {
         let links = repl::find_links(&app.repl.scrollback);
         assert!(links.iter().any(|l| l.file.ends_with("matcraft_echo_link_test.m") && l.line == 1));
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    /// Headless driver for the 3-D figure viewport: one egui frame per call,
+    /// with the given input events, 1/60 s apart.
+    struct Drive3d {
+        ctx: egui::Context,
+        t: f64,
+    }
+
+    impl Drive3d {
+        fn new(app: &mut MatApp) -> Self {
+            let _ = app.exec_command("eval.line", json!({"code": "surf(peaks(12))"}));
+            Drive3d { ctx: egui::Context::default(), t: 0.0 }
+        }
+
+        fn frame(&mut self, app: &mut MatApp, events: Vec<egui::Event>) {
+            self.t += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                time: Some(self.t),
+                predicted_dt: 1.0 / 60.0,
+                events,
+                ..Default::default()
+            };
+            let mut out = self.ctx.run_ui(input, |ui| app.figure_3d(ui, 0, 0.0, false));
+            // No renderer here: drop the font-atlas upload on purpose.
+            out.textures_delta.clear();
+        }
+
+        fn press(&mut self, app: &mut MatApp, button: egui::PointerButton, pressed: bool, p: egui::Pos2) {
+            self.frame(app, vec![egui::Event::PointerButton { pos: p, button, pressed, modifiers: egui::Modifiers::NONE }]);
+        }
+    }
+
+    /// Right-drag a box zoom over `plot(0:10, (0:10).^2)` from (300, 250)
+    /// through `path` and release; returns the new `[xlim ylim]`.
+    fn box_zoom(path: &[egui::Pos2]) -> Vec<f64> {
+        let app = box_zoom_on("plot(0:10, (0:10).^2)", path);
+        let fig = &app.session.lang().figures()[0];
+        let [x, y, _] = matplot::axis_limits(fig);
+        vec![x.0, x.1, y.0, y.1]
+    }
+
+    /// Run `code`, then right-drag a box zoom from (300, 250) through
+    /// `path` over its figure and release.
+    fn box_zoom_on(code: &str, path: &[egui::Pos2]) -> MatApp {
+        let mut app = MatApp::with_options(MatAppOptions::default());
+        let _ = app.exec_command("eval.line", json!({"code": code}));
+        let ctx = egui::Context::default();
+        let mut t = 0.0;
+        let mut frame = |app: &mut MatApp, events: Vec<egui::Event>| {
+            t += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                time: Some(t),
+                predicted_dt: 1.0 / 60.0,
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let view = app.session.lang().figures().first().map(|f| XyView {
+                    xlog: f.xlog,
+                    ylog: f.ylog,
+                    xrev: f.xrev,
+                    yrev: f.yrev,
+                    lim: matplot::view_limits(f),
+                });
+                if let Some(v) = view {
+                    app.figure_xy(ui, 0, egui::TextureId::default(), v, 0.0, false);
+                }
+            });
+            out.textures_delta.clear();
+        };
+        let button = |p: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let p0 = egui::pos2(300.0, 250.0);
+        frame(&mut app, vec![egui::Event::PointerMoved(p0)]);
+        frame(&mut app, vec![button(p0, true)]);
+        for &p in path {
+            frame(&mut app, vec![egui::Event::PointerMoved(p)]);
+        }
+        let end = path.last().copied().unwrap_or(p0);
+        frame(&mut app, vec![button(end, false)]);
+        frame(&mut app, Vec::new());
+        app
+    }
+
+    #[test]
+    fn box_zoom_moves_both_y_axes_together() {
+        let app = box_zoom_on("plot(0:10, 0:10); yyaxis right; plot(0:10, 100:-10:0); yyaxis left;", &[egui::pos2(500.0, 400.0)]);
+        let fig = &app.session.lang().figures()[0];
+        let (l, r) = (matplot::axis_limits(fig)[1], matplot::right_limits(fig).unwrap());
+        // Same fractions of the old ranges ([-0.4 10.4] and [-4 104]).
+        let (fl, fr) = ((l.0 + 0.4) / 10.8, (r.0 + 4.0) / 108.0);
+        assert!((fl - fr).abs() < 1e-6 && l.1 - l.0 < 10.0, "{l:?} {r:?}");
+        assert!(((l.1 + 0.4) / 10.8 - (r.1 + 4.0) / 108.0).abs() < 1e-6, "{l:?} {r:?}");
+        // The side that was current stays current.
+        assert_eq!(fig.yy.as_ref().map(|y| y.right_active), Some(false));
+    }
+
+    #[test]
+    fn box_zoom_starts_where_the_button_went_down() {
+        let end = egui::pos2(500.0, 400.0);
+        // The band must not depend on how far the pointer had moved when
+        // egui first reported the drag.
+        let fine = box_zoom(&[egui::pos2(303.0, 252.0), egui::pos2(310.0, 258.0), egui::pos2(400.0, 320.0), end]);
+        let coarse = box_zoom(&[egui::pos2(360.0, 290.0), egui::pos2(430.0, 350.0), end]);
+        assert!(fine.iter().zip(&coarse).all(|(a, b)| (a - b).abs() < 1e-9), "{fine:?} vs {coarse:?}");
+        // And it did zoom in.
+        assert!(fine[1] - fine[0] < 10.0 && fine[3] - fine[2] < 100.0, "{fine:?}");
+    }
+
+    fn view_of(app: &MatApp) -> (f64, f64) {
+        app.session.lang().figures().first().map(|f| f.view).unwrap_or_default()
+    }
+
+    #[test]
+    fn orbit_drag_accumulates_and_holds_when_the_pointer_stops() {
+        let mut app = MatApp::with_options(MatAppOptions::default());
+        let mut d = Drive3d::new(&mut app);
+        let start = view_of(&app);
+        let p0 = egui::pos2(400.0, 300.0);
+        d.frame(&mut app, vec![egui::Event::PointerMoved(p0)]);
+        d.press(&mut app, egui::PointerButton::Primary, true, p0);
+        d.frame(&mut app, vec![egui::Event::PointerMoved(egui::pos2(440.0, 280.0))]);
+        let first = view_of(&app);
+        assert_ne!(first, start, "a 40 px drag must rotate the camera");
+        // The pointer rests: the camera must stay where the drag left it
+        // (it used to snap back to the drag start every still frame).
+        d.frame(&mut app, Vec::new());
+        d.frame(&mut app, Vec::new());
+        assert_eq!(view_of(&app), first);
+        // Further motion keeps going the same way.
+        d.frame(&mut app, vec![egui::Event::PointerMoved(egui::pos2(480.0, 260.0))]);
+        let second = view_of(&app);
+        assert!(second.0 < first.0 && first.0 < start.0, "dragging right turns the scene with the pointer: {start:?} {first:?} {second:?}");
+        assert!(second.1 < first.1 && first.1 < start.1, "dragging up lowers the camera: {start:?} {first:?} {second:?}");
+        d.press(&mut app, egui::PointerButton::Primary, false, egui::pos2(480.0, 260.0));
+        d.frame(&mut app, Vec::new());
+        assert_eq!(view_of(&app), second);
+    }
+
+    #[test]
+    fn pan_drag_accumulates_and_holds_when_the_pointer_stops() {
+        let mut app = MatApp::with_options(MatAppOptions::default());
+        let mut d = Drive3d::new(&mut app);
+        let p0 = egui::pos2(400.0, 300.0);
+        d.frame(&mut app, vec![egui::Event::PointerMoved(p0)]);
+        d.press(&mut app, egui::PointerButton::Secondary, true, p0);
+        d.frame(&mut app, vec![egui::Event::PointerMoved(egui::pos2(440.0, 300.0))]);
+        let first = app.fig_3d.get(&0).copied().unwrap_or_default().pan;
+        assert!(first[0] > 0.0, "dragging right moves the scene right: {first:?}");
+        d.frame(&mut app, Vec::new());
+        assert_eq!(app.fig_3d.get(&0).copied().unwrap_or_default().pan, first);
+        d.frame(&mut app, vec![egui::Event::PointerMoved(egui::pos2(480.0, 340.0))]);
+        let second = app.fig_3d.get(&0).copied().unwrap_or_default().pan;
+        assert!(second[0] > first[0] && second[1] < first[1], "{first:?} -> {second:?}");
+        // Orbiting is the primary button's job; a pan leaves the camera alone.
+        assert_eq!(view_of(&app), (-37.5, 30.0));
+    }
+
+    #[test]
+    fn new_surface_options_orbit_in_the_3d_viewport() {
+        // Colour data, a mesh, edge and face options: the viewport still
+        // draws and orbits them.
+        let mut app = MatApp::with_options(MatAppOptions::default());
+        let _ = app.exec_command(
+            "eval.line",
+            json!({"code": "[X, Y] = meshgrid(1:8); mesh(X, Y, peaks(8)); hold on; surf(X, Y, peaks(8) + 9, X, 'EdgeColor', 'none'); surf(X, Y, peaks(8) - 9, 'FaceColor', 'none');"}),
+        );
+        let mut d = Drive3d { ctx: egui::Context::default(), t: 0.0 };
+        let p0 = egui::pos2(400.0, 300.0);
+        d.frame(&mut app, vec![egui::Event::PointerMoved(p0)]);
+        d.press(&mut app, egui::PointerButton::Primary, true, p0);
+        d.frame(&mut app, vec![egui::Event::PointerMoved(egui::pos2(460.0, 330.0))]);
+        d.press(&mut app, egui::PointerButton::Primary, false, egui::pos2(460.0, 330.0));
+        d.frame(&mut app, Vec::new());
+        assert_ne!(view_of(&app), (-37.5, 30.0));
+        let fig = &app.session.lang().figures()[0];
+        assert_eq!(fig.series.len(), 3);
+        assert!(!fig.series[1].cdata.is_empty() && fig.series[2].face.no_face);
+    }
+
+    #[test]
+    fn scroll_zooms_the_3d_viewport() {
+        let mut app = MatApp::with_options(MatAppOptions::default());
+        let mut d = Drive3d::new(&mut app);
+        d.frame(&mut app, vec![egui::Event::PointerMoved(egui::pos2(400.0, 300.0))]);
+        let wheel = |dy: f32| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, dy),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        };
+        d.frame(&mut app, vec![wheel(1.0)]);
+        for _ in 0..30 {
+            d.frame(&mut app, Vec::new());
+        }
+        let zin = app.fig_3d.get(&0).copied().unwrap_or_default().zoom;
+        assert!(zin > 1.05, "one wheel notch up zooms in noticeably: {zin}");
+        d.frame(&mut app, vec![wheel(-1.0)]);
+        for _ in 0..30 {
+            d.frame(&mut app, Vec::new());
+        }
+        let zout = app.fig_3d.get(&0).copied().unwrap_or_default().zoom;
+        assert!((zout - 1.0).abs() < 1e-3, "a notch down undoes a notch up: {zout}");
     }
 }

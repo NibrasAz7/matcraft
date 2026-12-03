@@ -5,10 +5,30 @@
 //! windowing — the interactive wgpu viewer lands later and consumes the
 //! same model.
 
+/// The right-hand y axis of `yyaxis`. Series with `right` set are drawn
+/// against it; everything else uses the left axis.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct YyAxes {
+    /// `yyaxis right` is current: new series, `ylim` and `ylabel` go to
+    /// the right axis.
+    pub right_active: bool,
+    /// Explicit right-axis limits; automatic when `None`.
+    pub ylim_right: Option<(f64, f64)>,
+    /// Right-axis name.
+    pub ylabel_right: Option<String>,
+}
+
 /// One plotted data set.
 #[derive(Debug, Clone)]
 pub struct Series {
     pub kind: SeriesKind,
+    /// Drawn against the right-hand y axis (`yyaxis right`).
+    pub right: bool,
+    /// Triangle mesh kinds: vertex indices (0-based) of each triangle.
+    pub tris: Vec<[usize; 3]>,
+    /// Polygons split into triangles: per triangle, which edges (bits 0,
+    /// 1, 2 for 0-1, 1-2, 2-0) lie on the polygon's outline; empty = all.
+    pub tri_edges: Vec<u8>,
     /// Point x-coords — or column coordinates for grid kinds (len `zshape.1`).
     pub x: Vec<f64>,
     /// Point y-coords — or row coordinates for grid kinds (len `zshape.0`).
@@ -19,7 +39,9 @@ pub struct Series {
     pub z: Vec<f64>,
     /// Grid `(rows, cols)` for `imagesc`/`contour`/`surf`/`mesh`; `(0,0)` otherwise.
     pub zshape: (usize, usize),
-    /// Explicit `contour` levels; empty = auto levels.
+    /// Explicit `contour` levels; empty = auto levels. Triangle meshes:
+    /// `[z]` sorts their triangles for painting as if all at height `z`
+    /// (`waterfall`'s vertical curtains, ordered by their base).
     pub levels: Vec<f64>,
     /// `pie` slice labels.
     pub labels: Vec<String>,
@@ -32,15 +54,72 @@ pub struct Series {
     pub colors: Vec<Rgb>,
     /// `quiver`/`quiver3` vectors paired with `x`/`y`/`z` bases.
     pub vectors: Vec<(f64, f64, f64)>,
+    /// `bar`/`barh` layout: grouping, stacking base and width.
+    pub bar: BarLayout,
+    /// `patch`/`fill` face and edge styling; marker faces for point kinds.
+    pub face: FaceStyle,
+    /// Per-point marker areas in points² (`scatter`'s size data); empty =
+    /// the series marker size.
+    pub sizes: Vec<f64>,
+    /// Colour data for a surface given apart from its heights
+    /// (`surf(X, Y, Z, C)`), laid out like `z`; empty = colour by `z`.
+    pub cdata: Vec<f64>,
     pub spec: LineSpec,
 }
 
+/// Face and edge of a `patch`/`fill` polygon. The face takes the series
+/// colour; MATLAB draws the edge black unless `EdgeColor` says otherwise.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FaceStyle {
+    /// `FaceColor 'none'`: outline only.
+    pub no_face: bool,
+    /// `EdgeColor 'none'`: no outline.
+    pub no_edge: bool,
+    /// `EdgeColor` (default black).
+    pub edge: Option<Rgb>,
+    /// `FaceAlpha` in [0, 1] (default opaque).
+    pub alpha: Option<f64>,
+    /// Markers are filled with their own colour (`scatter(..., 'filled')`);
+    /// MATLAB draws them hollow by default.
+    pub marker_fill: bool,
+}
+
+/// How a `bar`/`barh` series sits in its slot.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BarLayout {
+    /// `(series index, series count)` for the columns of one `bar(Y)` call:
+    /// drawn side by side (MATLAB groups one call's columns; bars added
+    /// under `hold on` overlay).
+    pub group: Option<(usize, usize)>,
+    /// Per-point bottom for `'stacked'` bars (empty: the zero baseline).
+    pub base: Vec<f64>,
+    /// `BarWidth`: the fraction of the slot a lone bar fills (default 0.8).
+    pub width: Option<f64>,
+}
+
 impl Series {
+    /// Colour value of grid point `i`: the separate colour data when the
+    /// surface has it, else the height.
+    pub fn cval(&self, i: usize) -> Option<f64> {
+        if self.cdata.is_empty() {
+            self.z.get(i).copied()
+        } else {
+            self.cdata.get(i).copied()
+        }
+    }
+
     /// True for kinds drawn by the 3-D projected path.
     pub fn is_3d(&self) -> bool {
         matches!(
             self.kind,
-            SeriesKind::Line3 | SeriesKind::Mesh | SeriesKind::Surf | SeriesKind::Contour3 | SeriesKind::Contour3Base | SeriesKind::Quiver3
+            SeriesKind::Line3
+                | SeriesKind::Mesh
+                | SeriesKind::Surf
+                | SeriesKind::Contour3
+                | SeriesKind::Contour3Base
+                | SeriesKind::Quiver3
+                | SeriesKind::TriSurf
+                | SeriesKind::TriMesh
         )
     }
 }
@@ -93,6 +172,25 @@ pub enum SeriesKind {
     /// `imshow`-class true-color image: `zshape` = (rows, cols), `rgba`
     /// carries row-major RGBA8 pixels.
     ImageRgb,
+    /// `patch`/`fill` — a closed polygon through the points, filled with
+    /// the series colour and styled by `face`.
+    Patch,
+    /// `trisurf`, `isosurface`, 3-D `patch`: triangles (`tris`) over the
+    /// vertices `x`/`y`/`z`, coloured like `surf`.
+    TriSurf,
+    /// `trimesh`: the triangles' edges over white faces, like `mesh`.
+    TriMesh,
+}
+
+/// `shading` mode for `surf`: MATLAB's default `faceted` draws dark edges
+/// around flat-coloured faces, `flat` drops the edges, `interp` blends the
+/// colour across each face from its corners.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Shading {
+    #[default]
+    Faceted,
+    Flat,
+    Interp,
 }
 
 /// Dash pattern from a line spec like `'r--o'`.
@@ -159,6 +257,12 @@ pub struct LineSpec {
     /// `'FontSize'` value in px — consumed by `Text` series today;
     /// reserved as the `'MarkerSize'` carrier for point kinds.
     pub size: Option<f64>,
+    /// `'MarkerFaceColor'`: fills the markers (MATLAB draws them hollow).
+    pub marker_face: Option<Rgb>,
+    /// `text`'s `'HorizontalAlignment'` (default left, i.e. `Start`).
+    pub align: Option<Anchor>,
+    /// `'LineWidth'` in points (MATLAB's default is 0.5).
+    pub width: Option<f64>,
 }
 
 impl Default for LineSpec {
@@ -169,23 +273,24 @@ impl Default for LineSpec {
 
 impl LineSpec {
     pub fn new() -> Self {
-        LineSpec { color: None, dash: DashStyle::Solid, marker: None, size: None }
+        LineSpec { color: None, dash: DashStyle::Solid, marker: None, size: None, marker_face: None, align: None, width: None }
     }
 
     /// Parse a MATLAB-style spec string. Unknown characters are ignored.
     pub fn parse(s: &str) -> Self {
-        let mut out = LineSpec { color: None, dash: DashStyle::Solid, marker: None, size: None };
+        let mut out = LineSpec { color: None, dash: DashStyle::Solid, marker: None, size: None, marker_face: None, align: None, width: None };
         let mut saw_dash = false;
         let cs: Vec<char> = s.chars().collect();
         let mut i = 0;
         while let Some(&c) = cs.get(i) {
             match c {
-                'b' => out.color = Some(CYCLE[0]),
-                'r' => out.color = Some(Rgb(0xA2, 0x14, 0x2F)),
-                'g' => out.color = Some(Rgb(0x00, 0x80, 0x00)),
-                'c' => out.color = Some(CYCLE[5]),
-                'm' => out.color = Some(CYCLE[3]),
-                'y' => out.color = Some(CYCLE[2]),
+                // The documented ColorSpec letters are the pure RGB colours.
+                'b' => out.color = Some(Rgb(0x00, 0x00, 0xFF)),
+                'r' => out.color = Some(Rgb(0xFF, 0x00, 0x00)),
+                'g' => out.color = Some(Rgb(0x00, 0xFF, 0x00)),
+                'c' => out.color = Some(Rgb(0x00, 0xFF, 0xFF)),
+                'm' => out.color = Some(Rgb(0xFF, 0x00, 0xFF)),
+                'y' => out.color = Some(Rgb(0xFF, 0xFF, 0x00)),
                 'k' => out.color = Some(Rgb(0x00, 0x00, 0x00)),
                 'w' => out.color = Some(Rgb(0xFF, 0xFF, 0xFF)),
                 '-' => {
@@ -256,6 +361,18 @@ pub struct Axes {
     pub colorbar: bool,
     /// `lighting flat|gouraud` — Lambert-shade surf faces.
     pub lighting: bool,
+    /// `shading faceted|flat|interp` — how surf faces and edges are coloured.
+    pub shading: Shading,
+    /// `axis off` (and `imshow`): no ticks, box or axis labels; the title stays.
+    pub axis_off: bool,
+    /// Polar axes (`polarplot`, `compass`): `(outer radius, ring step)` of
+    /// the circular grid drawn under the data.
+    pub polar: Option<(f64, f64)>,
+    /// `yyaxis`: a second y axis on the right.
+    pub yy: Option<YyAxes>,
+    /// `axis equal`/`axis image` (and `imshow`): one data unit is as long on
+    /// x as on y — the axes box shrinks to the data's aspect ratio.
+    pub equal_aspect: bool,
     /// `axis ij`/`imagesc`/`ylim([hi lo])` — y axis increases downward.
     pub yrev: bool,
     /// `xlim([hi lo])` — x axis increases leftward.
@@ -293,10 +410,15 @@ impl Axes {
         f.xlog = self.xlog;
         f.ylog = self.ylog;
         f.view = self.view;
-        f.cmap = self.cmap;
+        f.cmap = self.cmap.clone();
         f.clim = self.clim;
         f.colorbar = self.colorbar;
         f.lighting = self.lighting;
+        f.shading = self.shading;
+        f.axis_off = self.axis_off;
+        f.polar = self.polar;
+        f.yy = self.yy.clone();
+        f.equal_aspect = self.equal_aspect;
         f.yrev = self.yrev;
         f.xrev = self.xrev;
         f.boxed = self.boxed;
@@ -334,6 +456,11 @@ impl Default for Axes {
             clim: None,
             colorbar: false,
             lighting: false,
+            shading: Shading::Faceted,
+            axis_off: false,
+            polar: None,
+            yy: None,
+            equal_aspect: false,
             yrev: false,
             xrev: false,
             boxed: true,
@@ -399,6 +526,18 @@ pub struct Figure {
     pub colorbar: bool,
     /// `lighting flat|gouraud` — Lambert-shade surf faces.
     pub lighting: bool,
+    /// `shading faceted|flat|interp` — how surf faces and edges are coloured.
+    pub shading: Shading,
+    /// `axis off` (and `imshow`): no ticks, box or axis labels; the title stays.
+    pub axis_off: bool,
+    /// Polar axes (`polarplot`, `compass`): `(outer radius, ring step)` of
+    /// the circular grid drawn under the data.
+    pub polar: Option<(f64, f64)>,
+    /// `yyaxis`: a second y axis on the right.
+    pub yy: Option<YyAxes>,
+    /// `axis equal`/`axis image` (and `imshow`): one data unit is as long on
+    /// x as on y — the axes box shrinks to the data's aspect ratio.
+    pub equal_aspect: bool,
     /// `imagesc`/`axis ij`/`ylim([hi lo])` — y axis increases downward.
     pub yrev: bool,
     /// `xlim([hi lo])` — x axis increases leftward.
@@ -423,7 +562,7 @@ pub struct Figure {
 }
 
 /// Pseudocolour map for Image/Contour/Surf/Mesh data.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub enum Colormap {
     /// Blue→teal→yellow ramp (parula-like default).
     #[default]
@@ -434,13 +573,22 @@ pub enum Colormap {
     Hot,
     /// Black→white.
     Gray,
+    /// An explicit table (`colormap(M)`, `colormap(cool)`, `colormap
+    /// summer`): data picks the row it falls in, as MATLAB indexes a
+    /// colormap, so a short table gives visible bands.
+    Custom(std::sync::Arc<[Rgb]>),
 }
 
 impl Colormap {
     /// Map `t ∈ [0,1]` to a colour.
-    pub fn map(self, t: f64) -> Rgb {
+    pub fn map(&self, t: f64) -> Rgb {
         let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
         let (r, g, b) = match self {
+            Colormap::Custom(tab) => {
+                let n = tab.len();
+                let i = ((t * n as f64).floor() as usize).min(n.saturating_sub(1));
+                return tab.get(i).copied().unwrap_or(Rgb(0, 0, 0));
+            }
             // Anchor rows are coarse approximations of the classic ramps.
             Colormap::Parula => {
                 lerp_stops(t, &[(0.208, 0.166, 0.529), (0.0, 0.47, 0.68), (0.06, 0.72, 0.66), (0.66, 0.79, 0.25), (0.98, 0.96, 0.13)])
@@ -452,26 +600,85 @@ impl Colormap {
         Rgb((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8)
     }
 
-    /// Builtin name lookup for `colormap(name)`.
+    /// Builtin name lookup for `colormap(name)` — every name
+    /// [`colormap_table`] knows.
     pub fn named(name: &str) -> Option<Colormap> {
-        match name {
+        match name.to_ascii_lowercase().as_str() {
             "parula" => Some(Colormap::Parula),
             "jet" => Some(Colormap::Jet),
             "hot" => Some(Colormap::Hot),
             "gray" | "grey" => Some(Colormap::Gray),
-            _ => None,
+            other => colormap_table(other, 256).map(|t| Colormap::Custom(t.into())),
         }
     }
 
-    /// Name used by `colormap` when read back.
-    pub fn name(self) -> &'static str {
+    /// Name used by `colormap` when read back (`custom` for a table).
+    pub fn name(&self) -> &'static str {
         match self {
             Colormap::Parula => "parula",
             Colormap::Jet => "jet",
             Colormap::Hot => "hot",
             Colormap::Gray => "gray",
+            Colormap::Custom(_) => "custom",
         }
     }
+
+    /// The map as an `n`-row table (a custom table keeps its own rows).
+    pub fn table(&self, n: usize) -> Vec<Rgb> {
+        match self {
+            Colormap::Custom(tab) => tab.to_vec(),
+            other => (0..n).map(|i| other.map(if n > 1 { i as f64 / (n - 1) as f64 } else { 0.0 })).collect(),
+        }
+    }
+}
+
+/// The `n`-row table of a named colormap, from the documented MATLAB
+/// definitions (`cool` = [t, 1-t, 1], `bone` = (7 gray + hot with R/B
+/// swapped)/8, `pink` = sqrt((2 gray + hot)/3), …). `None` for an unknown
+/// name.
+pub fn colormap_table(name: &str, n: usize) -> Option<Vec<Rgb>> {
+    let t_of = |i: usize| if n > 1 { i as f64 / (n - 1) as f64 } else { 0.0 };
+    let rgb = |r: f64, g: f64, b: f64| {
+        Rgb((r.clamp(0.0, 1.0) * 255.0).round() as u8, (g.clamp(0.0, 1.0) * 255.0).round() as u8, (b.clamp(0.0, 1.0) * 255.0).round() as u8)
+    };
+    let unit = |c: Rgb| (f64::from(c.0) / 255.0, f64::from(c.1) / 255.0, f64::from(c.2) / 255.0);
+    let f: Box<dyn Fn(f64) -> Rgb> = match name.to_ascii_lowercase().as_str() {
+        "parula" => Box::new(|t| Colormap::Parula.map(t)),
+        "jet" => Box::new(|t| Colormap::Jet.map(t)),
+        "hot" => Box::new(|t| Colormap::Hot.map(t)),
+        "gray" | "grey" => Box::new(|t| Colormap::Gray.map(t)),
+        "cool" => Box::new(move |t| rgb(t, 1.0 - t, 1.0)),
+        "spring" => Box::new(move |t| rgb(1.0, t, 1.0 - t)),
+        "summer" => Box::new(move |t| rgb(t, 0.5 + 0.5 * t, 0.4)),
+        "autumn" => Box::new(move |t| rgb(1.0, t, 0.0)),
+        "winter" => Box::new(move |t| rgb(0.0, t, 1.0 - 0.5 * t)),
+        "copper" => Box::new(move |t| rgb((1.25 * t).min(1.0), 0.7812 * t, 0.4975 * t)),
+        "bone" => Box::new(move |t| {
+            let (hr, hg, hb) = unit(Colormap::Hot.map(t));
+            rgb((7.0 * t + hb) / 8.0, (7.0 * t + hg) / 8.0, (7.0 * t + hr) / 8.0)
+        }),
+        "pink" => Box::new(move |t| {
+            let (hr, hg, hb) = unit(Colormap::Hot.map(t));
+            rgb(((2.0 * t + hr) / 3.0).sqrt(), ((2.0 * t + hg) / 3.0).sqrt(), ((2.0 * t + hb) / 3.0).sqrt())
+        }),
+        "hsv" => Box::new(move |t| {
+            let h = (t * 6.0).min(5.999_999);
+            let x = 1.0 - (h % 2.0 - 1.0).abs();
+            let (r, g, b) = match h as usize {
+                0 => (1.0, x, 0.0),
+                1 => (x, 1.0, 0.0),
+                2 => (0.0, 1.0, x),
+                3 => (0.0, x, 1.0),
+                4 => (x, 0.0, 1.0),
+                _ => (1.0, 0.0, x),
+            };
+            rgb(r, g, b)
+        }),
+        "white" => Box::new(move |_| rgb(1.0, 1.0, 1.0)),
+        "lines" => return Some((0..n).map(|i| CYCLE[i % CYCLE.len()]).collect()),
+        _ => return None,
+    };
+    Some((0..n).map(|i| f(t_of(i))).collect())
 }
 
 /// Piecewise-linear RGB ramp through `stops` (positions evenly spaced).
@@ -508,6 +715,11 @@ impl Figure {
             clim: None,
             colorbar: false,
             lighting: false,
+            shading: Shading::Faceted,
+            axis_off: false,
+            polar: None,
+            yy: None,
+            equal_aspect: false,
             yrev: false,
             xrev: false,
             boxed: true,
@@ -535,7 +747,19 @@ impl Figure {
     /// figure-level choices (`hold`, `subplot`, `colormap`, `box`)
     /// survive, matching how a fresh axes behaves.
     pub fn reset_axes(&mut self) {
-        let (hold, sub, cmap, boxed) = (self.hold, self.sub.clone(), self.cmap, self.boxed);
+        // Two y axes: only the current side's series and limits go.
+        if let Some(yy) = self.yy.as_mut() {
+            let right = yy.right_active;
+            if right {
+                yy.ylim_right = None;
+            } else {
+                self.ylim = None;
+            }
+            self.series.retain(|s| s.right != right);
+            self.xlim = None;
+            return;
+        }
+        let (hold, sub, cmap, boxed) = (self.hold, self.sub.clone(), self.cmap.clone(), self.boxed);
         *self = Figure::new();
         self.hold = hold;
         self.sub = sub;
@@ -560,10 +784,15 @@ impl Figure {
             xlog: self.xlog,
             ylog: self.ylog,
             view: self.view,
-            cmap: self.cmap,
+            cmap: self.cmap.clone(),
             clim: self.clim,
             colorbar: self.colorbar,
             lighting: self.lighting,
+            shading: self.shading,
+            axis_off: self.axis_off,
+            polar: self.polar,
+            yy: self.yy.clone(),
+            equal_aspect: self.equal_aspect,
             yrev: self.yrev,
             xrev: self.xrev,
             boxed: self.boxed,
@@ -594,7 +823,7 @@ impl Figure {
         self.xlog = a.xlog;
         self.ylog = a.ylog;
         self.view = a.view;
-        self.cmap = a.cmap;
+        self.cmap = a.cmap.clone();
         self.clim = a.clim;
         self.colorbar = a.colorbar;
         self.yrev = a.yrev;
@@ -690,8 +919,29 @@ impl Figure {
             || self.palette.is_some()
     }
 
+    /// Add a series to the current y axis (the right one after
+    /// `yyaxis right`).
+    fn add_series(&mut self, mut s: Series) {
+        if let Some(y) = &self.yy {
+            s.right = y.right_active;
+            // Lines on one side share its colour, so they take turns at
+            // line styles instead: solid, dashed, dotted, dash-dot.
+            let side = if s.right { CYCLE[1] } else { CYCLE[0] };
+            if s.kind == SeriesKind::Line && s.spec.dash == DashStyle::Solid && s.spec.color == Some(side) {
+                let k = self.series.iter().filter(|o| o.right == s.right && o.kind == SeriesKind::Line && o.spec.color == Some(side)).count();
+                s.spec.dash = [DashStyle::Solid, DashStyle::Dashed, DashStyle::Dotted, DashStyle::DashDot][k % 4];
+            }
+        }
+        self.series.push(s);
+    }
+
     /// Colour for the next series when no explicit spec colour was given.
-    fn next_color(&mut self) -> Rgb {
+    /// With two y axes each side has one colour: the first and second of
+    /// the colour order.
+    pub fn next_color(&mut self) -> Rgb {
+        if let Some(y) = &self.yy {
+            return if y.right_active { CYCLE[1] } else { CYCLE[0] };
+        }
         let c = match &self.palette {
             Some(p) if !p.is_empty() => p[self.drawn % p.len()],
             _ => CYCLE[self.drawn % CYCLE.len()],
@@ -712,13 +962,18 @@ impl Figure {
         }
         // Non-line kinds default to no connecting dash; stairs and area do
         // draw their outline so they keep the solid default.
-        if matches!(kind, SeriesKind::Scatter | SeriesKind::Stem | SeriesKind::Bar | SeriesKind::BarH | SeriesKind::ErrorBar)
-            && spec.dash == DashStyle::Solid
-        {
+        if matches!(kind, SeriesKind::Scatter | SeriesKind::Stem | SeriesKind::Bar | SeriesKind::BarH) && spec.dash == DashStyle::Solid {
             spec.dash = DashStyle::None;
         }
-        self.series.push(Series {
+        self.add_series(Series {
+            right: false,
+            tris: Vec::new(),
+            tri_edges: Vec::new(),
             kind,
+            bar: BarLayout::default(),
+            face: FaceStyle::default(),
+            sizes: Vec::new(),
+            cdata: Vec::new(),
             x,
             y,
             z: Vec::new(),
@@ -738,8 +993,15 @@ impl Figure {
         if spec.color.is_none() {
             spec.color = Some(self.next_color());
         }
-        self.series.push(Series {
+        self.add_series(Series {
+            right: false,
+            tris: Vec::new(),
+            tri_edges: Vec::new(),
             kind: SeriesKind::Line3,
+            bar: BarLayout::default(),
+            face: FaceStyle::default(),
+            sizes: Vec::new(),
+            cdata: Vec::new(),
             x,
             y,
             z,
@@ -772,8 +1034,15 @@ impl Figure {
         if spec.color.is_none() {
             spec.color = Some(self.next_color());
         }
-        self.series.push(Series {
+        self.add_series(Series {
+            right: false,
+            tris: Vec::new(),
+            tri_edges: Vec::new(),
             kind,
+            bar: BarLayout::default(),
+            face: FaceStyle::default(),
+            sizes: Vec::new(),
+            cdata: Vec::new(),
             x,
             y,
             z,
@@ -791,17 +1060,25 @@ impl Figure {
     /// `dendrogram` — a linkage tree. `z` is the column-major n-1×3
     /// linkage matrix; `labels` are leaf labels and `colors` optionally
     /// colour each merge.
-    pub fn push_dendrogram(&mut self, z: Vec<f64>, rows: usize, labels: Vec<String>, colors: Vec<Rgb>) {
+    /// A dendrogram from a linkage matrix `z` stored row by row (`[a b h]`
+    /// per merge), drawn with leaf `k` (1-based) at x = `leaf_x[k - 1]`.
+    pub fn push_dendrogram(&mut self, z: Vec<f64>, rows: usize, labels: Vec<String>, colors: Vec<Rgb>, leaf_x: Vec<f64>) {
         let mut spec = LineSpec::new();
         spec.color = Some(self.next_color());
-        let n = rows.saturating_add(1);
-        let x: Vec<f64> = (1..=n).map(|i| i as f64).collect();
+        let x = leaf_x;
         let mut y: Vec<f64> = vec![0.0];
         for r in 0..rows {
             y.push(z.get(r.saturating_mul(3).saturating_add(2)).copied().unwrap_or(0.0));
         }
-        self.series.push(Series {
+        self.add_series(Series {
+            right: false,
+            tris: Vec::new(),
+            tri_edges: Vec::new(),
             kind: SeriesKind::Dendrogram,
+            bar: BarLayout::default(),
+            face: FaceStyle::default(),
+            sizes: Vec::new(),
+            cdata: Vec::new(),
             x,
             y,
             z,
@@ -821,8 +1098,15 @@ impl Figure {
         if spec.color.is_none() {
             spec.color = Some(self.next_color());
         }
-        self.series.push(Series {
+        self.add_series(Series {
+            right: false,
+            tris: Vec::new(),
+            tri_edges: Vec::new(),
             kind,
+            bar: BarLayout::default(),
+            face: FaceStyle::default(),
+            sizes: Vec::new(),
+            cdata: Vec::new(),
             x,
             y,
             z,
@@ -841,10 +1125,18 @@ impl Figure {
     pub fn push_venn(&mut self, labels: Vec<String>, counts: Vec<f64>, colors: Vec<Rgb>) {
         let mut spec = LineSpec::new();
         spec.color = Some(CYCLE[0]);
-        self.series.push(Series {
+        self.add_series(Series {
+            right: false,
+            tris: Vec::new(),
+            tri_edges: Vec::new(),
             kind: SeriesKind::Venn,
-            x: vec![-1.2, 1.2],
-            y: vec![-1.2, 1.2],
+            bar: BarLayout::default(),
+            face: FaceStyle::default(),
+            sizes: Vec::new(),
+            cdata: Vec::new(),
+            // Room for the circles and the set names outside them.
+            x: vec![-1.45, 1.45],
+            y: vec![-1.45, 1.45],
             z: counts,
             zshape: (labels.len(), 0),
             levels: Vec::new(),
@@ -858,12 +1150,32 @@ impl Figure {
     }
 
     /// `graph`/`digraph` — node positions plus a column-major adjacency matrix.
+    /// `trisurf`/`trimesh`/`isosurface`: triangles over 3-D vertices. The
+    /// colour values are the heights unless `cdata` is set afterwards.
+    pub fn push_trimesh(&mut self, kind: SeriesKind, x: Vec<f64>, y: Vec<f64>, z: Vec<f64>, tris: Vec<[usize; 3]>, mut spec: LineSpec) {
+        if spec.color.is_none() {
+            spec.color = Some(self.next_color());
+        }
+        let n = x.len();
+        self.push_grid(kind, x, y, z, n, 1, Vec::new(), spec);
+        if let Some(s) = self.series.last_mut() {
+            s.tris = tris.into_iter().filter(|t| t.iter().all(|&i| i < n)).collect();
+        }
+    }
+
     pub fn push_graph(&mut self, x: Vec<f64>, y: Vec<f64>, adjacency: Vec<f64>, labels: Vec<String>, directed: bool, colors: Vec<Rgb>) {
         let n = x.len();
         let mut spec = LineSpec::new();
-        spec.color = Some(Rgb(0x77, 0x77, 0x77));
-        self.series.push(Series {
+        spec.color = Some(CYCLE[0]);
+        self.add_series(Series {
+            right: false,
+            tris: Vec::new(),
+            tri_edges: Vec::new(),
             kind: SeriesKind::Graph,
+            bar: BarLayout::default(),
+            face: FaceStyle::default(),
+            sizes: Vec::new(),
+            cdata: Vec::new(),
             x,
             y,
             z: adjacency,
@@ -882,8 +1194,15 @@ impl Figure {
     pub fn push_pie(&mut self, values: Vec<f64>, labels: Vec<String>) {
         let mut spec = LineSpec::new();
         spec.color = Some(self.next_color());
-        self.series.push(Series {
+        self.add_series(Series {
+            right: false,
+            tris: Vec::new(),
+            tri_edges: Vec::new(),
             kind: SeriesKind::Pie,
+            bar: BarLayout::default(),
+            face: FaceStyle::default(),
+            sizes: Vec::new(),
+            cdata: Vec::new(),
             x: Vec::new(),
             y: values,
             z: Vec::new(),
@@ -905,8 +1224,15 @@ impl Figure {
         if spec.color.is_none() {
             spec.color = Some(Rgb(0x00, 0x00, 0x00));
         }
-        self.series.push(Series {
+        self.add_series(Series {
+            right: false,
+            tris: Vec::new(),
+            tri_edges: Vec::new(),
             kind: SeriesKind::Text,
+            bar: BarLayout::default(),
+            face: FaceStyle::default(),
+            sizes: Vec::new(),
+            cdata: Vec::new(),
             x: vec![x],
             y: vec![y],
             z: Vec::new(),
@@ -925,8 +1251,15 @@ impl Figure {
     /// `rows`×`cols` pixel grid; `x`/`y` hold the column/row cell-centre
     /// coordinates (same convention as `Image`).
     pub fn push_rgba(&mut self, x: Vec<f64>, y: Vec<f64>, rows: usize, cols: usize, rgba: Vec<u8>) {
-        self.series.push(Series {
+        self.add_series(Series {
+            right: false,
+            tris: Vec::new(),
+            tri_edges: Vec::new(),
             kind: SeriesKind::ImageRgb,
+            bar: BarLayout::default(),
+            face: FaceStyle::default(),
+            sizes: Vec::new(),
+            cdata: Vec::new(),
             x,
             y,
             z: Vec::new(),
@@ -970,9 +1303,59 @@ pub fn svg_size() -> (f64, f64) {
 }
 
 /// The axes rectangle (x, y, w, h) in SVG pixels for the single-axes
-/// layout — interactive viewers map screen positions through it.
-pub fn axes_rect() -> (f64, f64, f64, f64) {
-    axes()
+/// layout of `fig` — interactive viewers map screen positions through it.
+/// A colorbar narrows it, exactly as `to_svg` draws it.
+pub fn axes_rect(fig: &Figure) -> (f64, f64, f64, f64) {
+    let (ax, ay, aw, ah) = axes();
+    fit_axes(fig, ax, ay, aw - colorbar_room(fig) - yy_room(fig), ah)
+}
+
+/// Width the right-hand y axis's ticks and name take from the axes.
+fn yy_room(fig: &Figure) -> f64 {
+    if fig.yy.is_some() && !fig.axis_off {
+        56.0
+    } else {
+        0.0
+    }
+}
+
+/// The right-hand y axis limits of a `yyaxis` axes: explicit, or the
+/// padded extent of its series.
+pub fn right_limits(fig: &Figure) -> Option<(f64, f64)> {
+    fig.yy.as_ref()?;
+    Some(view2d_sides(fig).1)
+}
+
+/// The 2-D axes box inside `(ax, ay, aw, ah)`: the whole rectangle, or
+/// for `axis equal`/`image` the largest centred box in which one x unit
+/// and one y unit have the same length on screen.
+fn fit_axes(fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64) -> (f64, f64, f64, f64) {
+    if !fig.equal_aspect || fig.xlog || fig.ylog || !is_xy_view(fig) {
+        return (ax, ay, aw, ah);
+    }
+    let (x0, x1, y0, y1) = view2d(fig);
+    let (xs, ys) = ((x1 - x0).abs(), (y1 - y0).abs());
+    if !(xs > 0.0 && ys > 0.0 && xs.is_finite() && ys.is_finite()) {
+        return (ax, ay, aw, ah);
+    }
+    let k = (aw / xs).min(ah / ys);
+    let (w, h) = (xs * k, ys * k);
+    (ax + (aw - w) / 2.0, ay + (ah - h) / 2.0, w, h)
+}
+
+/// Whether `colorbar` is on and something is colour-mapped (true-colour
+/// rasters have a grid but no mapped data).
+pub fn has_colorbar(fig: &Figure) -> bool {
+    fig.colorbar && fig.series.iter().any(|s| s.zshape != (0, 0) && s.kind != SeriesKind::ImageRgb)
+}
+
+/// Width the colorbar strip, its gap and its tick labels take from the axes.
+fn colorbar_room(fig: &Figure) -> f64 {
+    if has_colorbar(fig) {
+        62.0
+    } else {
+        0.0
+    }
 }
 
 /// Whether the figure is a single 2-D axes that supports x/y view
@@ -987,6 +1370,34 @@ pub fn is_3d_view(fig: &Figure) -> bool {
     fig.sub.is_none() && fig.series.iter().any(Series::is_3d)
 }
 
+/// The x/y/z limits of a 3-D axes: explicit limits, else the padded
+/// extent of every 3-D series (grid kinds store per-vertex x/y/z).
+pub fn limits3d(fig: &Figure) -> [(f64, f64); 3] {
+    let mut b = [f64::INFINITY; 3];
+    let mut t = [f64::NEG_INFINITY; 3];
+    for s in fig.series.iter().filter(|s| s.is_3d()) {
+        for (i, src) in [&s.x, &s.y, &s.z].iter().enumerate() {
+            for &v in src.iter().filter(|v| v.is_finite()) {
+                b[i] = b[i].min(v);
+                t[i] = t[i].max(v);
+            }
+        }
+    }
+    [limits(b[0], t[0], fig.xlim), limits(b[1], t[1], fig.ylim), limits(b[2], t[2], fig.zlim)]
+}
+
+/// The limits the axes currently show, in data units, as `xlim`, `ylim`
+/// and `zlim` report them: explicit or automatic. A 2-D axes reports
+/// `zlim` `[-1 1]` unless set, as MATLAB does.
+pub fn axis_limits(fig: &Figure) -> [(f64, f64); 3] {
+    if is_3d_view(fig) {
+        return limits3d(fig);
+    }
+    let (x0, x1, y0, y1) = view2d(fig);
+    let un = |v: f64, log: bool| if log { 10f64.powf(v) } else { v };
+    [(un(x0, fig.xlog), un(x1, fig.xlog)), (un(y0, fig.ylog), un(y1, fig.ylog)), fig.zlim.unwrap_or((-1.0, 1.0))]
+}
+
 /// Resolved 2-D view limits `(x0, x1, y0, y1)` in *drawn* (axis) space —
 /// log axes are already log10-transformed; explicit `xlim`/`ylim` win over
 /// the padded data extent. This is exactly what `draw_axes` maps through.
@@ -998,17 +1409,31 @@ pub fn view_limits(fig: &Figure) -> (f64, f64, f64, f64) {
 /// extent (image cells padded a half-step, error bars, zero-baseline
 /// anchors) resolved through [`limits`], in transformed space.
 fn view2d(fig: &Figure) -> (f64, f64, f64, f64) {
+    view2d_sides(fig).0
+}
+
+/// [`view2d`], plus the right-hand y axis limits (linear) when the axes has
+/// two y axes: right-axis series count toward x but not the left y range.
+fn view2d_sides(fig: &Figure) -> ((f64, f64, f64, f64), (f64, f64)) {
     let tx = |v: f64| if fig.xlog { v.log10() } else { v };
     let ty = |v: f64| if fig.ylog { v.log10() } else { v };
 
     let mut xmin = f64::INFINITY;
     let mut xmax = f64::NEG_INFINITY;
-    let mut ymin = f64::INFINITY;
-    let mut ymax = f64::NEG_INFINITY;
+    let mut lymin = f64::INFINITY;
+    let mut lymax = f64::NEG_INFINITY;
+    let (mut rymin, mut rymax) = (f64::INFINITY, f64::NEG_INFINITY);
+    let two_y = fig.yy.is_some();
     for s in &fig.series {
+        let (ymin, ymax) = if two_y && s.right { (&mut rymin, &mut rymax) } else { (&mut lymin, &mut lymax) };
         // Image grids: coordinate vectors hold cell centres — extend the
         // range by half a cell so the image edge lands on the axis limit.
-        let (xpad, ypad) = if matches!(s.kind, SeriesKind::Image | SeriesKind::ImageRgb) { (half_step(&s.x), half_step(&s.y)) } else { (0.0, 0.0) };
+        // (`pcolor` grids already hold cell edges.)
+        let (xpad, ypad) = if matches!(s.kind, SeriesKind::Image | SeriesKind::ImageRgb) && !image_has_edges(s) {
+            (half_step(&s.x), half_step(&s.y))
+        } else {
+            (0.0, 0.0)
+        };
         for &v in &s.x {
             let t = tx(v);
             if t.is_finite() {
@@ -1021,35 +1446,130 @@ fn view2d(fig: &Figure) -> (f64, f64, f64, f64) {
             if let Some(&v) = s.y.get(i) {
                 let t = ty(v);
                 if t.is_finite() {
-                    ymin = ymin.min(t - ypad);
-                    ymax = ymax.max(t + ypad);
+                    *ymin = ymin.min(t - ypad);
+                    *ymax = ymax.max(t + ypad);
                 }
                 if let Some(err) = &s.err {
                     if let Some(&e) = err.get(i) {
                         for cand in [ty(v - e), ty(v + e)] {
                             if cand.is_finite() {
-                                ymin = ymin.min(cand);
-                                ymax = ymax.max(cand);
+                                *ymin = ymin.min(cand);
+                                *ymax = ymax.max(cand);
                             }
                         }
                     }
                 }
             }
         }
+        // Arrows reach past their bases: the limits take in the tips.
+        if s.kind == SeriesKind::Quiver {
+            for (i, &(u, v, _)) in s.vectors.iter().enumerate() {
+                let (Some(&x), Some(&y)) = (s.x.get(i), s.y.get(i)) else { continue };
+                let (tx_, ty_) = (tx(x + u), ty(y + v));
+                if tx_.is_finite() && ty_.is_finite() {
+                    xmin = xmin.min(tx_);
+                    xmax = xmax.max(tx_);
+                    *ymin = ymin.min(ty_);
+                    *ymax = ymax.max(ty_);
+                }
+            }
+        }
         // Stems, bars and areas anchor to the zero baseline (linear axes
         // only — zero is unreachable on a log axis).
         if !fig.ylog && matches!(s.kind, SeriesKind::Stem | SeriesKind::Bar | SeriesKind::Area) {
-            ymin = ymin.min(0.0);
-            ymax = ymax.max(0.0);
+            *ymin = ymin.min(0.0);
+            *ymax = ymax.max(0.0);
         }
         if !fig.xlog && s.kind == SeriesKind::BarH {
             xmin = xmin.min(0.0);
             xmax = xmax.max(0.0);
         }
+        // Bars are as wide as most of their slot: half a slot past the end
+        // positions keeps the first and last bars inside the axes.
+        let span_of = |v: &[f64]| v.iter().filter(|t| t.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &t| (a.min(t), b.max(t)));
+        if !fig.xlog && s.kind == SeriesKind::Bar {
+            let (lo, hi) = span_of(&s.x);
+            let h = bar_slot(&s.x) / 2.0;
+            xmin = xmin.min(lo - h);
+            xmax = xmax.max(hi + h);
+        }
+        if !fig.ylog && s.kind == SeriesKind::BarH {
+            let (lo, hi) = span_of(&s.y);
+            let h = bar_slot(&s.y) / 2.0;
+            *ymin = ymin.min(lo - h);
+            *ymax = ymax.max(hi + h);
+        }
     }
-    let (x0, x1) = limits(xmin, xmax, fig.xlim.map(|(a, b)| (tx(a), tx(b))));
-    let (y0, y1) = limits(ymin, ymax, fig.ylim.map(|(a, b)| (ty(a), ty(b))));
-    (x0, x1, y0, y1)
+    // Images fit the axes exactly (their edges are the limits, as MATLAB's
+    // `image`/`imagesc` set them); anything else gets the padded extent.
+    // (Text labels on an image, such as heatmap values, keep it tight.)
+    let images_only = fig.series.iter().any(|s| matches!(s.kind, SeriesKind::Image | SeriesKind::ImageRgb))
+        && fig.series.iter().all(|s| matches!(s.kind, SeriesKind::Image | SeriesKind::ImageRgb | SeriesKind::Text));
+    let fit = |lo: f64, hi: f64, set: Option<(f64, f64)>| match set {
+        None if images_only && lo.is_finite() && hi > lo => (lo, hi),
+        _ => limits(lo, hi, set),
+    };
+    let (x0, x1) = fit(xmin, xmax, fig.xlim.map(|(a, b)| (tx(a), tx(b))));
+    let (y0, y1) = fit(lymin, lymax, fig.ylim.map(|(a, b)| (ty(a), ty(b))));
+    let right = limits(rymin, rymax, fig.yy.as_ref().and_then(|y| y.ylim_right));
+    ((x0, x1, y0, y1), right)
+}
+
+/// A `yyaxis` axes redrawn in left-axis units: the right-hand series
+/// mapped onto the left axis range (which, with the x range, is pinned so
+/// the mapping holds), ready for the ordinary 2-D renderer.
+fn yy_left_units(fig: &Figure) -> Option<Figure> {
+    fig.yy.as_ref()?;
+    let ((x0, x1, y0, y1), (r0, r1)) = view2d_sides(fig);
+    let un_x = |v: f64| if fig.xlog { 10f64.powf(v) } else { v };
+    let un_y = |v: f64| if fig.ylog { 10f64.powf(v) } else { v };
+    let k = if r1 > r0 { (y1 - y0) / (r1 - r0) } else { 1.0 };
+    let mut f = fig.clone();
+    f.xlim = Some((un_x(x0), un_x(x1)));
+    f.ylim = Some((un_y(y0), un_y(y1)));
+    for s in f.series.iter_mut().filter(|s| s.right) {
+        for v in s.y.iter_mut() {
+            *v = un_y(y0 + (*v - r0) * k);
+        }
+        if let Some(e) = s.err.as_mut() {
+            for d in e.iter_mut() {
+                *d *= k;
+            }
+        }
+        s.right = false;
+    }
+    Some(f)
+}
+
+/// The two y axis lines in their colours, and the right axis's ticks,
+/// tick labels and name, outside the right edge of the axes box.
+fn draw_right_axis(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64) {
+    let Some((r0, r1)) = right_limits(fig).filter(|_| !fig.axis_off) else { return };
+    let (lcol, rcol) = (CYCLE[0].hex(), CYCLE[1].hex());
+    let x = ax + aw;
+    o.push_str(&format!("<line x1=\"{ax:.2}\" y1=\"{ay:.2}\" x2=\"{ax:.2}\" y2=\"{:.2}\" stroke=\"{lcol}\" stroke-width=\"1\"/>\n", ay + ah));
+    o.push_str(&format!("<line x1=\"{x:.2}\" y1=\"{ay:.2}\" x2=\"{x:.2}\" y2=\"{:.2}\" stroke=\"{rcol}\" stroke-width=\"1\"/>\n", ay + ah));
+    let span = (r1 - r0).max(f64::EPSILON);
+    for t in ticks(r0, r1, TICKS) {
+        if !(t >= r0 - 1e-9 * span && t <= r1 + 1e-9 * span) {
+            continue;
+        }
+        let p = ay + ah - (t - r0) / span * ah;
+        o.push_str(&format!("<line x1=\"{x:.2}\" y1=\"{p:.2}\" x2=\"{:.2}\" y2=\"{p:.2}\" stroke=\"{rcol}\" stroke-width=\"1\"/>\n", x + 5.0));
+        o.push_str(&format!(
+            "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"11\" fill=\"{rcol}\" text-anchor=\"start\">{}</text>\n",
+            x + 8.0,
+            p + 4.0,
+            esc(&tick_label(t))
+        ));
+    }
+    if let Some(t) = fig.yy.as_ref().and_then(|y| y.ylabel_right.as_ref()) {
+        let (lx, ly) = (x + 50.0, ay + ah / 2.0);
+        o.push_str(&format!(
+            "<text transform=\"rotate(-90 {lx:.2} {ly:.2})\" x=\"{lx:.2}\" y=\"{ly:.2}\" font-size=\"13\" fill=\"{rcol}\" text-anchor=\"middle\">{}</text>\n",
+            esc(t)
+        ));
+    }
 }
 
 /// Escape text for XML.
@@ -1162,15 +1682,18 @@ pub fn limits(data_min: f64, data_max: f64, explicit: Option<(f64, f64)>) -> (f6
 /// log10 of the data): one tick per integer decade, labelled `1e{k}`.
 fn log_ticks(lo: f64, hi: f64) -> Vec<(f64, String)> {
     let mut out = Vec::new();
+    // Integer decade exponents: `ceil` of a small negative gives -0.0,
+    // which used to print as "1e-0".
+    let label = |k: f64| format!("1e{}", k.round() as i64);
     let mut k = lo.ceil();
     let mut guard = 0;
     while k <= hi + 1e-9 && guard < 40 {
-        out.push((k, format!("1e{k:.0}")));
+        out.push((k, label(k)));
         k += 1.0;
         guard += 1;
     }
     if out.is_empty() {
-        out.push((lo, format!("1e{lo:.0}")));
+        out.push((lo, label(lo)));
     }
     out
 }
@@ -1225,9 +1748,51 @@ fn tile_rect(cw: f64, ch: f64, rect: (usize, usize, usize, usize)) -> (f64, f64,
     (tx + tw * 0.14, ty + th * 0.16, tw * 0.82, th * 0.65)
 }
 
+/// Tick positions (in drawn space: log10 on a log axis) and labels for an
+/// axis spanning `[lo, hi]`: explicit ticks and labels, else automatic.
+fn tick_list(explicit: &Option<Vec<f64>>, labels: &Option<Vec<String>>, lo: f64, hi: f64, log: bool) -> Vec<(f64, String)> {
+    let mut out: Vec<(f64, String)> = if let Some(vals) = explicit {
+        vals.iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                let p = if log { v.log10() } else { v };
+                let lab = labels.as_ref().and_then(|l| l.get(i)).cloned().unwrap_or_else(|| if log { format!("1e{p:.0}") } else { tick_label(v) });
+                (p, lab)
+            })
+            .collect()
+    } else if log {
+        log_ticks(lo, hi)
+    } else {
+        ticks(lo, hi, TICKS).into_iter().map(|t| (t, tick_label(t))).collect()
+    };
+    out.retain(|(p, _)| p.is_finite() && *p >= lo - 1e-9 && *p <= hi + 1e-9);
+    if explicit.is_none() {
+        if let Some(labels) = labels {
+            for (i, (_, lab)) in out.iter_mut().enumerate() {
+                if let Some(repl) = labels.get(i) {
+                    *lab = repl.clone();
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The ticks a 2-D axes shows on x (`y` false) or y, in data units, with
+/// their labels — what `xticks`/`xticklabels` report.
+pub fn shown_ticks(fig: &Figure, y: bool) -> Vec<(f64, String)> {
+    let (x0, x1, y0, y1) = view2d(fig);
+    let (lo, hi, log) = if y { (y0, y1, fig.ylog) } else { (x0, x1, fig.xlog) };
+    let (vals, labels) = if y { (&fig.yticks, &fig.yticklabels) } else { (&fig.xticks, &fig.xticklabels) };
+    tick_list(vals, labels, lo, hi, log).into_iter().map(|(p, l)| (if log { 10f64.powf(p) } else { p }, l)).collect()
+}
+
 /// Draw one axes (ticks, frame, series, labels, legend) into `o` at the given
 /// pixel rect. `clip_id` must be unique per axes in the document.
 fn draw_axes(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64, clip_id: &str) {
+    // A colorbar takes its strip and labels out of the axes width, and so
+    // does a right-hand y axis.
+    let aw = aw - colorbar_room(fig) - yy_room(fig);
     // Specialised paths: all-pie axes draw a centred chart; any 3-D series
     // switches to the projected-axes renderer.
     if !fig.series.is_empty() && fig.series.iter().all(|s| s.kind == SeriesKind::Pie) {
@@ -1238,6 +1803,19 @@ fn draw_axes(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64, c
         draw_axes3d(o, fig, ax, ay, aw, ah, clip_id);
         return;
     }
+    // Two y axes: everything drawn in left-axis units, then the right axis.
+    if let Some(left) = yy_left_units(fig) {
+        draw_axes2d(o, &left, ax, ay, aw, ah, clip_id);
+        let (bx, by, bw, bh) = fit_axes(fig, ax, ay, aw, ah);
+        draw_right_axis(o, fig, bx, by, bw, bh);
+        return;
+    }
+    draw_axes2d(o, fig, ax, ay, aw, ah, clip_id);
+}
+
+/// The ordinary 2-D axes: ticks, grid, frame, series, labels and legend.
+fn draw_axes2d(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64, clip_id: &str) {
+    let (ax, ay, aw, ah) = fit_axes(fig, ax, ay, aw, ah);
     // Axis transforms: identity or log10. Points that are non-positive under
     // a log axis are dropped when drawing.
     let tx = |v: f64| if fig.xlog { v.log10() } else { v };
@@ -1254,36 +1832,15 @@ fn draw_axes(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64, c
     // Grid + ticks. Positions are in transformed space; log axes get one
     // decade per tick with a `1e{k}` label.
     let tick_col = "#1a1a1a";
-    let auto_ticks = |explicit: &Option<Vec<f64>>, labels: &Option<Vec<String>>, lo: f64, hi: f64, log: bool| -> Vec<(f64, String)> {
-        let mut out: Vec<(f64, String)> = if let Some(vals) = explicit {
-            vals.iter()
-                .enumerate()
-                .map(|(i, &v)| {
-                    let p = if log { v.log10() } else { v };
-                    let lab =
-                        labels.as_ref().and_then(|l| l.get(i)).cloned().unwrap_or_else(|| if log { format!("1e{p:.0}") } else { tick_label(v) });
-                    (p, lab)
-                })
-                .collect()
-        } else if log {
-            log_ticks(lo, hi)
-        } else {
-            ticks(lo, hi, TICKS).into_iter().map(|t| (t, tick_label(t))).collect()
-        };
-        out.retain(|(p, _)| p.is_finite() && *p >= lo - 1e-9 && *p <= hi + 1e-9);
-        if explicit.is_none() {
-            if let Some(labels) = labels {
-                for (i, (_, lab)) in out.iter_mut().enumerate() {
-                    if let Some(repl) = labels.get(i) {
-                        *lab = repl.clone();
-                    }
-                }
-            }
-        }
-        out
+    // With two y axes the left one takes the first colour of the order.
+    let ytick_col = if fig.yy.is_some() { CYCLE[0].hex() } else { tick_col.to_string() };
+    let auto_ticks = tick_list;
+    // `axis off` hides ticks, tick labels, grid and box.
+    let (xticks, yticks) = if fig.axis_off {
+        (Vec::new(), Vec::new())
+    } else {
+        (auto_ticks(&fig.xticks, &fig.xticklabels, x0, x1, fig.xlog), auto_ticks(&fig.yticks, &fig.yticklabels, y0, y1, fig.ylog))
     };
-    let xticks = auto_ticks(&fig.xticks, &fig.xticklabels, x0, x1, fig.xlog);
-    let yticks = auto_ticks(&fig.yticks, &fig.yticklabels, y0, y1, fig.ylog);
     for (t, lab) in &xticks {
         let p = if fig.xrev { ax + aw - (t - x0) / xspan * aw } else { ax + (t - x0) / xspan * aw };
         if fig.grid {
@@ -1307,18 +1864,51 @@ fn draw_axes(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64, c
         if fig.grid {
             o.push_str(&format!("<line x1=\"{ax:.2}\" y1=\"{p:.2}\" x2=\"{:.2}\" y2=\"{p:.2}\" stroke=\"#e0e0e0\" stroke-width=\"1\"/>\n", ax + aw));
         }
-        o.push_str(&format!("<line x1=\"{:.2}\" y1=\"{p:.2}\" x2=\"{ax:.2}\" y2=\"{p:.2}\" stroke=\"{tick_col}\" stroke-width=\"1\"/>\n", ax - 5.0));
+        o.push_str(&format!("<line x1=\"{:.2}\" y1=\"{p:.2}\" x2=\"{ax:.2}\" y2=\"{p:.2}\" stroke=\"{ytick_col}\" stroke-width=\"1\"/>\n", ax - 5.0));
         let tf = fig.ytickangle.map(|a| format!(" transform=\"rotate({} {:.2} {:.2})\"", -a, ax - 8.0, p + 4.0)).unwrap_or_default();
         o.push_str(&format!(
-            "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"11\" fill=\"{tick_col}\" text-anchor=\"end\"{tf}>{}</text>\n",
+            "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"11\" fill=\"{ytick_col}\" text-anchor=\"end\"{tf}>{}</text>\n",
             ax - 8.0,
             p + 4.0,
             esc(lab)
         ));
     }
 
-    // Axes box (`box off` hides the frame).
-    if fig.boxed {
+    // Polar axes: rings with their radius along 80 degrees, spokes every
+    // 30 degrees with angle labels outside, the outer ring dark.
+    if let Some((outer, step)) = fig.polar.filter(|(r, st)| r.is_finite() && *r > 0.0 && st.is_finite() && *st > 0.0) {
+        let (cx, cy) = (sx(0.0), sy(0.0));
+        let rings = (outer / step).round().clamp(1.0, 50.0) as usize;
+        for k in 1..=rings {
+            let r = step * k as f64;
+            let (rx, ry) = ((sx(r) - cx).abs(), (sy(r) - cy).abs());
+            let stroke = if k == rings { "#262626\" stroke-width=\"1" } else { "#d9d9d9\" stroke-width=\"0.8" };
+            o.push_str(&format!("<ellipse cx=\"{cx:.2}\" cy=\"{cy:.2}\" rx=\"{rx:.2}\" ry=\"{ry:.2}\" fill=\"none\" stroke=\"{stroke}\"/>\n"));
+            let a = 80f64.to_radians();
+            if k < rings || rings == 1 {
+                o.push_str(&format!(
+                    "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"10\" fill=\"#595959\">{}</text>\n",
+                    sx(r * a.cos()) + 2.0,
+                    sy(r * a.sin()) - 2.0,
+                    esc(&tick_label(r))
+                ));
+            }
+        }
+        for k in 0..12 {
+            let a = (k as f64 * 30.0).to_radians();
+            let (ex, ey) = (sx(outer * a.cos()), sy(outer * a.sin()));
+            o.push_str(&format!("<line x1=\"{cx:.2}\" y1=\"{cy:.2}\" x2=\"{ex:.2}\" y2=\"{ey:.2}\" stroke=\"#d9d9d9\" stroke-width=\"0.8\"/>\n"));
+            o.push_str(&format!(
+                "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"11\" fill=\"#262626\" text-anchor=\"middle\">{}&#176;</text>\n",
+                sx(1.1 * outer * a.cos()),
+                sy(1.1 * outer * a.sin()) + 4.0,
+                k * 30
+            ));
+        }
+    }
+
+    // Axes box (`box off` and `axis off` hide the frame).
+    if fig.boxed && !fig.axis_off {
         o.push_str(&format!(
             "<rect x=\"{ax:.2}\" y=\"{ay:.2}\" width=\"{aw:.2}\" height=\"{ah:.2}\" \
 fill=\"none\" stroke=\"{tick_col}\" stroke-width=\"1.2\"/>\n"
@@ -1343,39 +1933,37 @@ fill=\"none\" stroke=\"{tick_col}\" stroke-width=\"1.2\"/>\n"
         };
         match s.kind {
             SeriesKind::Bar => {
-                // Bar width: 80% of the smallest x gap (in data space).
-                let mut gap = f64::INFINITY;
-                for i in 1..n {
-                    gap = gap.min((s.x[i] - s.x[i - 1]).abs());
-                }
-                let bw = if gap.is_finite() { gap * 0.8 } else { (x1 - x0) * 0.05 };
-                let bw_px = bw / xspan * aw;
-                let base = sy(0.0).clamp(ay, ay + ah);
+                let (bw, off) = bar_geom(s, &s.x);
+                let bw_px = (bw / xspan * aw).abs().max(1.0);
+                let off_px = off / xspan * aw * if fig.xrev { -1.0 } else { 1.0 };
+                let base0 = sy(0.0);
+                let paint = bar_paint(s, &col);
                 for i in 0..n {
                     if let Some((cx, top)) = pt(i) {
+                        // Stacked bars start where the previous series ended.
+                        let base = s.bar.base.get(i).map(|&b| sy(b)).filter(|b| b.is_finite()).unwrap_or(base0).clamp(ay, ay + ah);
                         let (yt, hh) = if top <= base { (top, base - top) } else { (base, top - base) };
                         o.push_str(&format!(
-                            "<rect x=\"{:.2}\" y=\"{yt:.2}\" width=\"{bw_px:.2}\" height=\"{hh:.2}\" \
-fill=\"{col}\" fill-opacity=\"0.75\" stroke=\"{col}\" stroke-width=\"1\"/>\n",
-                            cx - bw_px / 2.0
+                            "<rect x=\"{:.2}\" y=\"{yt:.2}\" width=\"{bw_px:.2}\" height=\"{hh:.2}\" {paint}/>\n",
+                            cx + off_px - bw_px / 2.0
                         ));
                     }
                 }
             }
             SeriesKind::BarH => {
-                let mut gap = f64::INFINITY;
-                for i in 1..n {
-                    gap = gap.min((s.y[i] - s.y[i - 1]).abs());
-                }
-                let bh = if gap.is_finite() { gap * 0.8 } else { (y1 - y0) * 0.05 };
-                let bh_px = (bh / yspan * ah).max(1.0);
-                let base = sx(0.0).clamp(ax, ax + aw);
+                let (bh, off) = bar_geom(s, &s.y);
+                let bh_px = (bh / yspan * ah).abs().max(1.0);
+                // Screen y grows downward unless the axis is reversed.
+                let off_px = -off / yspan * ah * if fig.yrev { -1.0 } else { 1.0 };
+                let base0 = sx(0.0);
+                let paint = bar_paint(s, &col);
                 for i in 0..n {
                     if let Some((val, pos)) = pt(i) {
+                        let base = s.bar.base.get(i).map(|&b| sx(b)).filter(|b| b.is_finite()).unwrap_or(base0).clamp(ax, ax + aw);
                         let (xl, w) = if val <= base { (val, base - val) } else { (base, val - base) };
                         o.push_str(&format!(
-                            "<rect x=\"{xl:.2}\" y=\"{:.2}\" width=\"{w:.2}\" height=\"{bh_px:.2}\" fill=\"{col}\" fill-opacity=\"0.75\" stroke=\"{col}\" stroke-width=\"1\"/>\n",
-                            pos - bh_px / 2.0
+                            "<rect x=\"{xl:.2}\" y=\"{:.2}\" width=\"{w:.2}\" height=\"{bh_px:.2}\" {paint}/>\n",
+                            pos + off_px - bh_px / 2.0
                         ));
                     }
                 }
@@ -1416,10 +2004,11 @@ fill=\"{col}\" fill-opacity=\"0.75\" stroke=\"{col}\" stroke-width=\"1\"/>\n",
                 }
             }
             SeriesKind::ErrorBar => {
-                // Vertical bar y±e with caps, plus a centre marker.
+                // Vertical bar y±e with caps; the connecting line and any
+                // markers come from the common line/marker pass below.
                 let cap = 4.0;
                 for i in 0..n {
-                    if let Some((x, y)) = pt(i) {
+                    if let Some((x, _)) = pt(i) {
                         if let Some(err) = &s.err {
                             if let Some(&e) = err.get(i) {
                                 let (lo, hi) = (sy(s.y[i] - e), sy(s.y[i] + e));
@@ -1436,7 +2025,30 @@ fill=\"{col}\" fill-opacity=\"0.75\" stroke=\"{col}\" stroke-width=\"1\"/>\n",
                                 }
                             }
                         }
-                        draw_marker(o, s.spec.marker.unwrap_or(Marker::Circle), x, y, &col);
+                    }
+                }
+            }
+            SeriesKind::Image if image_is_curved(s) => {
+                // Curved pcolor grid: each cell a quadrilateral through its
+                // four grid points, black-edged when shading is faceted.
+                let (rows, cols) = s.zshape;
+                let (cl, ch) = caxis(fig);
+                let cspan = (ch - cl).abs().max(f64::EPSILON);
+                let at = |r: usize, c: usize| (s.x[c * (rows + 1) + r], s.y[c * (rows + 1) + r]);
+                for c in 0..cols {
+                    for r in 0..rows {
+                        let Some(&zv) = s.z.get(c * rows + r).filter(|v| v.is_finite()) else { continue };
+                        let corners = [at(r, c), at(r + 1, c), at(r + 1, c + 1), at(r, c + 1)];
+                        if !corners.iter().all(|p| p.0.is_finite() && p.1.is_finite()) {
+                            continue;
+                        }
+                        let fill = fig.cmap.map((zv - cl) / cspan).hex();
+                        let edge = if fig.shading == Shading::Faceted { "#000000".to_string() } else { fill.clone() };
+                        let mut d = String::new();
+                        for (k, p) in corners.iter().enumerate() {
+                            d.push_str(&format!("{}{:.2},{:.2}", if k == 0 { "M" } else { "L" }, sx(p.0), sy(p.1)));
+                        }
+                        o.push_str(&format!("<path d=\"{d}Z\" fill=\"{fill}\" stroke=\"{edge}\" stroke-width=\"0.5\"/>\n"));
                     }
                 }
             }
@@ -1447,6 +2059,10 @@ fill=\"{col}\" fill-opacity=\"0.75\" stroke=\"{col}\" stroke-width=\"1\"/>\n",
                 // Subsample stride so the SVG stays a reasonable size.
                 let stride = ((rows.saturating_mul(cols)) as f64 / 40_000.0).sqrt().ceil().max(1.0) as usize;
                 let (dx, dy) = (half_step(&s.x), half_step(&s.y));
+                // `pcolor` cells run between given edges and, shaded
+                // faceted (the default), show black grid lines.
+                let edged = image_has_edges(s);
+                let grid = edged && fig.shading == Shading::Faceted;
                 for r in (0..rows).step_by(stride) {
                     for c in (0..cols).step_by(stride) {
                         let Some(&zv) = s.z.get(c * rows + r) else { continue };
@@ -1456,13 +2072,23 @@ fill=\"{col}\" fill-opacity=\"0.75\" stroke=\"{col}\" stroke-width=\"1\"/>\n",
                         let (Some(&xc), Some(&yc)) = (s.x.get(c), s.y.get(r)) else { continue };
                         let fill = fig.cmap.map((zv - cl) / cspan).hex();
                         // Cell spans `stride` cells on each side (subsampling merges them).
-                        let (xa, xb) = (xc - dx * stride as f64, xc + dx * stride as f64);
-                        let (ya, yb) = (yc - dy * stride as f64, yc + dy * stride as f64);
+                        let (xa, xb, ya, yb) = if edged {
+                            let xe = s.x.get((c + stride).min(cols)).copied().unwrap_or(xc);
+                            let ye = s.y.get((r + stride).min(rows)).copied().unwrap_or(yc);
+                            (xc, xe, yc, ye)
+                        } else {
+                            (xc - dx * stride as f64, xc + dx * stride as f64, yc - dy * stride as f64, yc + dy * stride as f64)
+                        };
                         let (px0, px1) = (sx(xa), sx(xb));
                         let (py0, py1) = (sy(ya), sy(yb));
                         let (rx, rw) = (px0.min(px1), (px1 - px0).abs());
                         let (ry, rh) = (py0.min(py1), (py1 - py0).abs());
-                        o.push_str(&format!("<rect x=\"{rx:.2}\" y=\"{ry:.2}\" width=\"{rw:.2}\" height=\"{rh:.2}\" fill=\"{fill}\"/>\n"));
+                        // A same-colour hairline closes the anti-aliasing
+                        // seams that otherwise show as a faint grid.
+                        let edge = if grid { "#000000".to_string() } else { fill.clone() };
+                        o.push_str(&format!(
+                            "<rect x=\"{rx:.2}\" y=\"{ry:.2}\" width=\"{rw:.2}\" height=\"{rh:.2}\" fill=\"{fill}\" stroke=\"{edge}\" stroke-width=\"0.5\"/>\n"
+                        ));
                     }
                 }
             }
@@ -1472,8 +2098,13 @@ fill=\"{col}\" fill-opacity=\"0.75\" stroke=\"{col}\" stroke-width=\"1\"/>\n",
                 if let Some((x, y)) = pt(0) {
                     let size = s.spec.size.unwrap_or(12.0).clamp(1.0, 400.0);
                     let label = s.labels.first().map(String::as_str).unwrap_or("");
+                    let anchor = match s.spec.align {
+                        Some(Anchor::Middle) => " text-anchor=\"middle\"",
+                        Some(Anchor::End) => " text-anchor=\"end\"",
+                        _ => "",
+                    };
                     o.push_str(&format!(
-                        "<text x=\"{x:.2}\" y=\"{:.2}\" font-size=\"{size:.1}\" fill=\"{col}\">{}</text>\n",
+                        "<text x=\"{x:.2}\" y=\"{:.2}\" font-size=\"{size:.1}\" fill=\"{col}\"{anchor}>{}</text>\n",
                         y + size * 0.35,
                         esc(label)
                     ));
@@ -1492,9 +2123,14 @@ fill=\"{col}\" fill-opacity=\"0.75\" stroke=\"{col}\" stroke-width=\"1\"/>\n",
                         let (rx, rw) = (px0.min(px1), (px1 - px0).abs());
                         let (ry, rh) = (py0.min(py1), (py1 - py0).abs());
                         if rx.is_finite() && ry.is_finite() && rw > 0.0 && rh > 0.0 {
+                            // Scaled up, pixels stay crisp squares (MATLAB
+                            // shows image pixels unsmoothed); scaled down,
+                            // smoothing avoids aliasing.
+                            let crisp = rw >= cols as f64 && rh >= rows as f64;
+                            let render = if crisp { " image-rendering=\"optimizeSpeed\" style=\"image-rendering:pixelated\"" } else { "" };
                             o.push_str(&format!(
                                 "<image x=\"{rx:.2}\" y=\"{ry:.2}\" width=\"{rw:.2}\" height=\"{rh:.2}\" \
-preserveAspectRatio=\"none\" href=\"data:image/png;base64,{}\"/>\n",
+preserveAspectRatio=\"none\"{render} href=\"data:image/png;base64,{}\"/>\n",
                                 b64(&png)
                             ));
                         }
@@ -1507,20 +2143,20 @@ preserveAspectRatio=\"none\" href=\"data:image/png;base64,{}\"/>\n",
                     continue;
                 }
                 let n = rows + 1;
-                let mut left = vec![0.0f64; 2 * n + 2];
-                let mut right = vec![0.0f64; 2 * n + 2];
+                // Node x: leaves at their display slots, each merge midway
+                // between its two children (MATLAB's layout).
+                let mut xpos = vec![0.0f64; 2 * n + 2];
                 let mut height = vec![0.0f64; 2 * n + 2];
-                for i in 1..=n {
-                    left[i] = i as f64;
-                    right[i] = i as f64;
+                for (i, slot) in xpos.iter_mut().enumerate().take(n + 1).skip(1) {
+                    *slot = s.x.get(i - 1).copied().unwrap_or(i as f64);
                 }
                 for r in 0..rows {
                     let a = s.z.get(r * 3).copied().unwrap_or(0.0).round() as usize;
                     let b = s.z.get(r * 3 + 1).copied().unwrap_or(0.0).round() as usize;
                     let h = s.z.get(r * 3 + 2).copied().unwrap_or(0.0);
                     let new = n + r + 1;
-                    let xa = (left.get(a).copied().unwrap_or(0.0) + right.get(a).copied().unwrap_or(0.0)) / 2.0;
-                    let xb = (left.get(b).copied().unwrap_or(0.0) + right.get(b).copied().unwrap_or(0.0)) / 2.0;
+                    let xa = xpos.get(a).copied().unwrap_or(0.0);
+                    let xb = xpos.get(b).copied().unwrap_or(0.0);
                     let ya = height.get(a).copied().unwrap_or(0.0);
                     let yb = height.get(b).copied().unwrap_or(0.0);
                     let color = s.colors.get(r).copied().or(s.spec.color).unwrap_or(CYCLE[0]).hex();
@@ -1531,30 +2167,14 @@ preserveAspectRatio=\"none\" href=\"data:image/png;base64,{}\"/>\n",
                     if [p1, p2, p3, p4, p5, p6, p7, p8].iter().all(|v| v.is_finite()) {
                         o.push_str(&format!("<path d=\"M{:.2},{:.2}L{:.2},{:.2}M{:.2},{:.2}L{:.2},{:.2}M{:.2},{:.2}L{:.2},{:.2}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"1.4\"/>\n", p1,p2,p3,p4,p5,p6,p7,p8,p3,p4,p7,p8));
                     }
-                    let new_left = left[a].min(left[b]);
-                    if let Some(slot) = left.get_mut(new) {
-                        *slot = new_left;
-                    }
-                    let new_right = right[a].max(right[b]);
-                    if let Some(slot) = right.get_mut(new) {
-                        *slot = new_right;
+                    if let Some(slot) = xpos.get_mut(new) {
+                        *slot = (xa + xb) / 2.0;
                     }
                     if let Some(slot) = height.get_mut(new) {
                         *slot = h;
                     }
                 }
-                for (i, label) in s.labels.iter().enumerate().take(n) {
-                    let p = sx((i + 1) as f64);
-                    let q = sy(0.0);
-                    if p.is_finite() && q.is_finite() {
-                        o.push_str(&format!(
-                            "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"9\" fill=\"#1a1a1a\" text-anchor=\"middle\">{}</text>\n",
-                            p,
-                            q + 11.0,
-                            esc(label)
-                        ));
-                    }
-                }
+                // Leaf labels are the x tick labels (set by `dendrogram`).
             }
             SeriesKind::Quiver => {
                 let color = s.spec.color.unwrap_or(CYCLE[0]).hex();
@@ -1569,8 +2189,24 @@ preserveAspectRatio=\"none\" href=\"data:image/png;base64,{}\"/>\n",
                     let len = (dx * dx + dy * dy).sqrt().max(1e-9);
                     let (ux, uy) = (dx / len, dy / len);
                     let (px, py) = (-uy, ux);
-                    let (ax, ay) = (x1 - 7.0 * ux, y1 - 7.0 * uy);
-                    o.push_str(&format!("<path d=\"M{:.2},{:.2}L{:.2},{:.2}M{:.2},{:.2}L{:.2},{:.2}M{:.2},{:.2}L{:.2},{:.2}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"1.2\"/>\n", x0,y0,x1,y1,ax+3.0*px,ay+3.0*py,x1,y1,ax-3.0*px,ay-3.0*py,x1,y1));
+                    // The head scales with the arrow (at most 7 px) so short
+                    // arrows stay arrows.
+                    let head = (0.3 * len).min(7.0);
+                    let (ax, ay) = (x1 - head * ux, y1 - head * uy);
+                    let hw = head * 3.0 / 7.0;
+                    o.push_str(&format!(
+                        "<path d=\"M{:.2},{:.2}L{:.2},{:.2}M{:.2},{:.2}L{:.2},{:.2}L{:.2},{:.2}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"1.2\"/>\n",
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        ax + hw * px,
+                        ay + hw * py,
+                        x1,
+                        y1,
+                        ax - hw * px,
+                        ay - hw * py
+                    ));
                 }
             }
             SeriesKind::Venn => {
@@ -1584,23 +2220,28 @@ preserveAspectRatio=\"none\" href=\"data:image/png;base64,{}\"/>\n",
                     _ => vec![(-0.45, -0.45), (0.45, -0.45), (-0.45, 0.45), (0.45, 0.45)],
                 };
                 let radius = if n == 4 { 0.62 } else { 0.72 };
+                // The radius is in data units like the centres, so the
+                // overlaps hold at any figure size.
                 for (i, (cx, cy)) in centers.iter().enumerate() {
                     let color = s.colors.get(i).copied().unwrap_or(CYCLE[i % CYCLE.len()]).hex();
+                    let (rx, ry) = ((sx(cx + radius) - sx(*cx)).abs(), (sy(cy + radius) - sy(*cy)).abs());
                     o.push_str(&format!(
-                        "<circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"{:.2}\" fill=\"{}\" fill-opacity=\"0.20\" stroke=\"{}\" stroke-width=\"1.5\"/>\n",
+                        "<ellipse cx=\"{:.2}\" cy=\"{:.2}\" rx=\"{rx:.2}\" ry=\"{ry:.2}\" fill=\"{}\" fill-opacity=\"0.20\" stroke=\"{}\" stroke-width=\"1.5\"/>\n",
                         sx(*cx),
                         sy(*cy),
-                        radius * 70.0,
                         color,
                         color
                     ));
                 }
+                // Set names just outside their circle: above for the upper
+                // circles, below for the lower ones.
                 for (i, label) in s.labels.iter().enumerate().take(n) {
                     let (cx, cy) = centers[i];
+                    let ly = if cy >= 0.0 { cy + radius + 0.1 } else { cy - radius - 0.16 };
                     o.push_str(&format!(
-                        "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"10\" fill=\"#1a1a1a\" text-anchor=\"middle\">{}</text>\n",
+                        "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"12\" font-weight=\"bold\" fill=\"#1a1a1a\" text-anchor=\"middle\">{}</text>\n",
                         sx(cx),
-                        sy(cy),
+                        sy(ly),
                         esc(label)
                     ));
                 }
@@ -1616,6 +2257,14 @@ preserveAspectRatio=\"none\" href=\"data:image/png;base64,{}\"/>\n",
                     }
                     px /= inc.len() as f64;
                     py /= inc.len() as f64;
+                    // A set's own region: pushed out from the overlaps.
+                    if inc.len() == 1 {
+                        let d = (px * px + py * py).sqrt();
+                        if d > 0.0 {
+                            px += px / d * 0.3 * radius;
+                            py += py / d * 0.3 * radius;
+                        }
+                    }
                     let count = s.z.get(mask).copied().unwrap_or(0.0);
                     if count > 0.0 {
                         o.push_str(&format!(
@@ -1630,11 +2279,22 @@ preserveAspectRatio=\"none\" href=\"data:image/png;base64,{}\"/>\n",
             SeriesKind::Graph => {
                 let n = s.zshape.0;
                 let directed = s.levels.first().copied().unwrap_or(0.0) != 0.0;
-                let edge_color = s.spec.color.unwrap_or(Rgb(0x77, 0x77, 0x77)).hex();
+                // MATLAB's graph plot: thin half-transparent edges, arrows
+                // midway along directed edges, small filled nodes, labels to
+                // the upper right.
+                let edge_color = s.spec.color.unwrap_or(CYCLE[0]).hex();
+                // Edge labels follow the node labels, one per edge in the
+                // order of the graph's edge table (self-loops count).
+                let mut edge_no = 0usize;
                 for i in 0..n {
                     for j in 0..n {
                         let w = s.z.get(j * n + i).copied().unwrap_or(0.0);
-                        if w == 0.0 || i == j || (!directed && j < i) {
+                        if w == 0.0 || (!directed && j < i) {
+                            continue;
+                        }
+                        let label = s.labels.get(n + edge_no);
+                        edge_no += 1;
+                        if i == j {
                             continue;
                         }
                         let (x0, y0) = (sx(s.x.get(i).copied().unwrap_or(0.0)), sy(s.y.get(i).copied().unwrap_or(0.0)));
@@ -1643,15 +2303,24 @@ preserveAspectRatio=\"none\" href=\"data:image/png;base64,{}\"/>\n",
                             continue;
                         }
                         o.push_str(&format!(
-                            "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{edge_color}\" stroke-width=\"1.2\"/>\n",
+                            "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{edge_color}\" stroke-opacity=\"0.5\" stroke-width=\"1\"/>\n",
                             x0, y0, x1, y1
                         ));
+                        if let Some(l) = label.filter(|l| !l.is_empty()) {
+                            o.push_str(&format!(
+                                "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"9\" fill=\"#262626\" text-anchor=\"middle\">{}</text>\n",
+                                (x0 + x1) / 2.0,
+                                (y0 + y1) / 2.0 - 3.0,
+                                esc(l)
+                            ));
+                        }
                         if directed {
                             let dx = x1 - x0;
                             let dy = y1 - y0;
                             let len = (dx * dx + dy * dy).sqrt().max(1e-9);
                             let (ux, uy) = (dx / len, dy / len);
-                            let (ax, ay) = (x1 - 8.0 * ux, y1 - 8.0 * uy);
+                            // Arrow tip a little past the edge's midpoint.
+                            let (ax, ay) = ((x0 + x1) / 2.0 + 4.0 * ux, (y0 + y1) / 2.0 + 4.0 * uy);
                             o.push_str(&format!(
                                 "<path d=\"M{ax:.2},{ay:.2}L{:.2},{:.2}L{:.2},{:.2}Z\" fill=\"{edge_color}\"/>\n",
                                 ax - 4.0 * ux - 3.0 * uy,
@@ -1667,44 +2336,52 @@ preserveAspectRatio=\"none\" href=\"data:image/png;base64,{}\"/>\n",
                     if !p.0.is_finite() || !p.1.is_finite() {
                         continue;
                     }
-                    let color = s.colors.get(i).copied().unwrap_or(CYCLE[0]).hex();
-                    o.push_str(&format!("<circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"7\" fill=\"{}\" stroke=\"#333333\"/>\n", p.0, p.1, color));
-                    if let Some(label) = s.labels.get(i) {
+                    let color = s.colors.get(i).copied().or(s.spec.color).unwrap_or(CYCLE[0]).hex();
+                    o.push_str(&format!("<circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"3\" fill=\"{}\"/>\n", p.0, p.1, color));
+                    if let Some(label) = s.labels.get(i).filter(|l| !l.is_empty()) {
                         o.push_str(&format!(
-                            "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"9\" fill=\"#1a1a1a\" text-anchor=\"middle\">{}</text>\n",
-                            p.0,
-                            p.1 - 9.0,
+                            "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"10\" fill=\"#262626\">{}</text>\n",
+                            p.0 + 4.0,
+                            p.1 - 4.0,
                             esc(label)
                         ));
                     }
                 }
             }
             SeriesKind::ContourF => {
+                // Filled bands between consecutive levels, each one flat
+                // colour, then the level lines on top (MATLAB's black edges).
                 let (cl, ch) = caxis(fig);
                 let span = (ch - cl).abs().max(f64::EPSILON);
-                let rows = s.zshape.0;
-                let cols = s.zshape.1;
-                for r in 0..rows.saturating_sub(1) {
-                    for c in 0..cols.saturating_sub(1) {
-                        let z00 = s.z.get(r.saturating_mul(cols).saturating_add(c)).copied().unwrap_or(f64::NAN);
-                        let z10 = s.z.get((r + 1).saturating_mul(cols).saturating_add(c)).copied().unwrap_or(f64::NAN);
-                        let z01 = s.z.get(r.saturating_mul(cols).saturating_add(c + 1)).copied().unwrap_or(f64::NAN);
-                        let z11 = s.z.get((r + 1).saturating_mul(cols).saturating_add(c + 1)).copied().unwrap_or(f64::NAN);
-                        if !(z00.is_finite() && z10.is_finite() && z01.is_finite() && z11.is_finite()) {
-                            continue;
+                let levels = contour_levels(s, cl, ch);
+                for (poly, v) in contour_fill_polys(s, &levels) {
+                    let col = fig.cmap.map(((v - cl) / span).clamp(0.0, 1.0)).hex();
+                    let mut d = String::new();
+                    for (k, p) in poly.iter().enumerate() {
+                        let (px_, py_) = (sx(p.0), sy(p.1));
+                        if !(px_.is_finite() && py_.is_finite()) {
+                            d.clear();
+                            break;
                         }
-                        let avg = 0.25 * (z00 + z10 + z01 + z11);
-                        let col = fig.cmap.map(((avg - cl) / span).clamp(0.0, 1.0)).hex();
-                        let (x0, x1) = (s.x.get(c).copied().unwrap_or(0.0), s.x.get(c + 1).copied().unwrap_or(0.0));
-                        let (y0, y1) = (s.y.get(r).copied().unwrap_or(0.0), s.y.get(r + 1).copied().unwrap_or(0.0));
-                        let pts = [(sx(x0), sy(y0)), (sx(x1), sy(y0)), (sx(x1), sy(y1)), (sx(x0), sy(y1))];
-                        if pts.iter().all(|p| p.0.is_finite() && p.1.is_finite()) {
-                            o.push_str(&format!(
-                                "<path d=\"M{:.2},{:.2}L{:.2},{:.2}L{:.2},{:.2}L{:.2},{:.2}Z\" fill=\"{}\" stroke=\"{}\" stroke-width=\"0.4\"/>\n",
-                                pts[0].0, pts[0].1, pts[1].0, pts[1].1, pts[2].0, pts[2].1, pts[3].0, pts[3].1, col, col
-                            ));
+                        d.push_str(&format!("{}{px_:.2},{py_:.2}", if k == 0 { "M" } else { "L" }));
+                    }
+                    if !d.is_empty() {
+                        // A same-colour hairline stroke hides anti-aliasing
+                        // seams between neighbouring pieces.
+                        o.push_str(&format!("<path d=\"{d}Z\" fill=\"{col}\" stroke=\"{col}\" stroke-width=\"0.5\"/>\n"));
+                    }
+                }
+                let mut d = String::new();
+                for lv in &levels {
+                    for (a, b) in contour_segments(s, *lv) {
+                        let (pa, pb) = ((sx(a.0), sy(a.1)), (sx(b.0), sy(b.1)));
+                        if pa.0.is_finite() && pa.1.is_finite() && pb.0.is_finite() && pb.1.is_finite() {
+                            d.push_str(&format!("M{:.2},{:.2}L{:.2},{:.2}", pa.0, pa.1, pb.0, pb.1));
                         }
                     }
+                }
+                if !d.is_empty() {
+                    o.push_str(&format!("<path d=\"{d}\" fill=\"none\" stroke=\"#1a1a1a\" stroke-width=\"0.6\"/>\n"));
                 }
             }
             SeriesKind::Contour => {
@@ -1722,18 +2399,30 @@ preserveAspectRatio=\"none\" href=\"data:image/png;base64,{}\"/>\n",
                     o.push_str(&format!("<path d=\"{d}\" fill=\"none\" stroke=\"{col}\" stroke-width=\"1.2\"/>\n"));
                 }
             }
+            SeriesKind::Patch => {
+                let mut d = String::new();
+                for (x, y) in (0..n).filter_map(&pt) {
+                    d.push_str(&format!("{}{x:.2},{y:.2}", if d.is_empty() { 'M' } else { 'L' }));
+                }
+                if !d.is_empty() {
+                    d.push('Z');
+                    let fill = if s.face.no_face {
+                        "none".to_string()
+                    } else {
+                        let a = s.face.alpha.unwrap_or(1.0).clamp(0.0, 1.0);
+                        format!("{col}\" fill-opacity=\"{a:.3}")
+                    };
+                    let stroke = if s.face.no_edge { "none".to_string() } else { s.face.edge.unwrap_or(Rgb(0, 0, 0)).hex() };
+                    o.push_str(&format!("<path d=\"{d}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"1\" stroke-linejoin=\"round\"/>\n"));
+                }
+            }
             _ => {}
         }
         // The line itself — Line and Stairs both draw a polyline (stairs
         // inserts the horizontal-then-vertical elbow at each step).
-        let draw_line = matches!(s.kind, SeriesKind::Line | SeriesKind::Stairs) && s.spec.dash != DashStyle::None;
+        let draw_line = matches!(s.kind, SeriesKind::Line | SeriesKind::Stairs | SeriesKind::ErrorBar) && s.spec.dash != DashStyle::None;
         if draw_line && n > 1 {
-            let dash = match s.spec.dash {
-                DashStyle::Dashed => " stroke-dasharray=\"8,4\"",
-                DashStyle::Dotted => " stroke-dasharray=\"2,3\"",
-                DashStyle::DashDot => " stroke-dasharray=\"8,4,2,4\"",
-                _ => "",
-            };
+            let dash = dash_attr(s.spec.dash);
             let mut d = String::new();
             let mut started = false;
             let mut prev: Option<(f64, f64)> = None;
@@ -1756,32 +2445,37 @@ preserveAspectRatio=\"none\" href=\"data:image/png;base64,{}\"/>\n",
                 }
                 prev = Some((cx, cy));
             }
-            o.push_str(&format!("<path d=\"{d}\" fill=\"none\" stroke=\"{col}\" stroke-width=\"1.6\"{dash}/>\n"));
+            let w = num_attr(line_px(s.spec.width, 1.6));
+            o.push_str(&format!("<path d=\"{d}\" fill=\"none\" stroke=\"{col}\" stroke-width=\"{w}\"{dash}/>\n"));
         }
         // Markers.
         let marker = match s.kind {
             SeriesKind::Scatter | SeriesKind::Stem => Some(s.spec.marker.unwrap_or(Marker::Circle)),
-            SeriesKind::ErrorBar => None, // drawn with the bars above
             _ => s.spec.marker,
         };
         if let Some(mk) = marker {
             for i in 0..n {
                 if let Some((x, y)) = pt(i) {
-                    let point_color = s.colors.get(i).map(|c| c.hex()).unwrap_or_else(|| col.clone());
-                    draw_marker(o, mk, x, y, &point_color);
+                    draw_marker(o, mk, x, y, &marker_style(s, i));
                 }
             }
         }
     }
     o.push_str("</g>\n");
 
-    draw_labels(o, fig, ax, ay, aw, ah);
+    draw_title_legend(o, fig, ax, ay, aw, ah, !fig.axis_off);
     draw_colorbar(o, fig, ax, ay, aw, ah);
 }
 
 /// Title, axis labels and the legend box — shared by the 2-D, 3-D and pie
 /// renderers.
 fn draw_labels(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64) {
+    draw_title_legend(o, fig, ax, ay, aw, ah, true);
+}
+
+/// Title and legend, plus the 2-D x/y axis names when `axis_names` (3-D
+/// axes place theirs along the box edges instead — see [`labels3d`]).
+fn draw_title_legend(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64, axis_names: bool) {
     if let Some(t) = &fig.title {
         o.push_str(&format!(
             "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"15\" font-weight=\"bold\" text-anchor=\"middle\">{}</text>\n",
@@ -1789,6 +2483,10 @@ fn draw_labels(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64)
             ay - 16.0,
             esc(t)
         ));
+    }
+    if !axis_names {
+        draw_legend(o, fig, ax, ay, aw);
+        return;
     }
     if let Some(t) = &fig.xlabel {
         o.push_str(&format!(
@@ -1799,8 +2497,9 @@ fn draw_labels(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64)
         ));
     }
     if let Some(t) = &fig.ylabel {
+        let fill = if fig.yy.is_some() { format!(" fill=\"{}\"", CYCLE[0].hex()) } else { String::new() };
         o.push_str(&format!(
-            "<text transform=\"rotate(-90 {:.2} {:.2})\" x=\"{:.2}\" y=\"{:.2}\" font-size=\"13\" text-anchor=\"middle\">{}</text>\n",
+            "<text transform=\"rotate(-90 {:.2} {:.2})\" x=\"{:.2}\" y=\"{:.2}\" font-size=\"13\"{fill} text-anchor=\"middle\">{}</text>\n",
             ax - 52.0,
             ay + ah / 2.0,
             ax - 52.0,
@@ -1808,8 +2507,21 @@ fn draw_labels(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64)
             esc(t)
         ));
     }
+    draw_legend(o, fig, ax, ay, aw);
+}
 
-    // Legend box, top-right inside the axes.
+/// The SVG dash attribute for a line style (empty for solid).
+fn dash_attr(dash: DashStyle) -> &'static str {
+    match dash {
+        DashStyle::Dashed => " stroke-dasharray=\"8,4\"",
+        DashStyle::Dotted => " stroke-dasharray=\"2,3\"",
+        DashStyle::DashDot => " stroke-dasharray=\"8,4,2,4\"",
+        _ => "",
+    }
+}
+
+/// Legend box, top-right inside the axes.
+fn draw_legend(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64) {
     if !fig.legend.is_empty() {
         let rows = fig.legend.len().min(fig.series.len().max(1));
         let lw = fig.legend.iter().take(rows).map(|s| s.chars().count()).max().unwrap_or(0) as f64 * 7.5 + 46.0;
@@ -1823,11 +2535,37 @@ fill=\"#ffffff\" fill-opacity=\"0.9\" stroke=\"#cccccc\"/>\n"
         for (i, name) in fig.legend.iter().take(rows).enumerate() {
             let y = ly + 14.0 + i as f64 * 18.0;
             let col = fig.series.get(i).and_then(|s| s.spec.color).unwrap_or(CYCLE[i % CYCLE.len()]).hex();
-            o.push_str(&format!(
-                "<line x1=\"{:.2}\" y1=\"{y:.2}\" x2=\"{:.2}\" y2=\"{y:.2}\" stroke=\"{col}\" stroke-width=\"2\"/>\n",
-                lx + 8.0,
-                lx + 34.0
-            ));
+            let filled = fig.series.get(i).filter(|s| matches!(s.kind, SeriesKind::Bar | SeriesKind::BarH | SeriesKind::Area | SeriesKind::Patch));
+            if let Some(s) = filled {
+                // Filled kinds show a swatch box, as MATLAB's legend does,
+                // with the patch's own face and edge.
+                let fill = if s.face.no_face { "none".to_string() } else { col.clone() };
+                let edge = if s.face.no_edge { "none".to_string() } else { s.face.edge.unwrap_or(Rgb(0, 0, 0)).hex() };
+                let alpha = s.face.alpha.filter(|a| a.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0);
+                o.push_str(&format!(
+                    "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"26\" height=\"10\" fill=\"{fill}\" fill-opacity=\"{alpha:.2}\" stroke=\"{edge}\" stroke-width=\"0.8\"/>\n",
+                    lx + 8.0,
+                    y - 5.0
+                ));
+            } else {
+                // A line sample, and the marker for marked series (only the
+                // marker when the series has no line).
+                let s = fig.series.get(i);
+                let marker = s.and_then(|s| s.spec.marker);
+                if s.is_none_or(|s| s.spec.dash != DashStyle::None) {
+                    let dash = s.map(|s| dash_attr(s.spec.dash)).unwrap_or("");
+                    o.push_str(&format!(
+                        "<line x1=\"{:.2}\" y1=\"{y:.2}\" x2=\"{:.2}\" y2=\"{y:.2}\" stroke=\"{col}\" stroke-width=\"2\"{dash}/>\n",
+                        lx + 8.0,
+                        lx + 34.0
+                    ));
+                }
+                if let (Some(s), Some(mk)) = (s, marker) {
+                    let mut st = marker_style(s, 0);
+                    st.radius = st.radius.min(6.0);
+                    draw_marker(o, mk, lx + 21.0, y, &st);
+                }
+            }
             o.push_str(&format!("<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"11\">{}</text>\n", lx + 40.0, y + 4.0, esc(name)));
         }
     }
@@ -1835,6 +2573,63 @@ fill=\"#ffffff\" fill-opacity=\"0.9\" stroke=\"#cccccc\"/>\n"
 
 /// Half the median spacing of a coordinate vector — the cell half-width used
 /// to turn `imagesc` centre coordinates into cell edges.
+/// Smallest gap between bar positions — the slot one group occupies
+/// (1 for a single bar, as `bar(5)` draws a 0.8-wide bar).
+fn bar_slot(pos: &[f64]) -> f64 {
+    let mut gap = f64::INFINITY;
+    for w in pos.windows(2) {
+        let d = (w[1] - w[0]).abs();
+        if d > 0.0 && d.is_finite() {
+            gap = gap.min(d);
+        }
+    }
+    if gap.is_finite() {
+        gap
+    } else {
+        1.0
+    }
+}
+
+/// SVG fill and stroke for a bar: MATLAB's opaque face in the series colour
+/// with a black edge, unless `FaceColor`/`EdgeColor`/`FaceAlpha` (or
+/// `histogram`'s translucent face and dark-grey edge) say otherwise.
+fn bar_paint(s: &Series, col: &str) -> String {
+    let fill = if s.face.no_face { "none" } else { col };
+    let alpha = s.face.alpha.filter(|a| a.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0);
+    let edge = if s.face.no_edge { "none".to_string() } else { s.face.edge.unwrap_or(Rgb(0, 0, 0)).hex() };
+    format!("fill=\"{fill}\" fill-opacity=\"{alpha:.2}\" stroke=\"{edge}\" stroke-width=\"0.8\"")
+}
+
+/// Width of one bar and its offset from the group centre, in data units.
+/// A lone series fills `BarWidth` (0.8) of the slot; `n` grouped series
+/// share a group `min(0.8, n/(n+1.5))` of the slot wide (scaled by
+/// `BarWidth / 0.8`) and sit side by side.
+fn bar_geom(s: &Series, pos: &[f64]) -> (f64, f64) {
+    let slot = bar_slot(pos);
+    let bw = s.bar.width.filter(|w| w.is_finite() && *w > 0.0).unwrap_or(0.8);
+    match s.bar.group {
+        Some((k, n)) if n > 1 => {
+            let nf = n as f64;
+            let w = slot * 0.8f64.min(nf / (nf + 1.5)) * (bw / 0.8) / nf;
+            (w, (k as f64 - (nf - 1.0) / 2.0) * w)
+        }
+        _ => (slot * bw, 0.0),
+    }
+}
+
+/// True for a colour grid whose coordinates are cell edges (one more than
+/// the cells in each direction), as `pcolor` stores them.
+pub fn image_has_edges(s: &Series) -> bool {
+    s.kind == SeriesKind::Image && ((s.x.len() == s.zshape.1 + 1 && s.y.len() == s.zshape.0 + 1) || image_is_curved(s))
+}
+
+/// A `pcolor` grid with every grid point's own x and y (column-major, one
+/// more row and column than the cells): cells are drawn as quadrilaterals.
+pub fn image_is_curved(s: &Series) -> bool {
+    let n = (s.zshape.0 + 1) * (s.zshape.1 + 1);
+    s.kind == SeriesKind::Image && s.zshape.0 > 0 && s.x.len() == n && s.y.len() == n
+}
+
 fn half_step(v: &[f64]) -> f64 {
     if v.len() < 2 {
         return 0.5;
@@ -1860,7 +2655,11 @@ pub fn caxis(fig: &Figure) -> (f64, f64) {
     let mut hi = f64::NEG_INFINITY;
     for s in &fig.series {
         if s.zshape != (0, 0) {
-            for &v in &s.z {
+            // A `pcolor` grid also counts the colour values its cells do
+            // not show (the last row and column), kept in `levels`.
+            let extra = if image_has_edges(s) { s.levels.as_slice() } else { &[] };
+            let values = if s.cdata.is_empty() { &s.z } else { &s.cdata };
+            for &v in values.iter().chain(extra) {
                 if v.is_finite() {
                     lo = lo.min(v);
                     hi = hi.max(v);
@@ -1903,13 +2702,21 @@ pub fn contour_levels(s: &Series, lo: f64, hi: f64) -> Vec<f64> {
 }
 
 /// Marching squares over the series grid at `lv` — returns line segments in
-/// data coordinates. `z` is column-major `rows × cols`; `x`/`y` hold the
-/// column/row coordinates.
-/// Marching-squares segments for a contour level over the series grid.
+/// data coordinates. `z` is column-major `rows × cols`; `x`/`y` hold either
+/// the column/row coordinates (`contour`) or one position per grid vertex,
+/// column-major like `z` (`surfc`, whose X/Y may be any meshgrid).
 pub fn contour_segments(s: &Series, lv: f64) -> Vec<((f64, f64), (f64, f64))> {
     let (rows, cols) = s.zshape;
     let mut out = Vec::new();
     let z = |r: usize, c: usize| s.z.get(c * rows + r).copied().unwrap_or(f64::NAN);
+    let per_vertex = rows > 1 && s.x.len() == rows * cols && s.y.len() == rows * cols;
+    let pos = |r: usize, c: usize| -> Option<(f64, f64)> {
+        if per_vertex {
+            Some((*s.x.get(c * rows + r)?, *s.y.get(c * rows + r)?))
+        } else {
+            Some((*s.x.get(c)?, *s.y.get(r)?))
+        }
+    };
     for r in 0..rows.saturating_sub(1) {
         for c in 0..cols.saturating_sub(1) {
             let (bl, br) = (z(r, c), z(r, c + 1)); // bottom-left, bottom-right
@@ -1917,13 +2724,14 @@ pub fn contour_segments(s: &Series, lv: f64) -> Vec<((f64, f64), (f64, f64))> {
             if ![bl, br, tl, tr].iter().all(|v| v.is_finite()) {
                 continue;
             }
-            let (Some(&x0), Some(&x1), Some(&y0), Some(&y1)) = (s.x.get(c), s.x.get(c + 1), s.y.get(r), s.y.get(r + 1)) else { continue };
+            let (Some(pbl), Some(pbr), Some(ptl), Some(ptr)) = (pos(r, c), pos(r, c + 1), pos(r + 1, c), pos(r + 1, c + 1)) else { continue };
             // Edge crossing points (data coords): 0 = top, 1 = right, 2 = bottom, 3 = left.
             let lerp = |va: f64, vb: f64| if (vb - va).abs() < f64::EPSILON { 0.5 } else { (lv - va) / (vb - va) };
-            let top = (x0 + lerp(tl, tr) * (x1 - x0), y1);
-            let right = (x1, y0 + lerp(br, tr) * (y1 - y0));
-            let bottom = (x0 + lerp(bl, br) * (x1 - x0), y0);
-            let left = (x0, y0 + lerp(bl, tl) * (y1 - y0));
+            let at = |a: (f64, f64), b: (f64, f64), t: f64| (a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1));
+            let top = at(ptl, ptr, lerp(tl, tr));
+            let right = at(pbr, ptr, lerp(br, tr));
+            let bottom = at(pbl, pbr, lerp(bl, br));
+            let left = at(pbl, ptl, lerp(bl, tl));
             // Corner bits: bit0 = tl, bit1 = tr, bit2 = br, bit3 = bl.
             let idx = (usize::from(tl > lv)) | (usize::from(tr > lv) << 1) | (usize::from(br > lv) << 2) | (usize::from(bl > lv) << 3);
             match idx {
@@ -1961,30 +2769,124 @@ pub fn contour_segments(s: &Series, lv: f64) -> Vec<((f64, f64), (f64, f64))> {
     out
 }
 
-/// The `colorbar` strip — a vertical colormap gradient with min/max labels,
-/// drawn right of the axes when `fig.colorbar` and a mapped series exist.
+/// Filled-contour pieces: every grid cell is split into two triangles and
+/// each triangle is clipped to the bands between consecutive `levels`
+/// (z interpolated linearly), so band edges follow the same iso-lines as
+/// [`contour_segments`]. Returns each polygon (data coordinates) with the
+/// value its band is coloured by: the middle of the band, clamped to the
+/// data range for the open bands below the first and above the last level.
+pub fn contour_fill_polys(s: &Series, levels: &[f64]) -> Vec<(Vec<(f64, f64)>, f64)> {
+    type P = (f64, f64, f64);
+    let (rows, cols) = s.zshape;
+    let z = |r: usize, c: usize| s.z.get(c.saturating_mul(rows).saturating_add(r)).copied().unwrap_or(f64::NAN);
+    let (mut zmin, mut zmax) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &v in &s.z {
+        if v.is_finite() {
+            zmin = zmin.min(v);
+            zmax = zmax.max(v);
+        }
+    }
+    if !(zmin.is_finite() && zmax.is_finite()) {
+        return Vec::new();
+    }
+    let mut lv: Vec<f64> = levels.iter().copied().filter(|v| v.is_finite()).collect();
+    lv.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    lv.dedup();
+    // Band k spans [edges[k], edges[k+1]).
+    let mut edges = vec![f64::NEG_INFINITY];
+    edges.extend(lv.iter().copied());
+    edges.push(f64::INFINITY);
+    let band_value = |k: usize| {
+        let lo = edges.get(k).copied().unwrap_or(zmin).max(zmin);
+        let hi = edges.get(k + 1).copied().unwrap_or(zmax).min(zmax);
+        (lo + hi) / 2.0
+    };
+    let band_of = |v: f64| edges.windows(2).position(|w| v >= w[0] && v < w[1]).unwrap_or(edges.len().saturating_sub(2));
+    // Sutherland–Hodgman against `keep(z)`, cutting edges where z = t.
+    let clip = |poly: &[P], t: f64, above: bool| -> Vec<P> {
+        let inside = |p: &P| if above { p.2 >= t } else { p.2 <= t };
+        let mut out = Vec::with_capacity(poly.len() + 2);
+        for i in 0..poly.len() {
+            let (Some(a), Some(b)) = (poly.get(i), poly.get((i + 1) % poly.len())) else { continue };
+            let (ia, ib) = (inside(a), inside(b));
+            if ia {
+                out.push(*a);
+            }
+            if ia != ib {
+                let f = if (b.2 - a.2).abs() < f64::EPSILON { 0.5 } else { (t - a.2) / (b.2 - a.2) };
+                out.push((a.0 + f * (b.0 - a.0), a.1 + f * (b.1 - a.1), t));
+            }
+        }
+        out
+    };
+    let mut out = Vec::new();
+    for r in 0..rows.saturating_sub(1) {
+        for c in 0..cols.saturating_sub(1) {
+            let (Some(&x0), Some(&x1), Some(&y0), Some(&y1)) = (s.x.get(c), s.x.get(c + 1), s.y.get(r), s.y.get(r + 1)) else { continue };
+            let (bl, br, tl, tr) = ((x0, y0, z(r, c)), (x1, y0, z(r, c + 1)), (x0, y1, z(r + 1, c)), (x1, y1, z(r + 1, c + 1)));
+            for tri in [[bl, br, tr], [bl, tr, tl]] {
+                if !tri.iter().all(|p| p.2.is_finite()) {
+                    continue;
+                }
+                let tlo = tri.iter().map(|p| p.2).fold(f64::INFINITY, f64::min);
+                let thi = tri.iter().map(|p| p.2).fold(f64::NEG_INFINITY, f64::max);
+                let (k0, k1) = (band_of(tlo), band_of(thi));
+                for k in k0..=k1 {
+                    let poly = if k0 == k1 {
+                        tri.to_vec()
+                    } else {
+                        let lo = edges.get(k).copied().unwrap_or(f64::NEG_INFINITY);
+                        let hi = edges.get(k + 1).copied().unwrap_or(f64::INFINITY);
+                        let p = if lo.is_finite() { clip(&tri, lo, true) } else { tri.to_vec() };
+                        if hi.is_finite() {
+                            clip(&p, hi, false)
+                        } else {
+                            p
+                        }
+                    };
+                    if poly.len() >= 3 {
+                        out.push((poly.iter().map(|p| (p.0, p.1)).collect(), band_value(k)));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The `colorbar` strip — a vertical colormap gradient with ticks and
+/// labels, drawn in the room [`colorbar_room`] keeps right of the axes
+/// (`aw` is the already-narrowed axes width).
 fn draw_colorbar(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64) {
-    // True-colour rasters have a zshape but no mapped scalar data.
-    let has_mapped = fig.series.iter().any(|s| s.zshape != (0, 0) && s.kind != SeriesKind::ImageRgb);
-    if !fig.colorbar || !has_mapped {
+    if !has_colorbar(fig) {
         return;
     }
     let (cl, ch) = caxis(fig);
-    let bx = ax + aw + 8.0;
+    let span = (ch - cl).abs().max(f64::EPSILON);
+    let bx = ax + aw + 10.0;
     let bw = 14.0;
-    // Gradient: top of the bar is the high end of the scale.
-    let mut defs = String::from("<linearGradient id=\"cb\" x1=\"0\" y1=\"1\" x2=\"0\" y2=\"0\">");
-    for i in 0..=10 {
-        let t = i as f64 / 10.0;
-        defs.push_str(&format!("<stop offset=\"{t:.1}\" stop-color=\"{}\"/>", fig.cmap.map(t).hex()));
+    // Gradient: top of the bar is the high end of the scale. The id is
+    // unique per axes so subplots with colorbars don't share one.
+    let id = format!("cb{}_{}", ax.round() as i64, ay.round() as i64);
+    let mut defs = format!("<linearGradient id=\"{id}\" x1=\"0\" y1=\"1\" x2=\"0\" y2=\"0\">");
+    for i in 0..=20 {
+        let t = i as f64 / 20.0;
+        defs.push_str(&format!("<stop offset=\"{t:.2}\" stop-color=\"{}\"/>", fig.cmap.map(t).hex()));
     }
     defs.push_str("</linearGradient>");
     o.push_str(&format!("<defs>{defs}</defs>\n"));
     o.push_str(&format!(
-        "<rect x=\"{bx:.2}\" y=\"{ay:.2}\" width=\"{bw:.2}\" height=\"{ah:.2}\" fill=\"url(#cb)\" stroke=\"#1a1a1a\" stroke-width=\"0.6\"/>\n"
+        "<rect x=\"{bx:.2}\" y=\"{ay:.2}\" width=\"{bw:.2}\" height=\"{ah:.2}\" fill=\"url(#{id})\" stroke=\"#1a1a1a\" stroke-width=\"0.6\"/>\n"
     ));
-    o.push_str(&format!("<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"10\">{}</text>\n", bx + bw + 4.0, ay + 8.0, tick_label(ch)));
-    o.push_str(&format!("<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"10\">{}</text>\n", bx + bw + 4.0, ay + ah, tick_label(cl)));
+    for tv in ticks(cl, ch, 6) {
+        let y = ay + ah - (tv - cl) / span * ah;
+        o.push_str(&format!(
+            "<line x1=\"{:.2}\" y1=\"{y:.2}\" x2=\"{:.2}\" y2=\"{y:.2}\" stroke=\"#1a1a1a\" stroke-width=\"0.6\"/>\n",
+            bx + bw - 3.0,
+            bx + bw
+        ));
+        o.push_str(&format!("<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"10\" fill=\"#1a1a1a\">{}</text>\n", bx + bw + 4.0, y + 3.5, tick_label(tv)));
+    }
 }
 
 /// Pie chart: wedges proportional to `series.y`, CYCLE colours, labels from
@@ -2036,6 +2938,101 @@ fill=\"{col}\" stroke=\"#ffffff\" stroke-width=\"1\"/>\n"
 
 /// The 8 corners of the data box, indexed `x*4 + y*2 + z` (lo=0/hi=1 each).
 /// The 8 corners of the 3-D axes box, indexed `x*4 + y*2 + z`.
+/// Horizontal anchoring of a [`Label3d`] at its position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Anchor {
+    Start,
+    Middle,
+    End,
+}
+
+/// One text item of a 3-D axes: a tick value or an axis name, positioned in
+/// the caller's screen space (y down).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Label3d {
+    pub x: f64,
+    pub y: f64,
+    pub text: String,
+    pub anchor: Anchor,
+    /// Rotated to read bottom-to-top (the z-axis name).
+    pub vertical: bool,
+    /// An axis name rather than a tick value.
+    pub name: bool,
+}
+
+/// Tick values and axis names for a 3-D box with data `bounds`
+/// `[x0, x1, y0, y1, z0, z1]` under `fig.view`, laid out through `px`
+/// (data point → screen, y down) — shared by the SVG export and the
+/// Studio's GPU viewport so both place them alike. x/y ticks sit along the
+/// bottom edges nearest the camera, pushed away from the box centre; z
+/// ticks sit left of the leftmost vertical edge, clear of the plotted data;
+/// each axis name sits beyond the middle of its tick edge.
+pub fn labels3d(fig: &Figure, bounds: [f64; 6], px: &dyn Fn(f64, f64, f64) -> (f64, f64)) -> Vec<Label3d> {
+    let [x0, x1, y0, y1, z0, z1] = bounds;
+    let (az, el) = (fig.view.0.to_radians(), fig.view.1.to_radians());
+    let (cx, cy) = (el.cos() * az.sin(), -el.cos() * az.cos());
+    let (xn, yn) = (if cx > 0.0 { x1 } else { x0 }, if cy > 0.0 { y1 } else { y0 });
+    let centre = px((x0 + x1) / 2.0, (y0 + y1) / 2.0, (z0 + z1) / 2.0);
+    // Unit screen direction from the box centre to `p` (down if degenerate).
+    let away = |p: (f64, f64)| {
+        let (dx, dy) = (p.0 - centre.0, p.1 - centre.1);
+        let len = (dx * dx + dy * dy).sqrt();
+        if len > 1e-6 && len.is_finite() {
+            (dx / len, dy / len)
+        } else {
+            (0.0, 1.0)
+        }
+    };
+    let mut out = Vec::new();
+    let mut edge = |name: &Option<String>, tick_pts: Vec<(f64, (f64, f64))>, mid: (f64, f64)| {
+        let d = away(mid);
+        for (v, p) in tick_pts {
+            out.push(Label3d {
+                x: p.0 + d.0 * 14.0,
+                y: p.1 + d.1 * 14.0 + 3.5,
+                text: tick_label(v),
+                anchor: Anchor::Middle,
+                vertical: false,
+                name: false,
+            });
+        }
+        if let Some(t) = name {
+            out.push(Label3d {
+                x: mid.0 + d.0 * 36.0,
+                y: mid.1 + d.1 * 36.0 + 4.0,
+                text: t.clone(),
+                anchor: Anchor::Middle,
+                vertical: false,
+                name: true,
+            });
+        }
+    };
+    let xt: Vec<_> = ticks(x0, x1, 4).into_iter().map(|v| (v, px(v, yn, z0))).collect();
+    edge(&fig.xlabel, xt, px((x0 + x1) / 2.0, yn, z0));
+    let yt: Vec<_> = ticks(y0, y1, 4).into_iter().map(|v| (v, px(xn, v, z0))).collect();
+    edge(&fig.ylabel, yt, px(xn, (y0 + y1) / 2.0, z0));
+    // z: the vertical edge furthest left on screen.
+    let corners = [(x0, y0), (x0, y1), (x1, y0), (x1, y1)];
+    let zmid = (z0 + z1) / 2.0;
+    let (zx, zy) = corners
+        .iter()
+        .copied()
+        .min_by(|a, b| px(a.0, a.1, zmid).0.partial_cmp(&px(b.0, b.1, zmid).0).unwrap_or(std::cmp::Ordering::Equal))
+        .unwrap_or((x0, y0));
+    let mut zleft = f64::INFINITY;
+    for v in ticks(z0, z1, 5) {
+        let p = px(zx, zy, v);
+        zleft = zleft.min(p.0);
+        out.push(Label3d { x: p.0 - 8.0, y: p.1 + 3.5, text: tick_label(v), anchor: Anchor::End, vertical: false, name: false });
+    }
+    if let Some(t) = &fig.zlabel {
+        let m = px(zx, zy, zmid);
+        let x = if zleft.is_finite() { zleft } else { m.0 } - 44.0;
+        out.push(Label3d { x, y: m.1, text: t.clone(), anchor: Anchor::Middle, vertical: true, name: true });
+    }
+    out
+}
+
 pub fn box_corners(x0: f64, x1: f64, y0: f64, y1: f64, z0: f64, z1: f64) -> Vec<(f64, f64, f64)> {
     let mut out = Vec::with_capacity(8);
     for &x in &[x0, x1] {
@@ -2052,26 +3049,7 @@ pub fn box_corners(x0: f64, x1: f64, y0: f64, y1: f64, z0: f64, z1: f64) -> Vec<
 /// the camera, and `plot3`/`mesh`/`surf` content projected orthographically
 /// by `fig.view` (azimuth/elevation degrees).
 fn draw_axes3d(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64, clip_id: &str) {
-    // Data bounds across all 3-D series (grid kinds store per-vertex x/y/z
-    // flattened — see push_grid_from_mesh in the caller).
-    let mut b = [f64::INFINITY; 3];
-    let mut t = [f64::NEG_INFINITY; 3];
-    for s in &fig.series {
-        if !s.is_3d() {
-            continue;
-        }
-        for (i, src) in [&s.x, &s.y, &s.z].iter().enumerate() {
-            for &v in src.iter() {
-                if v.is_finite() {
-                    b[i] = b[i].min(v);
-                    t[i] = t[i].max(v);
-                }
-            }
-        }
-    }
-    let (x0, x1) = limits(b[0], t[0], fig.xlim);
-    let (y0, y1) = limits(b[1], t[1], fig.ylim);
-    let (z0, z1) = limits(b[2], t[2], fig.zlim);
+    let [(x0, x1), (y0, y1), (z0, z1)] = limits3d(fig);
 
     // Orthographic view: camera dir from (az, el), screen basis r/s.
     let (az, el) = (fig.view.0.to_radians(), fig.view.1.to_radians());
@@ -2115,43 +3093,11 @@ fn draw_axes3d(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64,
             }
         }
     }
-    // Ticks on the three edges nearest the camera: x-edge (y=y0,z=z0),
-    // y-edge (x=x0,z=z0), z-edge (x=x0,y=y0) — flipped to the far side when
-    // the view quadrant puts them behind.
-    let (xn_ear, yn_ear) = (if cx > 0.0 { x1 } else { x0 }, if cy > 0.0 { y1 } else { y0 });
-    let tick_col = "#1a1a1a";
-    for tv in ticks(x0, x1, 4) {
-        let p = px(prj(tv, yn_ear, z0));
-        o.push_str(&format!(
-            "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"10\" fill=\"{tick_col}\" text-anchor=\"middle\">{}</text>\n",
-            p.0,
-            p.1 + 12.0,
-            tick_label(tv)
-        ));
-    }
-    for tv in ticks(y0, y1, 4) {
-        let p = px(prj(xn_ear, tv, z0));
-        o.push_str(&format!(
-            "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"10\" fill=\"{tick_col}\" text-anchor=\"middle\">{}</text>\n",
-            p.0,
-            p.1 + 12.0,
-            tick_label(tv)
-        ));
-    }
-    for tv in ticks(z0, z1, 5) {
-        let p = px(prj(xn_ear, yn_ear, tv));
-        o.push_str(&format!(
-            "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"10\" fill=\"{tick_col}\" text-anchor=\"end\">{}</text>\n",
-            p.0 - 4.0,
-            p.1 + 3.0,
-            tick_label(tv)
-        ));
-    }
-
     o.push_str(&format!("<clipPath id=\"{clip_id}\"><rect x=\"{ax:.2}\" y=\"{ay:.2}\" width=\"{aw:.2}\" height=\"{ah:.2}\"/></clipPath>\n"));
     o.push_str(&format!("<g clip-path=\"url(#{clip_id})\">\n"));
     let (cl, ch) = caxis(fig);
     let cspan = (ch - cl).abs().max(f64::EPSILON);
+    let mut surfaces_done = false;
     for s in &fig.series {
         if !s.is_3d() {
             continue;
@@ -2170,13 +3116,16 @@ fn draw_axes3d(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64,
                     d.push_str(&format!("{}{:.2},{:.2}", if started { "L" } else { "M" }, p.0, p.1));
                     started = true;
                 }
-                o.push_str(&format!("<path d=\"{d}\" fill=\"none\" stroke=\"{col}\" stroke-width=\"1.6\"/>\n"));
+                if s.spec.dash != DashStyle::None {
+                    let (w, dash) = (num_attr(line_px(s.spec.width, 1.6)), dash_attr(s.spec.dash));
+                    o.push_str(&format!("<path d=\"{d}\" fill=\"none\" stroke=\"{col}\" stroke-width=\"{w}\"{dash}/>\n"));
+                }
                 if let Some(mk) = s.spec.marker {
                     for i in 0..s.x.len().min(s.y.len()).min(s.z.len()) {
                         if let (Some(&x), Some(&y), Some(&z)) = (s.x.get(i), s.y.get(i), s.z.get(i)) {
                             if x.is_finite() && y.is_finite() && z.is_finite() {
                                 let p = px(prj(x, y, z));
-                                draw_marker(o, mk, p.0, p.1, &col);
+                                draw_marker(o, mk, p.0, p.1, &marker_style(s, i));
                             }
                         }
                     }
@@ -2189,10 +3138,27 @@ fn draw_axes3d(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64,
                     let p0 = px(prj(s.x[i], s.y[i], s.z[i]));
                     let p1 = px(prj(s.x[i] + u, s.y[i] + v, s.z[i] + w));
                     if [p0.0, p0.1, p1.0, p1.1].iter().all(|v| v.is_finite()) {
-                        o.push_str(&format!(
-                            "<path d=\"M{:.2},{:.2}L{:.2},{:.2}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"1.3\"/>\n",
-                            p0.0, p0.1, p1.0, p1.1
-                        ));
+                        // Shaft plus a head drawn in screen space, sized to
+                        // the projected arrow (at most 7 px).
+                        let (dx, dy) = (p1.0 - p0.0, p1.1 - p0.1);
+                        let len = (dx * dx + dy * dy).sqrt();
+                        let mut d = format!("M{:.2},{:.2}L{:.2},{:.2}", p0.0, p0.1, p1.0, p1.1);
+                        if len > 1e-6 {
+                            let (ux, uy) = (dx / len, dy / len);
+                            let head = (0.3 * len).min(7.0);
+                            let hw = head * 3.0 / 7.0;
+                            let (bx, by) = (p1.0 - head * ux, p1.1 - head * uy);
+                            d.push_str(&format!(
+                                "M{:.2},{:.2}L{:.2},{:.2}L{:.2},{:.2}",
+                                bx - hw * uy,
+                                by + hw * ux,
+                                p1.0,
+                                p1.1,
+                                bx + hw * uy,
+                                by - hw * ux
+                            ));
+                        }
+                        o.push_str(&format!("<path d=\"{d}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"1.3\"/>\n"));
                     }
                 }
             }
@@ -2201,11 +3167,12 @@ fn draw_axes3d(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64,
                 if rows < 2 || cols < 2 {
                     continue;
                 }
+                // Each level takes its colormap colour, like `contour`.
                 let base = z0 + 0.01 * (z1 - z0).max(f64::EPSILON);
-                let col = s.spec.color.unwrap_or(CYCLE[0]).hex();
-                let mut d = String::new();
                 for lv in contour_levels(s, cl, ch) {
+                    let col = fig.cmap.map((lv - cl) / cspan).hex();
                     let z = if s.kind == SeriesKind::Contour3 { lv } else { base };
+                    let mut d = String::new();
                     for (a, b) in contour_segments(s, lv) {
                         let pa = px(prj(a.0, a.1, z));
                         let pb = px(prj(b.0, b.1, z));
@@ -2213,94 +3180,246 @@ fn draw_axes3d(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64,
                             d.push_str(&format!("M{:.2},{:.2}L{:.2},{:.2}", pa.0, pa.1, pb.0, pb.1));
                         }
                     }
+                    if !d.is_empty() {
+                        o.push_str(&format!("<path d=\"{d}\" fill=\"none\" stroke=\"{col}\" stroke-width=\"1.1\"/>\n"));
+                    }
                 }
-                o.push_str(&format!("<path d=\"{d}\" fill=\"none\" stroke=\"{col}\" stroke-width=\"1.1\"/>\n"));
             }
-            SeriesKind::Mesh | SeriesKind::Surf => {
-                let (rows, cols) = s.zshape;
-                let vtx = |r: usize, c: usize| -> Option<(f64, f64, f64)> {
-                    let i = c * rows + r;
+            SeriesKind::Mesh | SeriesKind::Surf | SeriesKind::TriSurf | SeriesKind::TriMesh => {
+                // All surfaces paint together, far to near (painter's
+                // algorithm over every quad of every surface), where the
+                // first one sits in the series order: crossing planes and
+                // neighbouring bars then hide each other properly.
+                if surfaces_done {
+                    continue;
+                }
+                surfaces_done = true;
+                let vtx = |s: &Series, r: usize, c: usize| -> Option<(f64, f64, f64)> {
+                    let i = c * s.zshape.0 + r;
                     match (s.x.get(i), s.y.get(i), s.z.get(i)) {
                         (Some(&x), Some(&y), Some(&z)) if x.is_finite() && y.is_finite() && z.is_finite() => Some((x, y, z)),
                         _ => None,
                     }
                 };
-                if s.kind == SeriesKind::Mesh {
-                    // Wireframe: polylines along both grid directions, each
-                    // segment tinted by its mean z through the colormap.
-                    for r in 0..rows {
-                        for c in 0..cols.saturating_sub(1) {
-                            if let (Some(a), Some(bq)) = (vtx(r, c), vtx(r, c + 1)) {
-                                let col = fig.cmap.map(((a.2 + bq.2) / 2.0 - cl) / cspan).hex();
-                                let (pa, pb) = (px(prj(a.0, a.1, a.2)), px(prj(bq.0, bq.1, bq.2)));
-                                o.push_str(&format!(
-                                    "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{col}\" stroke-width=\"1\"/>\n",
-                                    pa.0, pa.1, pb.0, pb.1
-                                ));
+                // (depth, series, row, column) of a grid quad, or
+                // (depth, series, triangle, usize::MAX) of a mesh triangle.
+                let mut quads: Vec<(f64, usize, usize, usize)> = Vec::new();
+                let tri_vtx = |s: &Series, i: usize| -> Option<(f64, f64, f64)> {
+                    match (s.x.get(i), s.y.get(i), s.z.get(i)) {
+                        (Some(&x), Some(&y), Some(&z)) if x.is_finite() && y.is_finite() && z.is_finite() => Some((x, y, z)),
+                        _ => None,
+                    }
+                };
+                for (si, s) in fig.series.iter().enumerate() {
+                    if matches!(s.kind, SeriesKind::TriSurf | SeriesKind::TriMesh) {
+                        for (k, t) in s.tris.iter().enumerate() {
+                            let vs = t.map(|i| tri_vtx(s, i));
+                            if vs.iter().all(Option::is_some) {
+                                let at = |v: &(f64, f64, f64)| s.levels.first().copied().unwrap_or(v.2);
+                                let depth: f64 = vs.iter().flatten().map(|v| prj(v.0, v.1, at(v)).2).sum::<f64>() / 3.0;
+                                quads.push((depth, si, k, usize::MAX));
                             }
                         }
+                        continue;
                     }
-                    for c in 0..cols {
-                        for r in 0..rows.saturating_sub(1) {
-                            if let (Some(a), Some(bq)) = (vtx(r, c), vtx(r + 1, c)) {
-                                let col = fig.cmap.map(((a.2 + bq.2) / 2.0 - cl) / cspan).hex();
-                                let (pa, pb) = (px(prj(a.0, a.1, a.2)), px(prj(bq.0, bq.1, bq.2)));
-                                o.push_str(&format!(
-                                    "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{col}\" stroke-width=\"1\"/>\n",
-                                    pa.0, pa.1, pb.0, pb.1
-                                ));
-                            }
-                        }
+                    if !matches!(s.kind, SeriesKind::Mesh | SeriesKind::Surf) {
+                        continue;
                     }
-                } else {
-                    // Surf: quads painted far→near (painter's algorithm).
-                    let mut quads: Vec<(f64, usize, usize)> = Vec::new();
+                    let (rows, cols) = s.zshape;
                     for r in 0..rows.saturating_sub(1) {
                         for c in 0..cols.saturating_sub(1) {
-                            let corners4 = [vtx(r, c), vtx(r + 1, c), vtx(r + 1, c + 1), vtx(r, c + 1)];
+                            let corners4 = [vtx(s, r, c), vtx(s, r + 1, c), vtx(s, r + 1, c + 1), vtx(s, r, c + 1)];
                             if corners4.iter().all(Option::is_some) {
                                 let depth: f64 = corners4.iter().flatten().map(|v| prj(v.0, v.1, v.2).2).sum::<f64>() / 4.0;
-                                quads.push((depth, r, c));
+                                quads.push((depth, si, r, c));
                             }
                         }
                     }
-                    quads.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-                    for (_, r, c) in quads {
-                        let vs = [vtx(r, c), vtx(r + 1, c), vtx(r + 1, c + 1), vtx(r, c + 1)];
-                        let mut d = String::new();
-                        let mut mz = 0.0;
-                        for (k, v) in vs.iter().enumerate() {
-                            if let Some(v) = v {
-                                let p = px(prj(v.0, v.1, v.2));
-                                d.push_str(&format!("{}{:.2},{:.2}", if k == 0 { "M" } else { "L" }, p.0, p.1));
-                                mz += v.2;
-                            }
+                }
+                // Stable: quads at equal depth keep their series order.
+                quads.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                let looks: Vec<SurfaceLook> = fig.series.iter().map(|s| SurfaceLook::of(s, fig.shading)).collect();
+                for (_, si, r, c) in quads {
+                    let s = &fig.series[si];
+                    let look = &looks[si];
+                    let (vs, mc) = if c == usize::MAX {
+                        let t = s.tris[r];
+                        let vals: Vec<f64> = t.iter().filter_map(|&i| s.cval(i)).filter(|v| v.is_finite()).collect();
+                        let mc = if vals.is_empty() { f64::NAN } else { vals.iter().sum::<f64>() / vals.len() as f64 };
+                        (t.iter().map(|&i| tri_vtx(s, i)).collect::<Vec<_>>(), mc)
+                    } else {
+                        (vec![vtx(s, r, c), vtx(s, r + 1, c), vtx(s, r + 1, c + 1), vtx(s, r, c + 1)], quad_cval(s, s.zshape.0, r, c))
+                    };
+                    let mut d = String::new();
+                    for (k, v) in vs.iter().enumerate() {
+                        if let Some(v) = v {
+                            let p = px(prj(v.0, v.1, v.2));
+                            d.push_str(&format!("{}{:.2},{:.2}", if k == 0 { "M" } else { "L" }, p.0, p.1));
                         }
-                        d.push('Z');
-                        let mut color = fig.cmap.map((mz / 4.0 - cl) / cspan);
-                        if fig.lighting {
-                            if let (Some(a), Some(b), Some(c)) = (vs[0], vs[1], vs[2]) {
-                                let u = (b.0 - a.0, b.1 - a.1, b.2 - a.2);
-                                let v = (c.0 - a.0, c.1 - a.1, c.2 - a.2);
-                                let n = (u.1 * v.2 - u.2 * v.1, u.2 * v.0 - u.0 * v.2, u.0 * v.1 - u.1 * v.0);
-                                let len = (n.0 * n.0 + n.1 * n.1 + n.2 * n.2).sqrt().max(1e-12);
-                                let light = (0.4f64, 0.4f64, 0.8f64);
-                                let ll = (light.0 * light.0 + light.1 * light.1 + light.2 * light.2).sqrt();
-                                let d = ((n.0 * light.0 + n.1 * light.1 + n.2 * light.2) / (len * ll)).abs();
-                                color = color.scale(0.45 + 0.55 * d);
-                            }
-                        }
-                        let fill = color.hex();
-                        o.push_str(&format!("<path d=\"{d}\" fill=\"{fill}\" stroke=\"#333333\" stroke-width=\"0.4\" stroke-opacity=\"0.5\"/>\n"));
                     }
+                    d.push('Z');
+                    let mut shade = 1.0;
+                    if fig.lighting {
+                        if let (Some(a), Some(b), Some(c)) = (vs[0], vs[1], vs[2]) {
+                            shade = lambert(a, b, c);
+                        }
+                    }
+                    let (face, edge) = look.colors(fig.cmap.map((mc - cl) / cspan), shade);
+                    let fill = match face {
+                        Some(f) => format!("fill=\"{}\" fill-opacity=\"{:.2}\"", f.hex(), look.alpha),
+                        None => "fill=\"none\"".to_string(),
+                    };
+                    // Edges show when faceted (or always for a mesh); flat
+                    // and interpolated faces are stroked in their own colour
+                    // so no seams show.
+                    // Polygon pieces: only the outline edges are stroked.
+                    let outline = if c == usize::MAX { s.tri_edges.get(r).copied() } else { None };
+                    if let Some(mask) = outline {
+                        let fill = match face {
+                            Some(f) if look.alpha >= 1.0 => format!("fill=\"{}\" stroke=\"{}\" stroke-width=\"0.5\"", f.hex(), f.hex()),
+                            Some(f) => format!("fill=\"{}\" fill-opacity=\"{:.2}\" stroke=\"none\"", f.hex(), look.alpha),
+                            None => "fill=\"none\" stroke=\"none\"".to_string(),
+                        };
+                        o.push_str(&format!("<path d=\"{d}\" {fill}/>\n"));
+                        if let Some(e) = edge {
+                            for k in 0..3 {
+                                if mask & (1 << k) != 0 {
+                                    if let (Some(a), Some(b)) = (vs[k], vs[(k + 1) % 3]) {
+                                        let (pa, pb) = (px(prj(a.0, a.1, a.2)), px(prj(b.0, b.1, b.2)));
+                                        o.push_str(&format!(
+                                            "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{}\" stroke-width=\"0.8\"/>\n",
+                                            pa.0,
+                                            pa.1,
+                                            pb.0,
+                                            pb.1,
+                                            e.hex()
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    let stroke = match (edge, face) {
+                        (Some(e), _) if look.fixed_edge || look.mesh => format!("stroke=\"{}\" stroke-width=\"0.8\"", e.hex()),
+                        (Some(_), _) => "stroke=\"#333333\" stroke-width=\"0.4\" stroke-opacity=\"0.5\"".to_string(),
+                        (None, Some(f)) if look.alpha >= 1.0 => format!("stroke=\"{}\" stroke-width=\"0.5\"", f.hex()),
+                        _ => "stroke=\"none\"".to_string(),
+                    };
+                    o.push_str(&format!("<path d=\"{d}\" {fill} {stroke}/>\n"));
                 }
             }
             _ => {}
         }
     }
     o.push_str("</g>\n");
-    draw_labels(o, fig, ax, ay, aw, ah);
+    // Tick values and axis names go on top of the data so nothing hides
+    // them.
+    let proj = |x: f64, y: f64, z: f64| px(prj(x, y, z));
+    for l in labels3d(fig, [x0, x1, y0, y1, z0, z1], &proj) {
+        let anchor = match l.anchor {
+            Anchor::Start => "start",
+            Anchor::Middle => "middle",
+            Anchor::End => "end",
+        };
+        let size = if l.name { 13 } else { 10 };
+        let rot = if l.vertical { format!(" transform=\"rotate(-90 {:.2} {:.2})\"", l.x, l.y) } else { String::new() };
+        o.push_str(&format!(
+            "<text x=\"{:.2}\" y=\"{:.2}\" font-size=\"{size}\" fill=\"#1a1a1a\" text-anchor=\"{anchor}\"{rot}>{}</text>\n",
+            l.x,
+            l.y,
+            esc(&l.text)
+        ));
+    }
+    draw_title_legend(o, fig, ax, ay, aw, ah, false);
     draw_colorbar(o, fig, ax, ay, aw, ah);
+}
+
+/// How a surface's faces and edges are coloured, from its kind, its
+/// 'FaceColor' / 'EdgeColor' / 'FaceAlpha' settings and the shading.
+#[derive(Debug, Clone, Copy)]
+pub struct SurfaceLook {
+    /// A mesh: white faces under colormapped edges.
+    pub mesh: bool,
+    /// No faces ('FaceColor', 'none'): edges only.
+    pub no_face: bool,
+    /// Edges drawn (faceted shading, a mesh, or a fixed 'EdgeColor').
+    pub edges: bool,
+    /// One face colour for every face.
+    pub face: Option<Rgb>,
+    /// One edge colour for every edge.
+    pub edge: Option<Rgb>,
+    /// The edge colour was given explicitly.
+    pub fixed_edge: bool,
+    /// Face opacity.
+    pub alpha: f64,
+    /// Faces blend their corner colours (`shading interp`).
+    pub interp: bool,
+}
+
+impl SurfaceLook {
+    pub fn of(s: &Series, shading: Shading) -> Self {
+        let mesh = matches!(s.kind, SeriesKind::Mesh | SeriesKind::TriMesh);
+        SurfaceLook {
+            mesh,
+            no_face: s.face.no_face,
+            edges: !s.face.no_edge && (mesh || shading == Shading::Faceted || s.face.edge.is_some()),
+            face: s.colors.first().copied(),
+            edge: s.face.edge,
+            fixed_edge: s.face.edge.is_some(),
+            alpha: s.face.alpha.filter(|a| a.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0),
+            interp: shading == Shading::Interp && !mesh && s.colors.is_empty(),
+        }
+    }
+
+    /// Face and edge colours for one face whose colormap colour is
+    /// `mapped`, darkened by `shade` (lighting); `None` = not drawn.
+    pub fn colors(&self, mapped: Rgb, shade: f64) -> (Option<Rgb>, Option<Rgb>) {
+        let face = if self.no_face {
+            None
+        } else if self.mesh {
+            Some(self.face.unwrap_or(Rgb(255, 255, 255)).scale(shade))
+        } else {
+            Some(self.face.unwrap_or(mapped).scale(shade))
+        };
+        let edge = if !self.edges {
+            None
+        } else if let Some(e) = self.edge {
+            Some(e)
+        } else if self.mesh {
+            Some(mapped)
+        } else if self.no_face {
+            Some(Rgb(0x33, 0x33, 0x33))
+        } else {
+            Some(face.unwrap_or(mapped).scale(0.45))
+        };
+        (face, edge)
+    }
+}
+
+/// Mean colour value of grid cell `(r, c)` (its four corners, skipping
+/// missing ones).
+pub fn quad_cval(s: &Series, rows: usize, r: usize, c: usize) -> f64 {
+    let vals: Vec<f64> =
+        [(r, c), (r + 1, c), (r + 1, c + 1), (r, c + 1)].iter().filter_map(|&(rr, cc)| s.cval(cc * rows + rr)).filter(|v| v.is_finite()).collect();
+    if vals.is_empty() {
+        f64::NAN
+    } else {
+        vals.iter().sum::<f64>() / vals.len() as f64
+    }
+}
+
+/// Brightness factor for a face through corners `a`, `b`, `c` under the
+/// fixed `lighting` direction.
+pub fn lambert(a: (f64, f64, f64), b: (f64, f64, f64), c: (f64, f64, f64)) -> f64 {
+    let u = (b.0 - a.0, b.1 - a.1, b.2 - a.2);
+    let v = (c.0 - a.0, c.1 - a.1, c.2 - a.2);
+    let n = (u.1 * v.2 - u.2 * v.1, u.2 * v.0 - u.0 * v.2, u.0 * v.1 - u.1 * v.0);
+    let len = (n.0 * n.0 + n.1 * n.1 + n.2 * n.2).sqrt().max(1e-12);
+    let light = (0.4f64, 0.4f64, 0.8f64);
+    let ll = (light.0 * light.0 + light.1 * light.1 + light.2 * light.2).sqrt();
+    let d = ((n.0 * light.0 + n.1 * light.1 + n.2 * light.2) / (len * ll)).abs();
+    0.45 + 0.55 * d
 }
 
 /// Render the figure to PNG bytes (2× device pixels for crispness).
@@ -2400,17 +3519,61 @@ pub fn to_pdf(fig: &Figure) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn draw_marker(o: &mut String, mk: Marker, x: f64, y: f64, col: &str) {
+/// How one marker is drawn: its colour, radius in px and face.
+pub struct MarkerStyle {
+    pub color: Rgb,
+    pub radius: f64,
+    /// `None` = hollow (MATLAB's default face).
+    pub face: Option<Rgb>,
+}
+
+/// The marker style for point `i` of a series: per-point colour and size
+/// when given (`scatter`), else the series colour and `MarkerSize`
+/// (default 6 pt, about a 3.6 px radius).
+/// A line's drawn width in pixels: `base` for the default 0.5 pt, growing
+/// by 4/3 px per point beyond it (96 dpi), as `'LineWidth'` thickens
+/// MATLAB's lines.
+/// A number for an SVG attribute: two decimals, trailing zeros dropped.
+fn num_attr(v: f64) -> String {
+    let t = format!("{v:.2}");
+    t.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+pub fn line_px(width: Option<f64>, base: f64) -> f64 {
+    match width {
+        Some(w) if w.is_finite() && w > 0.0 => (base + (w - 0.5) * 4.0 / 3.0).max(0.5),
+        _ => base,
+    }
+}
+
+pub fn marker_style(s: &Series, i: usize) -> MarkerStyle {
+    let color = s.colors.get(i).copied().or(s.spec.color).unwrap_or(CYCLE[0]);
+    // MarkerSize is a diameter in points; scatter sizes are areas in points².
+    let radius = match s.sizes.get(i).or(s.sizes.first()) {
+        Some(&area) if area.is_finite() && area > 0.0 => 0.6 * area.sqrt(),
+        _ => 0.6 * s.spec.size.filter(|m| m.is_finite() && *m > 0.0 && s.kind != SeriesKind::Text).unwrap_or(6.0),
+    };
+    let face = s.spec.marker_face.or((s.face.marker_fill || s.spec.marker == Some(Marker::Point)).then_some(color));
+    MarkerStyle { color, radius, face }
+}
+
+fn draw_marker(o: &mut String, mk: Marker, x: f64, y: f64, st: &MarkerStyle) {
+    let col = st.color.hex();
     let r = match mk {
-        Marker::Point => 1.6,
-        _ => 3.6,
+        Marker::Point => st.radius * 0.45,
+        _ => st.radius,
+    };
+    // Closed shapes are hollow unless filled; the outline keeps the colour.
+    let paint = match st.face {
+        Some(f) => format!("fill=\"{}\" stroke=\"{col}\" stroke-width=\"1\"", f.hex()),
+        None => format!("fill=\"none\" stroke=\"{col}\" stroke-width=\"1.2\""),
     };
     match mk {
         Marker::Circle | Marker::Point => {
-            o.push_str(&format!("<circle cx=\"{x:.2}\" cy=\"{y:.2}\" r=\"{r:.2}\" fill=\"{col}\"/>\n"));
+            o.push_str(&format!("<circle cx=\"{x:.2}\" cy=\"{y:.2}\" r=\"{r:.2}\" {paint}/>\n"));
         }
         Marker::Square => {
-            o.push_str(&format!("<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" fill=\"{col}\"/>\n", x - r, y - r, r * 2.0, r * 2.0));
+            o.push_str(&format!("<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" {paint}/>\n", x - r, y - r, r * 2.0, r * 2.0));
         }
         Marker::Plus | Marker::Cross => {
             let (d1, d2) = if mk == Marker::Plus {
@@ -2443,7 +3606,7 @@ fn draw_marker(o: &mut String, mk: Marker, x: f64, y: f64, col: &str) {
                 .map(|(i, (dx, dy))| format!("{}{:.2},{:.2}", if i == 0 { "M" } else { "L" }, x + dx, y + dy))
                 .collect::<Vec<_>>()
                 .join("");
-            o.push_str(&format!("<path d=\"{d}Z\" fill=\"{col}\"/>\n"));
+            o.push_str(&format!("<path d=\"{d}Z\" {paint}/>\n"));
         }
     }
 }
@@ -2453,17 +3616,93 @@ fn draw_marker(o: &mut String, mk: Marker, x: f64, y: f64, col: &str) {
 mod tests {
     use super::*;
 
+    fn poly_area(p: &[(f64, f64)]) -> f64 {
+        let n = p.len();
+        (0..n).map(|i| p[i].0 * p[(i + 1) % n].1 - p[(i + 1) % n].0 * p[i].1).sum::<f64>().abs() / 2.0
+    }
+
+    #[test]
+    fn labels3d_puts_z_ticks_left_of_the_box_and_names_every_axis() {
+        let mut f = Figure::new();
+        f.xlabel = Some("ex".into());
+        f.ylabel = Some("why".into());
+        f.zlabel = Some("zed".into());
+        // A plain orthographic projection with screen y down.
+        for view in [(-37.5, 30.0), (60.0, 20.0), (150.0, 40.0), (-120.0, 15.0)] {
+            f.view = view;
+            let (az, el) = (view.0.to_radians(), view.1.to_radians());
+            let c = (el.cos() * az.sin(), -el.cos() * az.cos(), el.sin());
+            let hl = (c.0 * c.0 + c.1 * c.1).sqrt();
+            let r = (-c.1 / hl, c.0 / hl);
+            let s = (-c.2 * r.1, c.2 * r.0, c.0 * r.1 - c.1 * r.0);
+            let px = |x: f64, y: f64, z: f64| (300.0 + 100.0 * (r.0 * x + r.1 * y), 200.0 - 100.0 * (s.0 * x + s.1 * y + s.2 * z));
+            let ls = labels3d(&f, [-1.0, 1.0, -1.0, 1.0, -1.0, 1.0], &px);
+            let leftmost_box =
+                [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)].iter().map(|&(x, y)| px(x, y, 0.0).0).fold(f64::INFINITY, f64::min);
+            let zticks: Vec<_> = ls.iter().filter(|l| !l.name && l.anchor == Anchor::End).collect();
+            assert!(!zticks.is_empty());
+            assert!(zticks.iter().all(|l| l.x < leftmost_box), "{view:?}: z ticks must sit left of the box");
+            let names: Vec<_> = ls.iter().filter(|l| l.name).map(|l| (l.text.as_str(), l.vertical)).collect();
+            assert_eq!(names, vec![("ex", false), ("why", false), ("zed", true)], "{view:?}");
+        }
+    }
+
+    #[test]
+    fn contour_fill_tiles_the_grid_by_band() {
+        // z = x on a 3x3 grid over [0,2]^2 (column-major: z(r,c) = c).
+        let mut f = Figure::new();
+        let z: Vec<f64> = (0..3).flat_map(|c| std::iter::repeat_n(c as f64, 3)).collect();
+        f.push_grid(SeriesKind::ContourF, vec![0.0, 1.0, 2.0], vec![0.0, 1.0, 2.0], z, 3, 3, vec![0.5, 1.5], LineSpec::new());
+        let s = &f.series[0];
+        let polys = contour_fill_polys(s, &s.levels);
+        let total: f64 = polys.iter().map(|(p, _)| poly_area(p)).sum();
+        assert!((total - 4.0).abs() < 1e-9, "pieces must tile the 2x2 domain, got {total}");
+        // Band x<0.5 has area 0.5*2, 0.5<=x<1.5 has 2, x>=1.5 has 1.
+        let area_of = |v: f64| polys.iter().filter(|(_, b)| (b - v).abs() < 1e-9).map(|(p, _)| poly_area(p)).sum::<f64>();
+        assert!((area_of(0.25) - 1.0).abs() < 1e-9);
+        assert!((area_of(1.0) - 2.0).abs() < 1e-9);
+        assert!((area_of(1.75) - 1.0).abs() < 1e-9);
+        // Every vertex of a band piece lies within that band (by x here).
+        for (p, b) in &polys {
+            let (lo, hi) = if *b < 0.5 {
+                (0.0, 0.5)
+            } else if *b < 1.5 {
+                (0.5, 1.5)
+            } else {
+                (1.5, 2.0)
+            };
+            assert!(p.iter().all(|q| q.0 >= lo - 1e-9 && q.0 <= hi + 1e-9), "{p:?} outside band {b}");
+        }
+    }
+
     #[test]
     fn linespec_parses() {
         let s = LineSpec::parse("r--o");
         assert_eq!(s.dash, DashStyle::Dashed);
         assert_eq!(s.marker, Some(Marker::Circle));
-        assert_eq!(s.color, Some(Rgb(0xA2, 0x14, 0x2F)));
+        assert_eq!(s.color, Some(Rgb(0xFF, 0x00, 0x00)));
         let s2 = LineSpec::parse(":");
         assert_eq!(s2.dash, DashStyle::Dotted);
         let s3 = LineSpec::parse("x");
         assert_eq!(s3.dash, DashStyle::None);
         assert_eq!(s3.marker, Some(Marker::Cross));
+    }
+
+    #[test]
+    fn surfaces_hide_each_other_across_series() {
+        // A plane above another, drawn first: the view is from above, so it
+        // must still paint last (on top).
+        let mut f = Figure::new();
+        let plane = |f: &mut Figure, z: f64, c: Rgb| {
+            f.push_grid(SeriesKind::Surf, vec![0.0, 1.0, 0.0, 1.0], vec![0.0, 0.0, 1.0, 1.0], vec![z; 4], 2, 2, Vec::new(), LineSpec::new());
+            f.series.last_mut().unwrap().colors = vec![c];
+        };
+        plane(&mut f, 1.0, Rgb(255, 0, 0));
+        plane(&mut f, 0.0, Rgb(0, 0, 255));
+        f.shading = Shading::Flat;
+        let svg = to_svg(&f);
+        let (top, bottom) = (svg.find("fill=\"#ff0000\"").unwrap(), svg.find("fill=\"#0000ff\"").unwrap());
+        assert!(bottom < top, "the upper plane must paint after the lower one");
     }
 
     #[test]

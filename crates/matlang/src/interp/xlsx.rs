@@ -351,7 +351,7 @@ fn table_from_grid(grid: &Grid, range: &Option<Range>, read_names: bool, preserv
     Ok(Value::Object(MObject::owned("table".into(), props)))
 }
 
-fn table_properties(names: Vec<String>, rows: usize) -> Value {
+pub(super) fn table_properties(names: Vec<String>, rows: usize) -> Value {
     let mut p = StructArray::new();
     let _ = p.set_field(0, "VariableNames", cellstr(names));
     let _ = p.set_field(0, "RowNames", Value::Cell(CellArray::row(Vec::new())));

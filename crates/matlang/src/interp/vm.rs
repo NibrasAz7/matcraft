@@ -145,6 +145,7 @@ impl Session {
             // Index `Value::Mat` in place — materializing a numeric copy
             // per column would make long ranges quadratic.
             Value::Mat(mm) => mm,
+            Value::Typed(t) => &t.m,
             _ => {
                 tmp = it.to_numeric()?;
                 &tmp
@@ -192,6 +193,7 @@ impl Session {
                 return Ok(Value::Struct(sub));
             }
             Value::Mat(mm) => mm,
+            Value::Typed(t) => &t.m,
             _ => {
                 tmp = it.to_numeric()?;
                 &tmp
@@ -201,7 +203,8 @@ impl Session {
         for r in 0..m.rows() {
             colv.push(m.get_linear(c.saturating_mul(m.rows()).saturating_add(r)).unwrap_or(0.0));
         }
-        Ok(Value::Mat(Matrix::col_vector(colv)))
+        // Integer and logical loop values keep their class.
+        Ok(typed::keep_class(typed::class_of(it), Value::Mat(Matrix::col_vector(colv))))
     }
 
     /// Run a compiled expression on a `Value` stack.
@@ -233,7 +236,7 @@ impl Session {
                 EOp::ShortCirc { and, rhs } => {
                     let lhs = stack.pop().ok_or_else(|| LangError::new("vm stack underflow", 0))?.truthy()?;
                     let r = if (*and && !lhs) || (!*and && lhs) { !*and } else { self.vm_expr(rhs)?.truthy()? };
-                    stack.push(Value::Num(if r { 1.0 } else { 0.0 }));
+                    stack.push(typed::logical_scalar(r));
                 }
                 EOp::Eval(e) => stack.push(self.eval(e)?),
             }

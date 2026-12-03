@@ -28,6 +28,36 @@ fn combinations(n: usize, k: usize) -> Vec<Vec<usize>> {
     out
 }
 
+/// Numerical derivative of one line of samples: centred differences inside,
+/// one-sided at the ends. `h` is a uniform step (one value) or the sample
+/// coordinates (one per sample); absent means unit spacing.
+fn grad_1d(f: &[f64], h: Option<&[f64]>) -> Result<Vec<f64>, LangError> {
+    let n = f.len();
+    let x: Vec<f64> = match h {
+        None => (0..n).map(|i| i as f64).collect(),
+        Some([step]) => (0..n).map(|i| i as f64 * step).collect(),
+        Some(v) if v.len() == n => v.to_vec(),
+        Some(v) => return Err(LangError::new(format!("gradient: spacing has {} values; it must be a scalar or have {n}", v.len()), 0)),
+    };
+    if n < 2 {
+        return Ok(vec![0.0; n]);
+    }
+    let d = |a: usize, b: usize| -> f64 {
+        let (fa, fb, xa, xb) = (f.get(a).copied(), f.get(b).copied(), x.get(a).copied(), x.get(b).copied());
+        match (fa, fb, xa, xb) {
+            (Some(fa), Some(fb), Some(xa), Some(xb)) => (fb - fa) / (xb - xa),
+            _ => f64::NAN,
+        }
+    };
+    Ok((0..n)
+        .map(|i| match i {
+            0 => d(0, 1),
+            i if i + 1 == n => d(i - 1, i),
+            i => d(i - 1, i + 1),
+        })
+        .collect())
+}
+
 fn corr_matrix(x: &Matrix) -> Result<Matrix, LangError> {
     let n = x.rows();
     let p = x.cols();
@@ -370,21 +400,39 @@ impl Session {
             }
             "gradient" => {
                 let m = argv.first().ok_or_else(|| LangError::new("gradient needs a matrix", 0))?.to_matrix()?;
-                let h = argv.get(1).map(|x| x.scalar()).transpose()?.unwrap_or(1.0);
-                let mut out = Matrix::zeros(m.rows(), m.cols());
-                for r in 0..m.rows() {
-                    for c in 0..m.cols() {
-                        let v = if c == 0 {
-                            (m.get(r, 1.min(m.cols().saturating_sub(1))).unwrap_or(0.0) - m.get(r, 0).unwrap_or(0.0)) / h
-                        } else if c + 1 == m.cols() {
-                            (m.get(r, c).unwrap_or(0.0) - m.get(r, c.saturating_sub(1)).unwrap_or(0.0)) / h
-                        } else {
-                            (m.get(r, c + 1).unwrap_or(0.0) - m.get(r, c.saturating_sub(1)).unwrap_or(0.0)) / (2.0 * h)
-                        };
-                        let _ = out.set(r, c, v);
+                // Spacing: none (1), one argument for every direction, or
+                // one per direction (x then y); each a scalar step or a
+                // coordinate vector as long as that direction.
+                let spacing = |k: usize| -> Result<Option<Vec<f64>>, LangError> {
+                    match argv.get(k) {
+                        None => Ok(None),
+                        Some(v) => Ok(Some(v.to_matrix()?.data().to_vec())),
+                    }
+                };
+                let (hx, hy) = (spacing(1)?, spacing(2)?);
+                let hy = hy.or_else(|| hx.clone());
+                let (rows, cols) = (m.rows(), m.cols());
+                if rows == 1 || cols == 1 {
+                    // A vector is differentiated along its length.
+                    let d = grad_1d(m.data(), hx.as_deref())?;
+                    let out = if rows == 1 { Matrix::row_vector(d) } else { Matrix::col_vector(d) };
+                    return Ok(vec![mat_or_num(out)]);
+                }
+                let mut fx = Matrix::zeros(rows, cols);
+                for r in 0..rows {
+                    let line: Vec<f64> = (0..cols).map(|c| m.get(r, c).unwrap_or(0.0)).collect();
+                    for (c, v) in grad_1d(&line, hx.as_deref())?.into_iter().enumerate() {
+                        let _ = fx.set(r, c, v);
                     }
                 }
-                Ok(vec![Value::Mat(out)])
+                let mut fy = Matrix::zeros(rows, cols);
+                for c in 0..cols {
+                    let line: Vec<f64> = (0..rows).map(|r| m.get(r, c).unwrap_or(0.0)).collect();
+                    for (r, v) in grad_1d(&line, hy.as_deref())?.into_iter().enumerate() {
+                        let _ = fy.set(r, c, v);
+                    }
+                }
+                Ok(vec![Value::Mat(fx), Value::Mat(fy)])
             }
             "expm" => {
                 let m = argv.first().ok_or_else(|| LangError::new("expm needs a matrix", 0))?.to_matrix()?;
