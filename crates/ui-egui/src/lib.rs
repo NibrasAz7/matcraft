@@ -1215,14 +1215,19 @@ impl MatApp {
                 ui.weak("(variable no longer exists)");
                 return;
             };
-            // Sparse matrices edit through the dense grid (writes land via
-            // `name(r,c) = …`, which keeps the sparse class).
+            // Sparse, integer and logical arrays edit through the dense
+            // grid (writes land via `name(r,c) = …`, which keeps the class).
             let sparse_full;
-            let v = if let matlang::Value::Sparse(s) = v {
-                sparse_full = matlang::Value::Mat(s.full());
-                &sparse_full
-            } else {
-                v
+            let v = match v {
+                matlang::Value::Sparse(s) => {
+                    sparse_full = matlang::Value::Mat(s.full());
+                    &sparse_full
+                }
+                matlang::Value::Typed(t) => {
+                    sparse_full = matlang::Value::Mat(t.m.clone());
+                    &sparse_full
+                }
+                v => v,
             };
             match v {
                 matlang::Value::Mat(m) => {
@@ -1331,7 +1336,7 @@ impl MatApp {
                     }
                 }
                 // Sparse was materialized to dense above — never reached.
-                matlang::Value::Sparse(_) => {}
+                matlang::Value::Sparse(_) | matlang::Value::Typed(_) => {}
                 matlang::Value::Struct(m) => {
                     if m.is_scalar() {
                         ui.weak("struct — field list (read-only; edit via s.field = …):");

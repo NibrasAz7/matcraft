@@ -9,15 +9,20 @@
 
 use matcore::{CMatrix, CNum, Matrix};
 
-use crate::interp::{CellArray, MObject, StructArray};
+use crate::interp::{CellArray, MObject, NumClass, StructArray, Typed};
 use crate::Value;
 
 // mi* data types (subset we read/write).
 pub(crate) const MI_INT8: u32 = 1;
 pub(crate) const MI_UINT8: u32 = 2;
+const MI_INT16: u32 = 3;
+const MI_UINT16: u32 = 4;
 pub(crate) const MI_INT32: u32 = 5;
 pub(crate) const MI_UINT32: u32 = 6;
+const MI_SINGLE: u32 = 7;
 pub(crate) const MI_DOUBLE: u32 = 9;
+const MI_INT64: u32 = 12;
+const MI_UINT64: u32 = 13;
 pub(crate) const MI_MATRIX: u32 = 14;
 pub(crate) const MI_COMPRESSED: u32 = 15;
 pub(crate) const MI_UTF8: u32 = 16;
@@ -41,6 +46,63 @@ pub(crate) const MX_OPAQUE: u32 = 17;
 const MAX_NESTED: usize = 10_000_000;
 
 const FLAG_COMPLEX: u32 = 0x0800;
+/// Array flag of a logical array (stored as mxUINT8).
+const FLAG_LOGICAL: u32 = 0x0200;
+
+/// The MAT class, flags and data type of an integer or logical array.
+fn typed_layout(class: NumClass) -> (u32, u32, u32) {
+    match class {
+        NumClass::Int8 => (8, 0, MI_INT8),
+        NumClass::UInt8 => (9, 0, MI_UINT8),
+        NumClass::Int16 => (10, 0, MI_INT16),
+        NumClass::UInt16 => (11, 0, MI_UINT16),
+        NumClass::Int32 => (12, 0, MI_INT32),
+        NumClass::UInt32 => (13, 0, MI_UINT32),
+        NumClass::Int64 => (14, 0, MI_INT64),
+        NumClass::UInt64 => (15, 0, MI_UINT64),
+        NumClass::Logical => (9, FLAG_LOGICAL, MI_UINT8),
+    }
+}
+
+/// The integer class a MAT class number names.
+fn typed_class(class: u32, flags: u32) -> Option<NumClass> {
+    Some(match class {
+        8 => NumClass::Int8,
+        9 if flags & FLAG_LOGICAL != 0 => NumClass::Logical,
+        9 => NumClass::UInt8,
+        10 => NumClass::Int16,
+        11 => NumClass::UInt16,
+        12 => NumClass::Int32,
+        13 => NumClass::UInt32,
+        14 => NumClass::Int64,
+        15 => NumClass::UInt64,
+        _ => return None,
+    })
+}
+
+/// Numbers of a numeric data element of any storage type.
+fn decode_numbers(t: u32, p: &[u8], n: usize) -> Result<Vec<f64>, String> {
+    let take = |w: usize| -> Result<std::slice::Chunks<'_, u8>, String> {
+        if p.len() < n * w {
+            return Err("numeric payload short".into());
+        }
+        Ok(p[..n * w].chunks(w))
+    };
+    let out: Vec<f64> = match t {
+        MI_INT8 => take(1)?.map(|b| f64::from(b[0] as i8)).collect(),
+        MI_UINT8 => take(1)?.map(|b| f64::from(b[0])).collect(),
+        MI_INT16 => take(2)?.map(|b| f64::from(i16::from_le_bytes([b[0], b[1]]))).collect(),
+        MI_UINT16 => take(2)?.map(|b| f64::from(u16::from_le_bytes([b[0], b[1]]))).collect(),
+        MI_INT32 => take(4)?.map(|b| f64::from(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))).collect(),
+        MI_UINT32 => take(4)?.map(|b| f64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))).collect(),
+        MI_SINGLE => take(4)?.map(|b| f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))).collect(),
+        MI_DOUBLE => take(8)?.map(|b| f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])).collect(),
+        MI_INT64 => take(8)?.map(|b| i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as f64).collect(),
+        MI_UINT64 => take(8)?.map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as f64).collect(),
+        _ => return Err(format!("unsupported numeric storage mi{t}")),
+    };
+    Ok(out)
+}
 
 pub(crate) fn push_tag(out: &mut Vec<u8>, ty: u32, payload: &[u8]) {
     if payload.len() <= 4 {
@@ -147,6 +209,24 @@ pub(crate) fn value_element(name: &str, val: &Value) -> Result<Vec<u8>, String> 
         Value::Object(o) if o.class_name == "COM" => Err(format!("cannot save '{name}' - COM objects are not serializable")),
         Value::Object(o) => object_element(name, o),
         Value::Func(_) => Err(format!("cannot save '{name}' - function handles are not supported in .mat v5")),
+        Value::Typed(t) => {
+            let (class, flags, ty) = typed_layout(t.class);
+            let dims: Vec<u32> = t.m.dims().iter().map(|&d| d as u32).collect();
+            let mut data = Vec::with_capacity(t.m.numel() * 8);
+            for &x in t.m.data() {
+                match ty {
+                    MI_INT8 => data.extend_from_slice(&(x as i8).to_le_bytes()),
+                    MI_UINT8 => data.extend_from_slice(&(x as u8).to_le_bytes()),
+                    MI_INT16 => data.extend_from_slice(&(x as i16).to_le_bytes()),
+                    MI_UINT16 => data.extend_from_slice(&(x as u16).to_le_bytes()),
+                    MI_INT32 => data.extend_from_slice(&(x as i32).to_le_bytes()),
+                    MI_UINT32 => data.extend_from_slice(&(x as u32).to_le_bytes()),
+                    MI_INT64 => data.extend_from_slice(&(x as i64).to_le_bytes()),
+                    _ => data.extend_from_slice(&(x as u64).to_le_bytes()),
+                }
+            }
+            Ok(matrix_element(name, class, flags, &dims, ty, &data))
+        }
     }
 }
 
@@ -419,7 +499,7 @@ fn read_matrix(buf: &[u8]) -> Result<(String, Value), String> {
     let cols = dims.get(1).copied().unwrap_or(1);
     let numel = dims.iter().fold(1usize, |a, &d| a.saturating_mul(d));
     // N-D storage exists only for dense doubles; other classes stay 2-D.
-    if dims.len() > 2 && !matches!(class, MX_DOUBLE | MX_UINT8) {
+    if dims.len() > 2 && !matches!(class, MX_DOUBLE | 8..=15) {
         return Err("N-D arrays are only supported for double data".into());
     }
     if numel > MAX_NESTED {
@@ -482,11 +562,12 @@ fn read_matrix(buf: &[u8]) -> Result<(String, Value), String> {
             };
             Ok((name, Value::Str(s)))
         }
-        MX_UINT8 => {
-            // e.g. logical arrays stored as uint8 with the logical flag.
-            let data: Vec<f64> = p.iter().take(numel).map(|&b| f64::from(b)).collect();
+        // Integer classes, and logical (uint8 with the logical flag).
+        8..=15 => {
+            let class = typed_class(class, flags).ok_or("bad integer class")?;
+            let data = decode_numbers(t, p, numel)?;
             let m = Matrix::from_col_major_nd(&dims, data).map_err(|e| format!("bad dims: {e}"))?;
-            Ok((name, Value::Mat(m)))
+            Ok((name, Value::Typed(Typed { class, m })))
         }
         MX_SPARSE => {
             // Sparse payload: `ir` row indices, `jc` column pointers

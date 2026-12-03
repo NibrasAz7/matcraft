@@ -14,6 +14,7 @@ use matcore::{CMatrix, CNum, MatError, Matrix};
 
 use crate::ast::{BinOp, Expr, MultiTarget, PathStep, Stmt, UnOp};
 use crate::LangError;
+pub use typed::{NumClass, Typed};
 
 mod anova;
 mod bio;
@@ -35,6 +36,7 @@ mod optim;
 mod stats;
 mod streams;
 mod tsne;
+mod typed;
 mod umap;
 mod vm;
 mod xlsx;
@@ -307,6 +309,9 @@ pub enum Value {
     Object(MObject),
     /// Function handle — `@name` or an anonymous function `@(args) expr`.
     Func(FuncHandle),
+    /// Integer (`int8` … `uint64`) or logical array: a class over its
+    /// numbers (see `typed`).
+    Typed(Typed),
 }
 
 /// A class instance's property store.
@@ -1155,6 +1160,7 @@ impl Value {
         match self {
             Value::Num(v) => Ok(Matrix::scalar(*v)),
             Value::Mat(m) => Ok(m.clone()),
+            Value::Typed(t) => Ok(t.m.clone()),
             // Real-only contexts (`det`, `lu`, real indexing…) take the
             // imaginary part's word for it: all-zero imag drops to real,
             // genuinely complex errors.
@@ -1199,6 +1205,7 @@ impl Value {
     fn dims_vec(&self) -> Vec<usize> {
         match self {
             Value::Mat(m) => m.dims().to_vec(),
+            Value::Typed(t) => t.m.dims().to_vec(),
             _ => {
                 let (r, c) = self.dims();
                 vec![r, c]
@@ -1221,6 +1228,7 @@ impl Value {
         match self {
             Value::Num(_) => (1, 1),
             Value::Mat(m) => m.shape(),
+            Value::Typed(t) => t.m.shape(),
             Value::Cplx(m) => m.shape(),
             Value::Str(s) => {
                 if s.is_empty() {
@@ -1400,6 +1408,8 @@ pub struct Session {
     /// `tiledlayout` grid and next tile index.
     tile_layout: Option<(usize, usize)>,
     tile_next: usize,
+    /// Argument classes of the built-in calls in progress (`typed`).
+    class_frames: Vec<typed::ClassFrame>,
 }
 
 impl Session {
@@ -1448,6 +1458,7 @@ impl Session {
             appdata: HashMap::new(),
             tile_layout: None,
             tile_next: 0,
+            class_frames: Vec::new(),
         }
     }
 
@@ -2245,7 +2256,7 @@ impl Session {
                 };
                 // `[a,b] = f(x)` where `f` is a function handle variable.
                 if let Some(Value::Func(h)) = self.var_get(fname).cloned() {
-                    let argv = self.eval_args(fargs)?;
+                    let argv = self.eval_args_raw(fargs)?;
                     let outs = self.call_handle(&h, argv, targets.len())?;
                     self.bind_targets(targets, outs, fname, *suppress, out)?;
                     return Ok(Flow::Normal);
@@ -2253,7 +2264,7 @@ impl Session {
                 // `[a,b] = f(obj)` — a method of the object's class
                 // shadows path functions for a dominant object argument.
                 if self.may_be_method(fname) {
-                    let argv = self.eval_args(fargs)?;
+                    let argv = self.eval_args_raw(fargs)?;
                     if let Some(Value::Object(o)) = argv.iter().find(|v| matches!(v, Value::Object(_))) {
                         if let Some(def) = self.find_method(&o.class_name, fname)? {
                             let outs = self.call_def(fname, &def, argv, targets.len(), None)?;
@@ -2385,8 +2396,18 @@ impl Session {
             return match op {
                 UnOp::Neg => Ok(Some(Value::Sparse(s.map(|x| -x)))),
                 UnOp::Pos => Ok(Some(v)),
-                UnOp::Not => Ok(Some(mat_or_num(s.full().map(|x| if x == 0.0 { 1.0 } else { 0.0 })))),
+                UnOp::Not => Ok(Some(typed::as_logical(mat_or_num(s.full().map(|x| if x == 0.0 { 1.0 } else { 0.0 }))))),
             };
+        }
+        // Integers negate within their class (saturating); `-true` and
+        // `+true` are doubles.
+        if let Value::Typed(t) = &v {
+            if t.class.is_int() && op == UnOp::Neg {
+                return Ok(Some(Value::Typed(Typed::convert(t.class, &t.m.map(|x| -x))?)));
+            }
+            if t.class.is_int() && op == UnOp::Pos {
+                return Ok(Some(v));
+            }
         }
         if let Value::Cplx(m) = &v {
             return match op {
@@ -2399,7 +2420,12 @@ impl Session {
         let out = match op {
             UnOp::Neg => m.map(|x| -x),
             UnOp::Pos => m,
-            UnOp::Not => m.map(|x| if x == 0.0 { 1.0 } else { 0.0 }),
+            UnOp::Not => {
+                if m.data().iter().any(|x| x.is_nan()) {
+                    return Err(LangError::new("NaN's cannot be converted to logicals.", 0));
+                }
+                return Ok(Some(Value::Typed(Typed { class: NumClass::Logical, m: m.map(|x| if x == 0.0 { 1.0 } else { 0.0 }) })));
+            }
         };
         Ok(Some(mat_or_num(out)))
     }
@@ -2615,6 +2641,11 @@ impl Session {
                         (0..out.cols()).filter_map(|i| out.get(0, i)).map(|x| char::from_u32(x.max(0.0) as u32).unwrap_or('\u{FFFD}')).collect();
                     return Ok(Some(Value::Str(s)));
                 }
+                // `[int8(1) 2.6]` is int8, `[true false]` logical.
+                let parts: Vec<&Value> = grid.iter().flatten().collect();
+                if let Some(class) = typed::concat_class(&parts) {
+                    return Ok(Some(Value::Typed(Typed::convert(class, &out)?)));
+                }
                 Ok(Some(Value::Mat(out)))
             }
             Expr::CellMat(rows) => {
@@ -2718,7 +2749,7 @@ impl Session {
                     let root = full.split('.').next().unwrap_or("");
                     if self.var_get(root).is_none() {
                         if let Some((target, method)) = self.resolve_package_call(&full)? {
-                            let argv = self.eval_args(args)?;
+                            let argv = self.eval_args_raw(args)?;
                             if let Some(m) = method {
                                 let def = self
                                     .find_method(&target, &m)?
@@ -2737,7 +2768,7 @@ impl Session {
                     if fname == "Map" {
                         if let Expr::Ident(ns) = b.as_ref() {
                             if ns == "containers" {
-                                let argv = self.eval_args(args)?;
+                                let argv = self.eval_args_plain(args)?;
                                 return Ok(Some(maps::new_from_args(&argv)?));
                             }
                         }
@@ -2746,7 +2777,7 @@ impl Session {
                     if let Value::Object(o) = &base_val {
                         if o.class_name == "COM" {
                             if let Some(session) = o.com_session() {
-                                let argv = self.eval_args(args)?;
+                                let argv = self.eval_args_plain(args)?;
                                 let out = session.borrow_mut().invoke(fname, &argv)?;
                                 return Ok(Some(out));
                             }
@@ -2754,12 +2785,12 @@ impl Session {
                         if o.class_name == "containers.Map" {
                             match fname.as_str() {
                                 "isKey" => {
-                                    let argv = self.eval_args(args)?;
+                                    let argv = self.eval_args_plain(args)?;
                                     let key = argv.first().ok_or_else(|| LangError::new("isKey needs a key", 0))?;
                                     return Ok(Some(Value::Num(if maps::is_key(o, key) { 1.0 } else { 0.0 })));
                                 }
                                 "remove" => {
-                                    let argv = self.eval_args(args)?;
+                                    let argv = self.eval_args_plain(args)?;
                                     let key = argv.first().ok_or_else(|| LangError::new("remove needs a key", 0))?;
                                     let _ = maps::remove(o, key);
                                     return Ok(None);
@@ -2775,7 +2806,7 @@ impl Session {
                     if fname == "findobj" {
                         if let Value::Num(_) = base_val {
                             let mut argv = vec![base_val];
-                            argv.extend(self.eval_args(args)?);
+                            argv.extend(self.eval_args_plain(args)?);
                             return Ok(self.call_named("findobj", argv, 1)?.into_iter().next());
                         }
                     }
@@ -2783,7 +2814,7 @@ impl Session {
                         if o.has_prop(fname) {
                             let v = o.prop(fname).unwrap_or_else(|| Value::Mat(Matrix::zeros(0, 0)));
                             if let Value::Func(h) = v {
-                                let argv = self.eval_args(args)?;
+                                let argv = self.eval_args_raw(args)?;
                                 return Ok(self.call_handle(&h, argv, 1)?.into_iter().next());
                             }
                             return self.index_into(&v, args).map(Some);
@@ -2792,7 +2823,7 @@ impl Session {
                             .find_method(&o.class_name, fname)?
                             .ok_or_else(|| LangError::new(format!("'{fname}' is not a property or method of class '{}'", o.class_name), 0))?;
                         let mut argv = if def.is_static { Vec::new() } else { vec![Value::Object(o.clone())] };
-                        argv.extend(self.eval_args(args)?);
+                        argv.extend(self.eval_args_raw(args)?);
                         return Ok(self.call_def(fname, &def, argv, 1, None)?.into_iter().next());
                     }
                 }
@@ -2801,7 +2832,7 @@ impl Session {
                 // `c{1}(x)` when `c{1}` is a function handle calls it.
                 let v = self.eval(base)?;
                 if let Value::Func(h) = v {
-                    let argv = self.eval_args(args)?;
+                    let argv = self.eval_args_raw(args)?;
                     return Ok(self.call_handle(&h, argv, 1)?.into_iter().next());
                 }
                 self.index_into(&v, args).map(Some)
@@ -2857,9 +2888,10 @@ impl Session {
                     let out = if *conj { m.ctranspose() } else { m.transpose() };
                     return Ok(Some(cmat_or_value(out)));
                 }
+                let class = typed::class_of(&v);
                 let m = v.to_matrix()?;
                 need_2d(&m, if *conj { "ctranspose" } else { "transpose" })?;
-                Ok(Some(mat_or_num(m.transpose())))
+                Ok(Some(typed::keep_class(class, mat_or_num(m.transpose()))))
             }
             Expr::Binary(op, a, b) => {
                 // `&&` / `||` short-circuit: the right side is not evaluated
@@ -2867,17 +2899,17 @@ impl Session {
                 match op {
                     BinOp::ScAnd => {
                         if !self.eval(a)?.truthy()? {
-                            return Ok(Some(Value::Num(0.0)));
+                            return Ok(Some(typed::logical_scalar(false)));
                         }
                         let r = self.eval(b)?.truthy()?;
-                        return Ok(Some(Value::Num(if r { 1.0 } else { 0.0 })));
+                        return Ok(Some(typed::logical_scalar(r)));
                     }
                     BinOp::ScOr => {
                         if self.eval(a)?.truthy()? {
-                            return Ok(Some(Value::Num(1.0)));
+                            return Ok(Some(typed::logical_scalar(true)));
                         }
                         let r = self.eval(b)?.truthy()?;
-                        return Ok(Some(Value::Num(if r { 1.0 } else { 0.0 })));
+                        return Ok(Some(typed::logical_scalar(r)));
                     }
                     _ => {}
                 }
@@ -2891,7 +2923,7 @@ impl Session {
                         // `f(args)` on a function handle calls it — handles
                         // cannot be subscripted.
                         Value::Func(h) => {
-                            let argv = self.eval_args(args)?;
+                            let argv = self.eval_args_raw(args)?;
                             Ok(self.call_handle(&h, argv, 1)?.into_iter().next())
                         }
                         t => self.index_into(&t, args).map(Some),
@@ -2903,7 +2935,7 @@ impl Session {
                     // `may_be_method` gate keeps the common case from a
                     // speculative argument evaluation.
                     if self.may_be_method(name) {
-                        let argv = self.eval_args(args)?;
+                        let argv = self.eval_args_raw(args)?;
                         if let Some(Value::Object(o)) = argv.iter().find(|v| matches!(v, Value::Object(_))) {
                             if let Some(def) = self.find_method(&o.class_name, name)? {
                                 return Ok(self.call_def(name, &def, argv, 1, None)?.into_iter().next());
@@ -3102,6 +3134,9 @@ impl Session {
             Some(t) => t.to_matrix()?,
             None => Matrix::zeros(0, 0),
         };
+        // Integer and logical targets keep their class; an integer value
+        // turns a double target into its class.
+        let class = typed::assign_class(self.vars.get(name), &v);
         // `x(i) = 'a'` — chars promote to code points when written into
         // a numeric array.
         let rhs = v.to_numeric()?;
@@ -3109,11 +3144,16 @@ impl Session {
         // `A(i) = []` — deletion on a matrix (`A(:,j)`, `A(i,:)` too).
         if rhs.numel() == 0 {
             let kept = matrix_delete(&target, &specs)?;
-            self.vars.insert(name.to_string(), Value::Mat(kept));
+            let class = self.vars.get(name).and_then(typed::class_of);
+            self.vars.insert(name.to_string(), typed::keep_class(class, Value::Mat(kept)));
             return Ok(());
         }
         assign_into(&mut target, &specs, &rhs)?;
-        self.vars.insert(name.to_string(), Value::Mat(target));
+        let out = match class {
+            Some(c) => Value::Typed(Typed::convert(c, &target)?),
+            None => Value::Mat(target),
+        };
+        self.vars.insert(name.to_string(), out);
         Ok(())
     }
 
@@ -3551,14 +3591,18 @@ impl Session {
             cassign_into(&mut m, &specs, &rhs)?;
             return Ok(cmat_or_value(m));
         }
+        let class = typed::assign_class(Some(&target), &v);
         let mut m = target.to_matrix()?;
         let rhs = v.to_numeric()?;
         let specs = self.index_specs(index, m.dims(), m.numel())?;
         if rhs.numel() == 0 {
-            return Ok(Value::Mat(matrix_delete(&m, &specs)?));
+            return Ok(typed::keep_class(typed::class_of(&target), Value::Mat(matrix_delete(&m, &specs)?)));
         }
         assign_into(&mut m, &specs, &rhs)?;
-        Ok(Value::Mat(m))
+        Ok(match class {
+            Some(c) => Value::Typed(Typed::convert(c, &m)?),
+            None => Value::Mat(m),
+        })
     }
 
     /// `c{i} = v` — content assignment into an owned cell array; creates and
@@ -4143,9 +4187,11 @@ impl Session {
             }
             return Ok(cmat_or_value(out));
         }
+        // Integer and logical arrays keep their class.
+        let class = typed::class_of(target);
         let m = target.to_matrix()?;
         if m.numel() == 0 && matches!(args, [Expr::Colon]) {
-            return Ok(Value::Mat(Matrix::zeros(0, 0)));
+            return Ok(typed::keep_class(class, Value::Mat(Matrix::zeros(0, 0))));
         }
         let specs = self.index_specs(args, m.dims(), m.numel())?;
         if specs.linear {
@@ -4158,9 +4204,9 @@ impl Session {
             }
             // `A(:)` always columnizes; a column vector keeps its shape.
             let col = matches!(args.first(), Some(Expr::Colon)) || (m.cols() == 1 && m.rows() > 1);
-            return Ok(mat_or_num(if col { Matrix::col_vector(data) } else { Matrix::row_vector(data) }));
+            return Ok(typed::keep_class(class, mat_or_num(if col { Matrix::col_vector(data) } else { Matrix::row_vector(data) })));
         }
-        Ok(mat_or_num(gather_nd(&m, &specs)?))
+        Ok(typed::keep_class(class, mat_or_num(gather_nd(&m, &specs)?)))
     }
 
     /// Evaluate index arguments to concrete 1-based index lists, one list
@@ -4233,7 +4279,20 @@ impl Session {
         Ok(IndexSpec { linear: n == 1, dims: out })
     }
 
+    /// A binary operator. Integer and logical operands go through
+    /// `typed_binary`; comparisons and `&`, `|` give logical.
     fn binary(&mut self, op: BinOp, a: Value, b: Value) -> Result<Value, LangError> {
+        if matches!(a, Value::Object(_)) || matches!(b, Value::Object(_)) {
+            return self.binary_plain(op, a, b);
+        }
+        if matches!(a, Value::Typed(_)) || matches!(b, Value::Typed(_)) {
+            return self.typed_binary(op, a, b);
+        }
+        let r = self.binary_plain(op, a, b)?;
+        Ok(if typed::is_logical_op(op) { typed::as_logical(r) } else { r })
+    }
+
+    fn binary_plain(&mut self, op: BinOp, a: Value, b: Value) -> Result<Value, LangError> {
         let gpu_a = matches!(&a, Value::Object(o) if o.class_name == "gpuArray");
         let gpu_b = matches!(&b, Value::Object(o) if o.class_name == "gpuArray");
         if gpu_a || gpu_b {
@@ -4416,8 +4475,8 @@ impl Session {
             "eps" => Some(Value::Num(f64::EPSILON)),
             "inf" | "Inf" => Some(Value::Num(f64::INFINITY)),
             "nan" | "NaN" => Some(Value::Num(f64::NAN)),
-            "true" => Some(Value::Num(1.0)),
-            "false" => Some(Value::Num(0.0)),
+            "true" => Some(typed::logical_scalar(true)),
+            "false" => Some(typed::logical_scalar(false)),
             "i" | "j" => Some(Value::Cplx(CMatrix::scalar(CNum::I))),
             _ => None,
         }
@@ -4434,7 +4493,16 @@ impl Session {
     }
 
     /// Builtin functions. Returns `Ok(None)` for commands that only print.
+    /// A built-in function call; its result takes the class its arguments
+    /// call for (`typed::retag`).
     fn builtin(&mut self, name: &str, args: &[Expr]) -> Result<Option<Value>, LangError> {
+        if typed::passes_values(name) {
+            return self.with_values_kept(|s| s.builtin_inner(name, args));
+        }
+        self.with_class_frame(name, |s| s.builtin_inner(name, args), |r| r.as_mut().map(std::slice::from_mut))
+    }
+
+    fn builtin_inner(&mut self, name: &str, args: &[Expr]) -> Result<Option<Value>, LangError> {
         match name {
             "builtin" => {
                 let v = self.eval_args(args)?;
@@ -4508,7 +4576,14 @@ impl Session {
                         Matrix::from_col_major_nd(&dims, data).map_err(lang)?
                     }
                 };
-                Ok(Some(mat_or_num(m)))
+                // `true(n)`/`false(n)` are logical; `zeros(n, 'uint8')`,
+                // `ones(n, 'like', x)` take the named class.
+                let class = match name {
+                    "true" | "false" => Some(NumClass::Logical),
+                    "rand" | "randn" => None,
+                    _ => self.class_spec(args)?,
+                };
+                Ok(Some(typed::keep_class(class, mat_or_num(m))))
             }
             "linspace" => {
                 let v = self.eval_args(args)?;
@@ -4746,6 +4821,8 @@ impl Session {
                     Some(x) => x.to_matrix()?,
                     None => return Err(LangError::new("num2cell needs a matrix", 0)),
                 };
+                // Integer and logical pieces keep their class.
+                let class = v.first().and_then(typed::class_of);
                 need_2d(&m, name)?;
                 if m.numel() > MAX_CELL_ELEMS {
                     return Err(LangError::new("allocation exceeds limit", 0));
@@ -4756,7 +4833,7 @@ impl Session {
                         let mut ca = CellArray::new(1, m.cols());
                         for c in 0..m.cols() {
                             let col: Vec<f64> = (0..m.rows()).map(|r| m.get(r, c).unwrap_or(0.0)).collect();
-                            ca.set(0, c, Value::Mat(Matrix::col_vector(col)));
+                            ca.set(0, c, typed::keep_class(class, Value::Mat(Matrix::col_vector(col))));
                         }
                         Ok(Some(Value::Cell(ca)))
                     }
@@ -4764,7 +4841,7 @@ impl Session {
                         let mut ca = CellArray::new(m.rows(), 1);
                         for r in 0..m.rows() {
                             let row: Vec<f64> = (0..m.cols()).map(|c| m.get(r, c).unwrap_or(0.0)).collect();
-                            ca.set(r, 0, Value::Mat(Matrix::row_vector(row)));
+                            ca.set(r, 0, typed::keep_class(class, Value::Mat(Matrix::row_vector(row))));
                         }
                         Ok(Some(Value::Cell(ca)))
                     }
@@ -4772,7 +4849,7 @@ impl Session {
                         let mut ca = CellArray::new(m.rows(), m.cols());
                         for c in 0..m.cols() {
                             for r in 0..m.rows() {
-                                ca.set(r, c, Value::Num(m.get(r, c).unwrap_or(0.0)));
+                                ca.set(r, c, typed::keep_class(class, Value::Num(m.get(r, c).unwrap_or(0.0))));
                             }
                         }
                         Ok(Some(Value::Cell(ca)))
@@ -5567,7 +5644,7 @@ impl Session {
                     _ => Err(LangError::new(format!("unhandled builtin '{name}'"), 0)),
                 }
             }
-            "deg2rad" | "rad2deg" | "sinc" | "db2pow" | "pow2db" | "uint8" | "rectpuls" | "tripuls" => {
+            "deg2rad" | "rad2deg" | "sinc" | "db2pow" | "pow2db" | "rectpuls" | "tripuls" => {
                 let v = self.eval_args(args)?;
                 let m = v.first().ok_or_else(|| LangError::new(format!("{name} needs an argument"), 0))?.to_matrix()?;
                 let f: fn(f64) -> f64 = match name {
@@ -5583,7 +5660,6 @@ impl Session {
                     },
                     "db2pow" => |x| 10f64.powf(x / 10.0),
                     "pow2db" => |x| 10.0 * x.log10(),
-                    "uint8" => |x| x.round().clamp(0.0, 255.0),
                     "rectpuls" => |x| if x.abs() <= 0.5 { 1.0 } else { 0.0 },
                     _ => |x| (1.0 - x.abs()).max(0.0), // tripuls
                 };
@@ -5721,6 +5797,15 @@ impl Session {
                                 Ok(None)
                             }
                         }
+                    }
+                    // Integer and logical arrays: their numbers in compact
+                    // columns, without the class line.
+                    Some(val) if self.arg_class(0).is_some() => {
+                        let t = Typed { class: self.arg_class(0).unwrap_or(NumClass::Logical), m: val.to_matrix()? };
+                        if t.m.numel() > 0 {
+                            self.print_buf.push_str(&format!("{}\n", typed::disp_typed(&t)));
+                        }
+                        Ok(None)
                     }
                     Some(val) => {
                         let long = self.fmt_long;
@@ -6229,19 +6314,27 @@ impl Session {
                 };
                 let src = match rest.first() {
                     Some(Value::Cell(c)) => (0..c.numel()).map(|i| c.get_linear(i).cloned().unwrap_or_else(CellArray::empty)).collect::<Vec<_>>(),
-                    Some(other) => other.to_matrix()?.data().iter().map(|&x| Value::Num(x)).collect::<Vec<_>>(),
+                    Some(other) => {
+                        let class = typed::class_of(other);
+                        other.to_matrix()?.data().iter().map(|&x| typed::keep_class(class, Value::Num(x))).collect::<Vec<_>>()
+                    }
                     None => return Err(LangError::new("arrayfun needs an array argument", 0)),
                 };
                 let (rows, cols) = rest.first().map(Value::dims).unwrap_or((0, 0));
-                let mut data = Vec::with_capacity(src.len());
+                let mut outs = Vec::with_capacity(src.len());
                 for item in src {
-                    let outs = self.call_feval_target(&target, vec![item], 1)?;
-                    let out = outs.into_iter().next().ok_or_else(|| LangError::new("arrayfun: function returned no value", 0))?;
+                    let r = self.call_feval_target(&target, vec![item], 1)?;
+                    outs.push(r.into_iter().next().ok_or_else(|| LangError::new("arrayfun: function returned no value", 0))?);
+                }
+                let mut data = Vec::with_capacity(outs.len());
+                for out in &outs {
                     data.push(
                         out.scalar().map_err(|_| LangError::new("arrayfun: non-scalar output needs 'UniformOutput', false (not implemented)", 0))?,
                     );
                 }
-                Ok(Some(mat_or_num(Matrix::from_col_major(rows, cols, data).map_err(lang)?)))
+                // Outputs of one integer or logical class keep it.
+                let out = mat_or_num(Matrix::from_col_major(rows, cols, data).map_err(lang)?);
+                Ok(Some(typed::keep_class(typed::common_class(&outs), out)))
             }
             "cellfun" => {
                 // `cellfun(fh, C [, 'UniformOutput', false])` — apply fh to
@@ -6286,7 +6379,10 @@ impl Session {
                 for val in &outs {
                     data.push(val.scalar().map_err(|_| LangError::new("cellfun: non-scalar output needs 'UniformOutput', false", 0))?);
                 }
-                Ok(Some(mat_or_num(Matrix::from_col_major(rows, cols, data).map_err(lang)?)))
+                // `cellfun(@isempty, c)` is logical: outputs of one integer
+                // or logical class keep it.
+                let out = mat_or_num(Matrix::from_col_major(rows, cols, data).map_err(lang)?);
+                Ok(Some(typed::keep_class(typed::common_class(&outs), out)))
             }
             // Inside a function: the counts of the innermost active call.
             "nargin" => Ok(Some(Value::Num(self.call_ctx.map(|c| c.0).unwrap_or(0) as f64))),
@@ -6767,7 +6863,7 @@ impl Session {
                 Ok(Some(Value::Num(if e { 1.0 } else { 0.0 })))
             }
             "isscalar" | "isvector" | "isrow" | "iscolumn" | "ismatrix" | "isnumeric" | "ischar" | "islogical" | "isreal" | "isa" | "isequal"
-            | "isequaln" | "isobject" => self.predicate(name, args),
+            | "isequaln" | "isobject" | "isinteger" | "isfloat" => self.predicate(name, args),
             "complex" => {
                 let v = self.eval_args(args)?;
                 let re = v.first().ok_or_else(|| LangError::new("complex needs real and imaginary parts", 0))?.to_numeric()?;
@@ -7633,11 +7729,15 @@ impl Session {
             }
             "double" | "logical" => {
                 let v = self.eval_args(args)?;
-                match v.first() {
-                    Some(Value::Str(s)) => Ok(Some(Value::Mat(Matrix::row_vector(s.chars().map(|c| c as u32 as f64).collect())))),
-                    Some(x) => Ok(Some(mat_or_num(x.to_matrix()?))),
-                    None => Err(LangError::new(format!("{name} needs an argument"), 0)),
+                let m = match v.first() {
+                    Some(Value::Str(s)) => Matrix::row_vector(s.chars().map(|c| c as u32 as f64).collect()),
+                    Some(x) => x.to_matrix()?,
+                    None => return Err(LangError::new(format!("{name} needs an argument"), 0)),
+                };
+                if name == "logical" {
+                    return Ok(Some(Value::Typed(Typed::convert(NumClass::Logical, &m)?)));
                 }
+                Ok(Some(mat_or_num(m)))
             }
             "char" => {
                 let v = self.eval_args(args)?;
@@ -8213,7 +8313,8 @@ impl Session {
                 Ok(outs.into_iter().next())
             }
             // --- integer/single casts (values stay f64; documented deviation) ----
-            "single" | "int8" | "int16" | "int32" | "int64" | "uint16" | "uint32" | "uint64" => self.cast_call(name, args),
+            "single" | "int8" | "uint8" | "int16" | "int32" | "int64" | "uint16" | "uint32" | "uint64" => self.cast_call(name, args),
+            "intmax" | "intmin" | "flintmax" | "cast" | "idivide" | "im2uint8" => self.typed_call(name, args),
             // --- NaN-tolerant reductions ------------------------------------------
             "nansum" | "nanmean" | "nanprod" | "nanmin" | "nanmax" | "nanstd" | "nanvar" | "nanmedian" => {
                 let v = self.eval_args(args)?;
@@ -11859,7 +11960,28 @@ impl Session {
         Ok(None)
     }
 
+    /// A built-in call's arguments. Integer and logical values arrive as
+    /// plain doubles, their classes noted for `arg_class` and for the
+    /// result (`typed::retag`); other callers see them unchanged.
     fn eval_args(&mut self, args: &[Expr]) -> Result<Vec<Value>, LangError> {
+        let claim = matches!(self.class_frames.last(), Some(typed::ClassFrame::Open));
+        if claim {
+            if let Some(f) = self.class_frames.last_mut() {
+                *f = typed::ClassFrame::Claimed;
+            }
+        }
+        let out = self.eval_args_raw(args)?;
+        if !claim {
+            return Ok(out);
+        }
+        if let Some(f) = self.class_frames.last_mut() {
+            *f = typed::ClassFrame::Filled(out.iter().map(typed::class_of).collect());
+        }
+        Ok(out.into_iter().map(typed::strip).collect())
+    }
+
+    /// Arguments as written, classes kept — for calls into user code.
+    fn eval_args_raw(&mut self, args: &[Expr]) -> Result<Vec<Value>, LangError> {
         let mut out = Vec::with_capacity(args.len());
         for a in args {
             // Comma-separated lists expand: `f(c{:})` passes each cell
@@ -11867,6 +11989,11 @@ impl Session {
             out.extend(self.eval_multi(a)?);
         }
         Ok(out)
+    }
+
+    /// Arguments with integer and logical values as plain doubles.
+    fn eval_args_plain(&mut self, args: &[Expr]) -> Result<Vec<Value>, LangError> {
+        Ok(self.eval_args_raw(args)?.into_iter().map(typed::strip).collect())
     }
 
     /// True when `name` resolves to a function or a class — already
@@ -12421,7 +12548,7 @@ impl Session {
                     Some(Value::Object(o)) => o.clone(),
                     _ => return Err(LangError::new("internal: object binding changed", 0)),
                 };
-                let argv = self.eval_args(args)?;
+                let argv = self.eval_args_raw(args)?;
                 self.super_ctor(&sname, obj, argv).map(Some)
             }
             // `obj.name@Super(args)` — the superclass's version of `name`
@@ -12432,7 +12559,7 @@ impl Session {
                     v @ Value::Object(_) => vec![v],
                     _ => Vec::new(),
                 };
-                argv.extend(self.eval_args(args)?);
+                argv.extend(self.eval_args_raw(args)?);
                 let def = self.find_method(&sname, mname)?.ok_or_else(|| LangError::new(format!("class '{sup}' has no method '{mname}'"), 0))?;
                 if def.is_static && !argv.is_empty() {
                     argv.remove(0);
@@ -12442,7 +12569,7 @@ impl Session {
             // `name@Super(obj, args)` — superclass's `name` on the object
             // passed as the first argument (`char@Camera(c)`).
             Expr::Ident(mname) => {
-                let argv = self.eval_args(args)?;
+                let argv = self.eval_args_raw(args)?;
                 let def = self.find_method(&sname, mname)?.ok_or_else(|| LangError::new(format!("class '{sup}' has no method '{mname}'"), 0))?;
                 Ok(self.call_def(mname, &def, argv, 1, None)?.into_iter().next())
             }
@@ -12600,7 +12727,7 @@ impl Session {
     /// Call a registered function: evaluate args, run its body in a fresh
     /// local scope, and return the bound outputs.
     fn call_function(&mut self, name: &str, arg_exprs: &[Expr], nargout: usize) -> Result<Vec<Value>, LangError> {
-        let argv = self.eval_args(arg_exprs)?;
+        let argv = self.eval_args_raw(arg_exprs)?;
         self.call_function_argv(name, argv, nargout)
     }
 
@@ -12835,6 +12962,13 @@ impl Session {
     /// `meshgrid`, `histcounts`. Returns `None` when `name` has no
     /// multi-output form (caller reports "not a function").
     fn builtin_multi(&mut self, name: &str, args: &[Expr], nout: usize) -> Result<Option<Vec<Value>>, LangError> {
+        if typed::passes_values(name) {
+            return self.with_values_kept(|s| s.builtin_multi_inner(name, args, nout));
+        }
+        self.with_class_frame(name, |s| s.builtin_multi_inner(name, args, nout), |r| r.as_mut().map(|v| v.as_mut_slice()))
+    }
+
+    fn builtin_multi_inner(&mut self, name: &str, args: &[Expr], nout: usize) -> Result<Option<Vec<Value>>, LangError> {
         let out = match name {
             "builtin" => {
                 let v = self.eval_args(args)?;
@@ -15338,10 +15472,14 @@ impl Session {
                     self.classes.entry(cname.clone()).or_default();
                     return Ok(vec![Value::Object(MObject::owned(cname, sa))]);
                 }
+                if let Some(c) = self.arg_class(0) {
+                    return Ok(vec![Value::Str(c.name().to_string())]);
+                }
                 let s = match v.first() {
                     Some(Value::Num(_)) | Some(Value::Mat(_)) => "double",
                     Some(Value::Cplx(_)) => "double",
                     Some(Value::Sparse(_)) => "double",
+                    Some(Value::Typed(t)) => t.class.name(),
                     Some(Value::Str(_)) => "char",
                     Some(Value::Cell(_)) => "cell",
                     Some(Value::Struct(_)) => "struct",
@@ -15458,31 +15596,15 @@ impl Session {
         }
     }
 
-    /// `single`/`int8`/`int16`/`int32`/`int64`/`uint16`/`uint32`/`uint64` —
-    /// MATLAB cast semantics (round-to-nearest, saturate to range). Values
-    /// stay `f64` internally; `class` still reports `double`.
+    /// `int8` … `uint64`: round half away from zero and saturate to the
+    /// class's range (NaN becomes 0). `single` rounds to single precision
+    /// but stays a double (there is no single class).
     fn cast_call(&mut self, name: &str, args: &[Expr]) -> Result<Option<Value>, LangError> {
         let m = self.arg_matrix_or_str(args)?;
-        let (lo, hi): (f64, f64) = match name {
-            "int8" => (i8::MIN as f64, i8::MAX as f64),
-            "int16" => (i16::MIN as f64, i16::MAX as f64),
-            "int32" => (i32::MIN as f64, i32::MAX as f64),
-            "int64" => (-(2f64.powi(63)), 2f64.powi(63) - 1.0),
-            "uint16" => (0.0, u16::MAX as f64),
-            "uint32" => (0.0, u32::MAX as f64),
-            "uint64" => (0.0, 2f64.powi(64) - 1.0),
-            _ => (f64::NEG_INFINITY, f64::INFINITY),
-        };
-        let out = m.map(|x| {
-            if name == "single" {
-                x as f32 as f64
-            } else if x.is_nan() {
-                0.0
-            } else {
-                x.round().clamp(lo, hi)
-            }
-        });
-        Ok(Some(mat_or_num(out)))
+        match NumClass::from_name(name) {
+            Some(class) => Ok(Some(Value::Typed(Typed::convert(class, &m)?))),
+            None => Ok(Some(mat_or_num(m.map(|x| x as f32 as f64)))),
+        }
     }
 
     /// Argument matrix where a `Str` promotes to char codes (for the
@@ -15921,6 +16043,13 @@ impl Session {
             }
             "im2double" => {
                 let m = v.first().ok_or_else(|| LangError::new("im2double needs an image", 0))?.to_numeric()?;
+                match self.arg_class(0) {
+                    Some(NumClass::UInt8) => return Ok(vec![mat_or_num(m.map(|x| x / 255.0))]),
+                    Some(NumClass::UInt16) => return Ok(vec![mat_or_num(m.map(|x| x / 65535.0))]),
+                    Some(NumClass::Int16) => return Ok(vec![mat_or_num(m.map(|x| (x + 32768.0) / 65535.0))]),
+                    Some(_) => return Ok(vec![mat_or_num(m)]),
+                    None => {}
+                }
                 // No integer storage classes here — infer the assumed class:
                 // data already in [0,1] (or non-integral) passes through as
                 // double; integral 0..255 → uint8 scale, 0..65535 → uint16.
@@ -15972,7 +16101,7 @@ impl Session {
                             data.push(px.get(r * w + c).copied().unwrap_or(0) as f64);
                         }
                     }
-                    Ok(Some(mat_or_num(Matrix::from_col_major(h, w, data).map_err(lang)?)))
+                    Ok(Some(Value::Typed(Typed { class: NumClass::UInt8, m: Matrix::from_col_major(h, w, data).map_err(lang)? })))
                 } else {
                     // MATLAB: M×N×3 with the channel as the third dim —
                     // column-major over each page.
@@ -15984,7 +16113,7 @@ impl Session {
                             }
                         }
                     }
-                    Ok(Some(Value::Mat(Matrix::from_col_major_nd(&[h, w, 3], data).map_err(lang)?)))
+                    Ok(Some(Value::Typed(Typed { class: NumClass::UInt8, m: Matrix::from_col_major_nd(&[h, w, 3], data).map_err(lang)? })))
                 }
             }
             "imwrite" => {
@@ -16001,7 +16130,15 @@ impl Session {
                 if ch != 1 && ch != 3 {
                     return Err(LangError::new("imwrite: third dimension must be 1 or 3", 0));
                 }
-                let scale = if image::byte_scaled(m.data()) { 1.0 } else { 255.0 };
+                // uint8 is written as is, uint16 scaled down, logical and
+                // [0,1] doubles scaled up.
+                let scale = match self.arg_class(0) {
+                    Some(NumClass::UInt16) => 1.0 / 257.0,
+                    Some(NumClass::Logical) => 255.0,
+                    Some(_) => 1.0,
+                    None if image::byte_scaled(m.data()) => 1.0,
+                    None => 255.0,
+                };
                 let mut px = Vec::with_capacity(w * h * ch);
                 for r in 0..h {
                     for c in 0..w {
@@ -17094,13 +17231,17 @@ impl Session {
                 Some(Value::Mat(m)) => m.is_matrix(),
                 _ => false,
             },
-            "isnumeric" => matches!(first, Some(Value::Mat(_)) | Some(Value::Num(_)) | Some(Value::Cplx(_))),
+            "isnumeric" => {
+                self.arg_class(0) != Some(NumClass::Logical) && matches!(first, Some(Value::Mat(_)) | Some(Value::Num(_)) | Some(Value::Cplx(_)))
+            }
+            "isinteger" => self.arg_class(0).is_some_and(NumClass::is_int),
+            "isfloat" => self.arg_class(0).is_none() && matches!(first, Some(Value::Mat(_) | Value::Num(_) | Value::Cplx(_) | Value::Sparse(_))),
             // `isreal` is false only for a complex value with a nonzero
             // imaginary part — auto-demoted Cplx are real again.
             "isreal" => matches!(first, Some(x) if !matches!(x, Value::Cplx(m) if !m.is_real())),
             "ischar" => matches!(first, Some(Value::Str(_))),
             "isobject" => matches!(first, Some(Value::Object(_))),
-            "islogical" => matches!(first, Some(x) if x.to_matrix().map(|m| m.data().iter().all(|&v| v == 0.0 || v == 1.0)).unwrap_or(false)),
+            "islogical" => self.arg_class(0) == Some(NumClass::Logical),
             "isa" => {
                 let cls = match v.get(1) {
                     Some(Value::Str(s)) => s.clone(),
@@ -17109,6 +17250,8 @@ impl Session {
                 if let Some(Value::Object(o)) = first {
                     // Class name or any ancestor — 'handle' included.
                     self.is_a(&o.class_name.clone(), &cls)?
+                } else if let Some(c) = self.arg_class(0) {
+                    cls == c.name() || c.is_int() && (cls == "numeric" || cls == "integer")
                 } else {
                     let actual = match first {
                         Some(Value::Num(_)) | Some(Value::Mat(_)) => "double",
@@ -17121,7 +17264,7 @@ impl Session {
                         Some(Value::Func(_)) => "function_handle",
                         _ => "",
                     };
-                    cls == actual || cls == "numeric" && actual == "double"
+                    cls == actual || (cls == "numeric" || cls == "float") && actual == "double"
                 }
             }
             "isequal" | "isequaln" => {
@@ -17409,7 +17552,18 @@ impl Session {
             }
             for n in &names {
                 if let Some(val) = self.vars.get(n) {
+                    // Integer and logical arrays save as their numbers.
+                    let plain;
+                    let val = match val {
+                        Value::Typed(t) => {
+                            plain = mat_or_num(t.m.clone());
+                            &plain
+                        }
+                        v => v,
+                    };
                     match val {
+                        // Already numbers (above).
+                        Value::Typed(_) => {}
                         Value::Num(x) => out.push_str(&format!("# name {n} double 1 1\n{x:.17e}\n")),
                         Value::Str(s) => out.push_str(&format!("# name {n} char 1 {}\n{s}\n", s.chars().count())),
                         Value::Mat(m) => {
@@ -17696,7 +17850,21 @@ fn json_to_value(j: &serde_json::Value) -> Value {
 }
 
 fn value_to_json(v: &Value) -> Result<serde_json::Value, LangError> {
+    // Logical values encode as `true`/`false`, integers as numbers.
+    fn bools(j: serde_json::Value) -> serde_json::Value {
+        match j {
+            serde_json::Value::Number(n) => serde_json::Value::Bool(n.as_f64().is_some_and(|x| x != 0.0)),
+            serde_json::Value::Array(a) => serde_json::Value::Array(a.into_iter().map(bools).collect()),
+            other => other,
+        }
+    }
+    if let Value::Typed(t) = v {
+        let j = value_to_json(&mat_or_num(t.m.clone()))?;
+        return Ok(if t.class == NumClass::Logical { bools(j) } else { j });
+    }
     Ok(match v {
+        // Handled above.
+        Value::Typed(_) => serde_json::Value::Null,
         Value::Num(x) => serde_json::json!(x),
         Value::Mat(m) if m.numel() == 1 => serde_json::json!(m.data().first().copied().unwrap_or(0.0)),
         Value::Mat(m) => {
@@ -18092,6 +18260,12 @@ fn builtin_binop(name: &str) -> Option<BinOp> {
 }
 
 fn index_list(v: &Value, dim_len: usize) -> Result<Vec<usize>, LangError> {
+    // A logical array of any length selects where it is true.
+    if let Value::Typed(t) = v {
+        if t.class == NumClass::Logical {
+            return Ok(t.m.data().iter().enumerate().filter(|(_, &x)| x != 0.0).map(|(i, _)| i + 1).collect());
+        }
+    }
     let m = v.to_matrix()?;
     // Logical indexing: a 0/1 mask the length of the indexed dimension
     // (`A(A>0)`, `A(mask)`). Only masks containing a zero take this path —
@@ -19964,6 +20138,14 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "isnumeric",
     "ischar",
     "islogical",
+    "isinteger",
+    "isfloat",
+    "intmax",
+    "intmin",
+    "flintmax",
+    "cast",
+    "idivide",
+    "im2uint8",
     "isreal",
     "complex",
     "real",
@@ -21677,6 +21859,7 @@ pub fn describe(v: &Value) -> String {
         }
         Value::Sparse(s) => format!("{}x{} sparse double", s.rows(), s.cols()),
         Value::Func(_) => "1x1 function_handle".into(),
+        Value::Typed(t) => format!("{} {}", dims_text(t.m.dims()), t.class.name()),
     }
 }
 
@@ -21690,6 +21873,7 @@ impl Scalar for Value {
         match self {
             Value::Num(v) => Ok(*v),
             Value::Mat(m) => m.as_scalar().ok_or_else(|| LangError::new("expected a scalar", 0)),
+            Value::Typed(t) => t.m.as_scalar().ok_or_else(|| LangError::new("expected a scalar", 0)),
             // A complex scalar reads as its real part when the imaginary
             // part is zero (`dim` args etc.); genuinely complex errors.
             Value::Cplx(m) => {
@@ -21879,6 +22063,7 @@ fn fmt_cell_item(v: &Value, long: bool) -> String {
         }
         Value::Sparse(s) => format!("{}x{} sparse double", s.rows(), s.cols()),
         Value::Func(h) => func_text(h),
+        Value::Typed(t) => typed::typed_item(t),
     }
 }
 
@@ -22003,6 +22188,7 @@ pub fn fmt_value(v: &Value, long: bool) -> impl fmt::Display + '_ {
                     Ok(())
                 }
                 Value::Str(s) => write!(f, "{s}"),
+                Value::Typed(t) => typed::fmt_typed(f, t),
                 Value::Func(h) => write!(f, "   {}", func_text(h)),
                 Value::Sparse(s) => {
                     // MATLAB's disp form for sparse: a (row, col) value list.
@@ -22134,6 +22320,7 @@ fn split_format_args(v: &[Value]) -> Result<(String, Vec<FmtArg>), LangError> {
         match a {
             Value::Num(n) => args.push(FmtArg::Num(*n)),
             Value::Mat(m) => args.extend(m.data().iter().map(|&x| FmtArg::Num(x))),
+            Value::Typed(t) => args.extend(t.m.data().iter().map(|&x| FmtArg::Num(x))),
             // `%f` on complex prints the real part (M-code behaviour).
             Value::Cplx(m) => args.extend(m.data().iter().map(|z| FmtArg::Num(z.re))),
             Value::Str(s) => args.push(FmtArg::Txt(s.clone())),
@@ -22306,6 +22493,7 @@ mod tests {
     fn mat_of(s: &Session, name: &str) -> Vec<f64> {
         match s.get(name) {
             Some(Value::Mat(m)) => m.data().to_vec(),
+            Some(Value::Typed(t)) => t.m.data().to_vec(),
             Some(Value::Num(v)) => vec![*v],
             other => panic!("{name}: unexpected {other:?}"),
         }
@@ -22910,7 +23098,7 @@ mod tests {
         let mut s = Session::new();
         // A 2-D image round-trips (it was written as all zeros).
         s.run(&format!("imwrite(uint8(200*ones(4,6)), '{f}'); g = imread('{f}'); v = g(2,3); sz = size(g);")).unwrap();
-        assert_eq!(s.get("v"), Some(&Value::Num(200.0)));
+        assert_eq!(s.get("v"), Some(&Typed::scalar(NumClass::UInt8, 200.0)));
         assert_eq!(mat_of(&s, "sz"), vec![4.0, 6.0]);
         let _ = std::fs::remove_file(&f);
         let _ = std::fs::remove_dir(&dir);
@@ -23007,6 +23195,142 @@ mod tests {
         s.run("clf; plot(1:3, 1:3, 'o', 'MarkerFaceColor', 'g', 'MarkerSize', 10);").unwrap();
         let svg = matplot::to_svg(&s.figures()[0]);
         assert!(svg.contains("r=\"6.00\" fill=\"#00ff00\""), "{svg}");
+    }
+
+    /// `class(expr)` as a Rust string.
+    fn class_of_expr(s: &mut Session, e: &str) -> String {
+        match eval_to(s, &format!("class({e})")) {
+            Value::Str(c) => c,
+            v => panic!("class({e}) gave {v:?}"),
+        }
+    }
+
+    #[test]
+    fn integer_and_logical_classes_flow_through_operators_and_functions() {
+        let mut s = Session::new();
+        for (e, want) in [
+            ("int8(5)", "int8"),
+            ("true", "logical"),
+            ("1 > 0", "logical"),
+            ("[1 2] == [1 3]", "logical"),
+            ("~0", "logical"),
+            ("true && false", "logical"),
+            ("isempty([])", "logical"),
+            ("any([0 1])", "logical"),
+            ("strcmp('a', 'a')", "logical"),
+            ("true + true", "double"),
+            ("sum([true true])", "double"),
+            ("uint8(3) * 2.5", "uint8"),
+            ("abs(int16(-3))", "int16"),
+            ("sum(int8([1 2]))", "int8"),
+            ("mean(int8([1 2]))", "double"),
+            ("double(int8(5))", "double"),
+            ("reshape(int8(1:4), 2, 2)", "int8"),
+            ("int8([1 2])'", "int8"),
+            ("[int8(1) 2.6]", "int8"),
+            ("[true false]", "logical"),
+            ("[true 2]", "double"),
+            ("zeros(2, 'uint16')", "uint16"),
+            ("ones(2, 'like', int32(1))", "int32"),
+            ("true(2)", "logical"),
+            ("intmax", "int32"),
+            ("cast(2, 'like', uint64(1))", "uint64"),
+        ] {
+            assert_eq!(class_of_expr(&mut s, e), want, "class({e})");
+        }
+        // Integer arithmetic rounds half away from zero and saturates.
+        for (e, want) in [
+            ("int8(5) / int8(2)", 3.0),
+            ("int8(-5) / 2", -3.0),
+            ("int8(200)", 127.0),
+            ("uint8(3) - uint8(5)", 0.0),
+            ("-int8(-128)", 127.0),
+            ("int8(NaN)", 0.0),
+            ("sum(int8([100 100]))", 127.0),
+            ("idivide(int32(7), int32(2))", 3.0),
+            ("idivide(int32(-7), int32(2), 'floor')", -4.0),
+            ("intmin('int16')", -32768.0),
+        ] {
+            assert_eq!(eval_to(&mut s, e), Value::Num(want), "{e}");
+        }
+        let e = s.run("x = int8(1) + int16(1);").unwrap_err();
+        assert!(e.to_string().contains("same class"), "{e}");
+        assert!(s.run("x = int8([1 2]) * int8([1; 2]);").is_err());
+        assert!(s.run("x = logical(NaN);").is_err());
+        // Predicates.
+        let m = eval_to(
+            &mut s,
+            "[islogical(1) islogical(true) isinteger(int8(1)) isinteger(1) isfloat(1) isfloat(true) isnumeric(true) isnumeric(int8(1)) isa(uint8(1), 'integer') isa(1, 'float')]",
+        );
+        assert_eq!(m.to_matrix().unwrap().data(), &[0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        // Loop variables and function arguments keep their class.
+        s.run("for k = int8(1:2), last = class(k); end; g = @(v) class(v); viah = g(uint16(1));").unwrap();
+        assert_eq!(s.get("last"), Some(&Value::Str("int8".into())));
+        assert_eq!(s.get("viah"), Some(&Value::Str("uint16".into())));
+        // Functions that store or pass on values keep their classes.
+        for (e, want) in [
+            ("getfield(struct('a', true), 'a')", "logical"),
+            ("feval(@(v) v, int16(2))", "int16"),
+            ("num2cell(int8([1 2])){2}", "int8"),
+            ("cellfun(@isempty, {1, [], 'a'})", "logical"),
+            ("arrayfun(@(x) x * 2, int8([1 100]))", "int8"),
+        ] {
+            assert_eq!(class_of_expr(&mut s, e), want, "class({e})");
+        }
+        s.run("[p, q] = deal(true, uint8(4));").unwrap();
+        assert_eq!(class_of_expr(&mut s, "p"), "logical");
+        assert_eq!(class_of_expr(&mut s, "q"), "uint8");
+        assert_eq!(eval_to(&mut s, "jsonencode(struct('a', true, 'c', int8(3)))"), Value::Str("{\"a\":true,\"c\":3.0}".into()));
+    }
+
+    #[test]
+    fn logical_masks_and_typed_assignment() {
+        let mut s = Session::new();
+        // A logical mask of any length selects where it is true; an
+        // all-true mask selects everything.
+        s.run("x = 10:10:50; a = x(true(1,5)); b = x(logical([0 1])); m = false(1,5); m(2) = 7; c = x(m); x(x > 30) = 0;").unwrap();
+        assert_eq!(mat_of(&s, "a"), vec![10.0, 20.0, 30.0, 40.0, 50.0]);
+        assert_eq!(mat_of(&s, "b"), vec![20.0]);
+        assert_eq!(mat_of(&s, "c"), vec![20.0]);
+        assert_eq!(mat_of(&s, "x"), vec![10.0, 20.0, 30.0, 0.0, 0.0]);
+        assert_eq!(class_of_expr(&mut s, "m"), "logical");
+        // Writes convert to the target's class; an integer turns a double
+        // target into its class; indexing keeps the class.
+        s.run("y = int8([1 2 3]); y(2) = 300.4; z = [1 2 3]; z(2) = uint8(9); w = y(2:3); y(1) = [];").unwrap();
+        assert_eq!(mat_of(&s, "y"), vec![127.0, 3.0]);
+        assert_eq!(class_of_expr(&mut s, "y"), "int8");
+        assert_eq!(class_of_expr(&mut s, "z"), "uint8");
+        assert_eq!(class_of_expr(&mut s, "w"), "int8");
+    }
+
+    #[test]
+    fn integer_and_logical_display_save_and_images() {
+        let out = run("a = int8(5)\nb = [1 2 3] > 1\nc = uint8([1 2; 3 4])\ndisp(int16([1 -20]))\nq = intmax('int64')");
+        assert!(out.contains("a =\n\n  int8\n\n   5\n"), "{out}");
+        assert!(out.contains("b =\n\n  1×3 logical array\n\n   0   1   1\n"), "{out}");
+        assert!(out.contains("c =\n\n  2×2 uint8 matrix\n\n   1   2\n   3   4\n"), "{out}");
+        assert!(out.contains("     1   -20\n"), "{out}");
+        assert!(out.contains("   9223372036854775807"), "{out}");
+        // MAT files keep the classes.
+        let dir = std::env::temp_dir().join(format!("matcraft_typed_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("typed.mat").to_string_lossy().replace('\\', "/");
+        let mut s = Session::new();
+        s.run(&format!("a = int16([-3 400]); b = [true false]; save('{f}', 'a', 'b'); clear a b; load('{f}');")).unwrap();
+        assert_eq!(class_of_expr(&mut s, "a"), "int16");
+        assert_eq!(mat_of(&s, "a"), vec![-3.0, 400.0]);
+        assert_eq!(class_of_expr(&mut s, "b"), "logical");
+        // A uint8 image is written as is (no [0,1] rescaling) and reads
+        // back as uint8; im2double and im2uint8 follow the class.
+        let png = dir.join("small.png").to_string_lossy().replace('\\', "/");
+        s.run(&format!("imwrite(uint8([0 1; 1 0]), '{png}'); g = imread('{png}'); d = im2double(uint8(255)); u = im2uint8(0.5);")).unwrap();
+        assert_eq!(class_of_expr(&mut s, "g"), "uint8");
+        assert_eq!(mat_of(&s, "g"), vec![0.0, 1.0, 1.0, 0.0]);
+        assert_eq!(s.get("d"), Some(&Value::Num(1.0)));
+        assert_eq!(s.get("u"), Some(&Typed::scalar(NumClass::UInt8, 128.0)));
+        let _ = std::fs::remove_file(&f);
+        let _ = std::fs::remove_file(&png);
+        let _ = std::fs::remove_dir(&dir);
     }
 
     #[test]
@@ -23343,10 +23667,10 @@ mod tests {
     fn logical_operators() {
         let mut s = Session::new();
         s.run("a = 1 && 0; b = 0 || 1; c = [1 0] & [1 1]; d = c | 0").unwrap();
-        assert_eq!(s.get("a"), Some(&Value::Num(0.0)));
-        assert_eq!(s.get("b"), Some(&Value::Num(1.0)));
+        assert_eq!(s.get("a"), Some(&typed::logical_scalar(false)));
+        assert_eq!(s.get("b"), Some(&typed::logical_scalar(true)));
         match s.get("d") {
-            Some(Value::Mat(m)) => assert_eq!(m.data(), &[1.0, 0.0]),
+            Some(Value::Typed(t)) if t.class == NumClass::Logical => assert_eq!(t.m.data(), &[1.0, 0.0]),
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -23357,8 +23681,8 @@ mod tests {
         // If short-circuiting didn't work, these would error on the
         // unknown function instead of returning 0/1.
         s.run("r = 0 && undefinedfn(1); q = 1 || undefinedfn(2)").unwrap();
-        assert_eq!(s.get("r"), Some(&Value::Num(0.0)));
-        assert_eq!(s.get("q"), Some(&Value::Num(1.0)));
+        assert_eq!(s.get("r"), Some(&typed::logical_scalar(false)));
+        assert_eq!(s.get("q"), Some(&typed::logical_scalar(true)));
     }
 
     #[test]
@@ -23777,8 +24101,8 @@ legend('sig'); grid on; saveas('{f}')"
                e = strfind('hello world', 'o'); f = str2double('3.5'); g = strcat('a', 'b'); h = strtrim('  x  ')",
         )
         .unwrap();
-        assert_eq!(s.get("a"), Some(&Value::Num(1.0)));
-        assert_eq!(s.get("b"), Some(&Value::Num(1.0)));
+        assert_eq!(s.get("a"), Some(&typed::logical_scalar(true)));
+        assert_eq!(s.get("b"), Some(&typed::logical_scalar(true)));
         assert_eq!(s.get("c"), Some(&Value::Str("HI".into())));
         assert_eq!(s.get("d"), Some(&Value::Str("aa cc".into())));
         match s.get("e") {
@@ -24003,12 +24327,12 @@ legend('sig'); grid on; saveas('{f}')"
     fn predicates() {
         let mut s = Session::new();
         s.run("a = isscalar(5); b = isvector([1 2]); c = ischar('x'); d = isnan(nan); e = isempty([]); f = isequal([1 2], [1 2])").unwrap();
-        assert_eq!(s.get("a"), Some(&Value::Num(1.0)));
-        assert_eq!(s.get("b"), Some(&Value::Num(1.0)));
-        assert_eq!(s.get("c"), Some(&Value::Num(1.0)));
-        assert_eq!(s.get("d"), Some(&Value::Num(1.0)));
-        assert_eq!(s.get("e"), Some(&Value::Num(1.0)));
-        assert_eq!(s.get("f"), Some(&Value::Num(1.0)));
+        assert_eq!(s.get("a"), Some(&typed::logical_scalar(true)));
+        assert_eq!(s.get("b"), Some(&typed::logical_scalar(true)));
+        assert_eq!(s.get("c"), Some(&typed::logical_scalar(true)));
+        assert_eq!(s.get("d"), Some(&typed::logical_scalar(true)));
+        assert_eq!(s.get("e"), Some(&typed::logical_scalar(true)));
+        assert_eq!(s.get("f"), Some(&typed::logical_scalar(true)));
     }
 
     fn cell_of(s: &Session, name: &str) -> CellArray {
@@ -24073,9 +24397,9 @@ legend('sig'); grid on; saveas('{f}')"
         let mut s = Session::new();
         s.run("c = {'a' 'b'}; e = cell(2,2); n = numel(e); p = iscell(c); q = iscellstr(c); r = iscellstr({1 'x'});").unwrap();
         assert_eq!(s.get("n"), Some(&Value::Num(4.0)));
-        assert_eq!(s.get("p"), Some(&Value::Num(1.0)));
-        assert_eq!(s.get("q"), Some(&Value::Num(1.0)));
-        assert_eq!(s.get("r"), Some(&Value::Num(0.0)));
+        assert_eq!(s.get("p"), Some(&typed::logical_scalar(true)));
+        assert_eq!(s.get("q"), Some(&typed::logical_scalar(true)));
+        assert_eq!(s.get("r"), Some(&typed::logical_scalar(false)));
         s.run("d = num2cell([1 2 3]); v = cell2mat({1 2; 3 4});").unwrap();
         assert_eq!(cell_of(&s, "d").numel(), 3);
         match s.get("v") {
@@ -24112,9 +24436,11 @@ legend('sig'); grid on; saveas('{f}')"
         }
     }
 
+    /// The value of `expr`, integer and logical values as plain doubles
+    /// (`class(...)` checks the class).
     fn eval_to(s: &mut Session, expr: &str) -> Value {
         s.run(&format!("__t = {expr};")).unwrap();
-        s.get("__t").cloned().unwrap_or(Value::Num(f64::NAN))
+        s.get("__t").cloned().map(typed::strip).unwrap_or(Value::Num(f64::NAN))
     }
 
     #[test]
@@ -24548,9 +24874,9 @@ legend('sig'); grid on; saveas('{f}')"
         let mut s = Session::new();
         s.run("a = 'a' + 1; e = 'a' == 'a'; v = 'abc' == 'abc'; n = -'a';").unwrap();
         assert_eq!(s.get("a"), Some(&Value::Num(98.0)));
-        assert_eq!(s.get("e"), Some(&Value::Num(1.0)));
+        assert_eq!(s.get("e"), Some(&typed::logical_scalar(true)));
         match s.get("v") {
-            Some(Value::Mat(m)) => assert_eq!(m.data(), &[1.0, 1.0, 1.0]),
+            Some(Value::Typed(t)) if t.class == NumClass::Logical => assert_eq!(t.m.data(), &[1.0, 1.0, 1.0]),
             other => panic!("unexpected {other:?}"),
         }
         assert_eq!(s.get("n"), Some(&Value::Num(-97.0)));
@@ -24597,7 +24923,7 @@ legend('sig'); grid on; saveas('{f}')"
             Some(Value::Mat(m)) => assert_eq!(m.data(), &[0.0, 0.0]),
             other => panic!("unexpected {other:?}"),
         }
-        assert_eq!(s.get("e"), Some(&Value::Num(1.0)));
+        assert_eq!(s.get("e"), Some(&typed::logical_scalar(true)));
     }
 
     #[test]
@@ -25924,10 +26250,10 @@ end",
         // class / isa / isobject.
         s.run("n = class(c); t1 = isa(c,'Counter'); t2 = isa(c,'Nope'); t3 = isobject(c); t4 = isobject(3);").unwrap();
         assert_eq!(s.get("n"), Some(&Value::Str("Counter".into())));
-        assert_eq!(s.get("t1"), Some(&Value::Num(1.0)));
-        assert_eq!(s.get("t2"), Some(&Value::Num(0.0)));
-        assert_eq!(s.get("t3"), Some(&Value::Num(1.0)));
-        assert_eq!(s.get("t4"), Some(&Value::Num(0.0)));
+        assert_eq!(s.get("t1"), Some(&typed::logical_scalar(true)));
+        assert_eq!(s.get("t2"), Some(&typed::logical_scalar(false)));
+        assert_eq!(s.get("t3"), Some(&typed::logical_scalar(true)));
+        assert_eq!(s.get("t4"), Some(&typed::logical_scalar(false)));
     }
 
     #[test]
@@ -26452,8 +26778,8 @@ end",
         assert_eq!(s.get("b"), Some(&Value::Num(3.0)));
         assert_eq!(s.get("c"), Some(&Value::Num(30.0)));
         s.run("t = isa(k,'Base'); u = isa(k,'Kid');").unwrap();
-        assert_eq!(s.get("t"), Some(&Value::Num(1.0)));
-        assert_eq!(s.get("u"), Some(&Value::Num(1.0)));
+        assert_eq!(s.get("t"), Some(&typed::logical_scalar(true)));
+        assert_eq!(s.get("u"), Some(&typed::logical_scalar(true)));
     }
 
     #[test]
@@ -26506,7 +26832,7 @@ end",
         s.run("h2 = h; h2.n = 9; b = h.n;").unwrap();
         assert_eq!(s.get("b"), Some(&Value::Num(9.0)));
         s.run("t = isa(h,'handle');").unwrap();
-        assert_eq!(s.get("t"), Some(&Value::Num(1.0)));
+        assert_eq!(s.get("t"), Some(&typed::logical_scalar(true)));
     }
 
     #[test]
@@ -26569,7 +26895,7 @@ end",
         assert_eq!(s.get("ca"), Some(&Value::Str("Col".into())));
         assert_eq!(s.get("va"), Some(&Value::Num(1.0)));
         assert_eq!(s.get("vb"), Some(&Value::Num(2.0)));
-        assert_eq!(s.get("eq"), Some(&Value::Num(0.0)));
+        assert_eq!(s.get("eq"), Some(&typed::logical_scalar(false)));
     }
 
     #[test]
@@ -26598,7 +26924,7 @@ end",
         .unwrap();
         s.run("a = V(2); b = V(3); s = a + b; t = (a == V(2));").unwrap();
         assert_eq!(s.get("s"), Some(&Value::Num(5.0)));
-        assert_eq!(s.get("t"), Some(&Value::Num(1.0)));
+        assert_eq!(s.get("t"), Some(&typed::logical_scalar(true)));
     }
 
     #[test]
@@ -26624,7 +26950,7 @@ end",
         s.run("c = twice(1);").unwrap();
         assert_eq!(s.get("c"), Some(&Value::Num(101.0)));
         s.run("d = isa(w,'Widget'); e = class(w);").unwrap();
-        assert_eq!(s.get("d"), Some(&Value::Num(1.0)));
+        assert_eq!(s.get("d"), Some(&typed::logical_scalar(true)));
         assert_eq!(s.get("e"), Some(&Value::Str("Widget".into())));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -26702,8 +27028,8 @@ end",
         } else {
             panic!("metaclass(o) is not a struct");
         }
-        assert_eq!(s.get("im"), Some(&Value::Num(1.0)));
-        assert_eq!(s.get("ip"), Some(&Value::Num(1.0)));
+        assert_eq!(s.get("im"), Some(&typed::logical_scalar(true)));
+        assert_eq!(s.get("ip"), Some(&typed::logical_scalar(true)));
     }
 
     #[test]
@@ -27690,7 +28016,7 @@ end",
              wsz = size(W1); wmin = min(W1(:)); rng(8); L1 = lognrnd(0, 0.5, 2, 2); lsz = size(L1); lmin = min(L1(:));",
         )
         .unwrap();
-        assert_eq!(s.get("weq"), Some(&Value::Num(1.0)));
+        assert_eq!(s.get("weq"), Some(&typed::logical_scalar(true)));
         assert_eq!(s.get("wsz").and_then(|v| v.to_matrix().ok()).map(|m| m.data().to_vec()), Some(vec![2.0, 3.0]));
         assert!(scalar(&s, "wmin") > 0.0);
         assert_eq!(s.get("lsz").and_then(|v| v.to_matrix().ok()).map(|m| m.data().to_vec()), Some(vec![2.0, 2.0]));
@@ -27788,7 +28114,7 @@ end",
         assert_eq!(s.get("zsz").and_then(|v| v.to_matrix().ok()).map(|m| m.data().to_vec()), Some(vec![40.0, 3.0]));
         assert!(scalar(&s, "sep") > 10.0, "cluster separation = {}", scalar(&s, "sep"));
         assert_eq!(scalar(&s, "bad"), 0.0);
-        assert_eq!(s.get("same"), Some(&Value::Num(1.0)));
+        assert_eq!(s.get("same"), Some(&typed::logical_scalar(true)));
         assert!(scalar(&s, "L") == scalar(&s, "L"), "loss is NaN");
 
         s.run("try, tsne(X, 'Distance', 'cosine'); catch e, msg = e.message; end").unwrap();
@@ -28309,7 +28635,7 @@ end",
         }
 
         s.run("rng(7); A = umap(X, 'NumNeighbors', 3); rng(7); B = umap(X, 'NumNeighbors', 3); same = isequal(A, B);").unwrap();
-        assert_eq!(s.get("same"), Some(&Value::Num(1.0)));
+        assert_eq!(s.get("same"), Some(&typed::logical_scalar(true)));
         s.run("Z = umap(X, 'NumNeighbors', 3, 'NumComponents', 3, 'NumEpochs', 40);").unwrap();
         assert_eq!(s.get("Z").unwrap().dims(), (8, 3));
     }

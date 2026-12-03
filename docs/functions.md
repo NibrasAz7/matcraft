@@ -26,9 +26,9 @@ files or depend on the host platform use a descriptive output.
 - [running/sorting](#running-sorting) — 9 functions
 - [sets](#sets) — 5 functions
 - [bits](#bits) — 7 functions
-- [casts](#casts) — 10 functions
+- [casts](#casts) — 15 functions
 - [elementwise](#elementwise) — 43 functions
-- [types/predicates](#types-predicates) — 16 functions
+- [types/predicates](#types-predicates) — 18 functions
 - [complex](#complex) — 5 functions
 - [poly/signal](#poly-signal) — 11 functions
 - [dsp](#dsp) — 23 functions
@@ -54,7 +54,7 @@ files or depend on the host platform use a descriptive output.
 - [system](#system) — 14 functions
 - [ffi](#ffi) — 7 functions
 - [graphics objects](#graphics-objects) — 9 functions
-- [image io](#image-io) — 4 functions
+- [image io](#image-io) — 5 functions
 - [workspace/env](#workspace-env) — 38 functions
 - [files/path](#files-path) — 21 functions
 - [plotting](#plotting) — 137 functions
@@ -288,16 +288,21 @@ files or depend on the host platform use a descriptive output.
 
 | Function / usage | Description | Example | Output / effect |
 | --- | --- | --- | --- |
-| **`int8`** <code>int8(x)</code> | Round and saturate to int8 range. | <code>r = int8(1.6);</code> | <code>[2]</code> |
-| **`int16`** <code>int16(x)</code> | Round and saturate to int16 range. | <code>r = int16(1.6);</code> | <code>[2]</code> |
-| **`int32`** <code>int32(x)</code> | Round and saturate to int32 range. | <code>r = int32(1.6);</code> | <code>[2]</code> |
-| **`int64`** <code>int64(x)</code> | Round and saturate to int64 range. | <code>r = int64(1.6);</code> | <code>[2]</code> |
-| **`uint8`** <code>uint8(x)</code> | Round and saturate to uint8 range. | <code>r = uint8(300);</code> | <code>[255]</code> |
-| **`uint16`** <code>uint16(x)</code> | Round and saturate to uint16 range. | <code>r = uint16(1.6);</code> | <code>[2]</code> |
-| **`uint32`** <code>uint32(x)</code> | Round and saturate to uint32 range. | <code>r = uint32(1.6);</code> | <code>[2]</code> |
-| **`uint64`** <code>uint64(x)</code> | Round and saturate to uint64 range. | <code>r = uint64(1.6);</code> | <code>[2]</code> |
+| **`int8`** <code>int8(x)</code> | Convert to the int8 class: round half away from zero, saturate to [-128, 127], NaN to 0. Arithmetic on an int8 stays int8. | <code>r = int8(1.6);</code> | <code>[2]</code> |
+| **`int16`** <code>int16(x)</code> | Convert to the int16 class (round, saturate). | <code>r = int16(1.6);</code> | <code>[2]</code> |
+| **`int32`** <code>int32(x)</code> | Convert to the int32 class (round, saturate). | <code>r = int32(1.6);</code> | <code>[2]</code> |
+| **`int64`** <code>int64(x)</code> | Convert to the int64 class (round, saturate; exact up to 2^53). | <code>r = int64(1.6);</code> | <code>[2]</code> |
+| **`uint8`** <code>uint8(x)</code> | Convert to the uint8 class (round, saturate to [0, 255]). | <code>r = uint8(300);</code> | <code>[255]</code> |
+| **`uint16`** <code>uint16(x)</code> | Convert to the uint16 class (round, saturate). | <code>r = uint16(1.6);</code> | <code>[2]</code> |
+| **`uint32`** <code>uint32(x)</code> | Convert to the uint32 class (round, saturate). | <code>r = uint32(1.6);</code> | <code>[2]</code> |
+| **`uint64`** <code>uint64(x)</code> | Convert to the uint64 class (round, saturate; exact up to 2^53). | <code>r = uint64(1.6);</code> | <code>[2]</code> |
 | **`single`** <code>single(x)</code> | Round to single precision (stored as double). | <code>r = single(1.23456789);</code> | <code>[1.2346]</code> |
 | **`class`** <code>class(x)</code> | Class name of a value. | <code>r = class(1);</code> | <code>double</code> |
+| **`cast`** <code>cast(x,class)</code> <code>cast(x,'like',p)</code> | Convert to a named class, or to the class of `p`. | <code>r = cast(3.7,'uint8');</code> | <code>[4]</code> |
+| **`intmax`** <code>intmax([class])</code> | Largest value of an integer class (default int32). | <code>r = intmax('int8');</code> | <code>[127]</code> |
+| **`intmin`** <code>intmin([class])</code> | Smallest value of an integer class (default int32). | <code>r = intmin('int8');</code> | <code>[-128]</code> |
+| **`flintmax`** <code>flintmax(['double'\|'single'])</code> | Largest consecutive integer a floating-point number holds exactly. | <code>r = flintmax;</code> | <code>[9.0072e+15]</code> |
+| **`idivide`** <code>idivide(a,b[,'fix'\|'round'\|'floor'\|'ceil'])</code> | Integer division with a chosen rounding (default toward zero). | <code>r = idivide(int32(7),int32(2));</code> | <code>[3]</code> |
 
 ## elementwise
 
@@ -364,9 +369,11 @@ files or depend on the host platform use a descriptive output.
 | **`isrow`** <code>isrow(x)</code> | True for row vectors. | <code>r = isrow([1 2]);</code> | <code>[1]</code> |
 | **`iscolumn`** <code>iscolumn(x)</code> | True for column vectors. | <code>r = iscolumn([1;2]);</code> | <code>[1]</code> |
 | **`ismatrix`** <code>ismatrix(x)</code> | True for 2-D arrays. | <code>r = ismatrix([1 2;3 4]);</code> | <code>[1]</code> |
-| **`isnumeric`** <code>isnumeric(x)</code> | True for numeric arrays. | <code>r = isnumeric(1);</code> | <code>[1]</code> |
+| **`isnumeric`** <code>isnumeric(x)</code> | True for double and integer arrays (not logical or char). | <code>r = isnumeric(1);</code> | <code>[1]</code> |
 | **`ischar`** <code>ischar(x)</code> | True for character arrays. | <code>r = ischar('a');</code> | <code>[1]</code> |
-| **`islogical`** <code>islogical(x)</code> | True for logical arrays. | <code>r = islogical(true);</code> | <code>[1]</code> |
+| **`islogical`** <code>islogical(x)</code> | True for logical arrays (comparisons, `true`/`false`, `logical`). | <code>r = islogical(1 > 0);</code> | <code>[1]</code> |
+| **`isinteger`** <code>isinteger(x)</code> | True for the integer classes int8 … uint64. | <code>r = isinteger(int8(1));</code> | <code>[1]</code> |
+| **`isfloat`** <code>isfloat(x)</code> | True for double values. | <code>r = isfloat(int8(1));</code> | <code>[0]</code> |
 | **`isreal`** <code>isreal(x)</code> | True when a value has no imaginary part. | <code>r = isreal(1);</code> | <code>[1]</code> |
 | **`isa`** <code>isa(x,class)</code> | True when a value is of a class. | <code>r = isa(1,'double');</code> | <code>[1]</code> |
 | **`isequal`** <code>isequal(a,b,...)</code> | Exact equality test. | <code>r = isequal(1,1);</code> | <code>[1]</code> |
@@ -929,7 +936,7 @@ files or depend on the host platform use a descriptive output.
 | **`blanks`** <code>blanks(n)</code> | String of n spaces. | <code>r = ['&lt;' blanks(3) '&gt;'];</code> | <code>&lt;   &gt;</code> |
 | **`deblank`** <code>deblank(str)</code> | Remove trailing whitespace. | <code>r = deblank('a  ');</code> | <code>a</code> |
 | **`double`** <code>double(x)</code> | Convert to double. | <code>r = double('A');</code> | <code>[65]</code> |
-| **`logical`** <code>logical(x)</code> | Convert to logical. | <code>r = logical([1 0 2]);</code> | <code>[1 0 2]</code> |
+| **`logical`** <code>logical(x)</code> | Convert to the logical class: nonzero is true (NaN is an error). Logical arrays index by mask. | <code>r = logical([1 0 2]);</code> | <code>[1 0 1]</code> |
 | **`char`** <code>char(x)</code> | Convert to a character array. | <code>r = char(65);</code> | <code>A</code> |
 | **`regexp`** <code>regexp(str,pat[,out])</code> | Regular-expression match. | <code>r = regexp('abc','b');</code> | <code>[2]</code> |
 | **`regexpi`** <code>regexpi(str,pat[,out])</code> | Case-insensitive regular-expression match. | <code>r = regexpi('ABC','b');</code> | <code>[2]</code> |
@@ -1042,9 +1049,10 @@ files or depend on the host platform use a descriptive output.
 
 | Function / usage | Description | Example | Output / effect |
 | --- | --- | --- | --- |
-| **`imread`** <code>imread(file)</code> | Read an image file. | <code>imread('image.png')</code> | <code>imread returns a grayscale or RGB image array.</code> |
+| **`imread`** <code>imread(file)</code> | Read an image file as a uint8 grayscale or RGB array. | <code>imread('image.png')</code> | <code>imread returns a grayscale or RGB image array.</code> |
 | **`imwrite`** <code>imwrite(A,file)</code> | Write an image file. | <code>imwrite(rand(8,8), 'image.png')</code> | <code>imwrite writes PNG or JPEG data.</code> |
 | **`im2double`** <code>im2double(A)</code> | Scale integer image data to [0,1]. | <code>r = im2double(uint8(255));</code> | <code>[1]</code> |
+| **`im2uint8`** <code>im2uint8(A)</code> | Scale image data to uint8 [0,255]: doubles from [0,1], uint16 and logical images by their range. | <code>r = im2uint8(0.5);</code> | <code>[128]</code> |
 | **`fspecial`** <code>fspecial(type,size)</code> | Create a standard image filter. | <code>r = fspecial('average',3);</code> | <code>[0.1111 0.1111 0.1111;0.1111 0.1111 0.1111;0.1111 0.1111 0.1111]</code> |
 
 ## workspace/env

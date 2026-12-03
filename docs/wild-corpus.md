@@ -51,7 +51,7 @@
   command-form `-flag` args (`mex -outdir bin`) and `~` paths
   (`cd ~/x`), `case'2d'` keyword-quote strings, Fortran `d`/`D`
   exponents (`0.5d-6`), and `zeros(m,n,'uint8')`/`'like',x` type-spec
-  tails (accepted; all values are f64 — a documented deviation); (3)
+  tails (accepted; integer and logical classes now honour it); (3)
   nested `function`s inside `end`-terminated method bodies
   (`classdef`/`methods` blocks share the file-local hoisting rule),
   `%{ … %}` block comments, `catch x = …` Octave-dialect disambiguation,
