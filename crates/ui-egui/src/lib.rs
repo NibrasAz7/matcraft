@@ -925,7 +925,7 @@ impl MatApp {
             return;
         }
         let aspect = (plot.width() / plot.height().max(1.0)).max(1e-3);
-        let cb = gpufig::GpuFig { geom: geom.clone(), az: azel.0, el: azel.1, view: view3d, aspect };
+        let cb = gpufig::GpuFig { geom: geom.clone(), az: azel.0, el: azel.1, view: view3d, aspect, size: [plot.width(), plot.height()] };
         ui.painter().add(egui_wgpu::Callback::new_paint_callback(plot, cb));
         // Overlays are clipped to the figure area, so a zoomed or panned
         // scene never paints labels over neighbouring panels.

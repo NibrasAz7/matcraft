@@ -39,3 +39,7 @@ craft-atomic = { path = "../../../craft-libs/crates/atomic" }
 # AI panel: BYO endpoints and curated model downloads (registry rendering).
 craft-ai = { path = "../../../craft-libs/crates/ai" }
 rfd = "0.17"
+
+[dev-dependencies]
+# Blocks on wgpu adapter/device requests in the offscreen render tests.
+pollster = "0.4"

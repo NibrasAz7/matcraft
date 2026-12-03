@@ -3038,6 +3038,7 @@ dependencies = [
  "matlang",
  "matplot",
  "png 0.18.1",
+ "pollster 0.4.0",
  "resvg",
  "rfd",
  "serde",
