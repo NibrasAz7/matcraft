@@ -10785,15 +10785,25 @@ impl Session {
                     if x.numel() != y.numel() || y.numel() != z.numel() {
                         return Err(LangError::new("plot3 vectors must be the same length", 0));
                     }
-                    let spec = match v.get(i + 3) {
-                        Some(Value::Str(s)) => {
+                    // An optional LineSpec, then ('Name', value) line
+                    // properties, as for plot.
+                    i += 3;
+                    let mut spec = match v.get(i) {
+                        Some(Value::Str(s)) if !is_plot_prop(s) => {
                             i += 1;
                             matplot::LineSpec::parse(s)
                         }
                         _ => matplot::LineSpec::new(),
                     };
+                    while let Some(Value::Str(key)) = v.get(i) {
+                        if !is_plot_prop(key) {
+                            return Err(LangError::new(format!("plot3: unknown option '{key}'"), 0));
+                        }
+                        let val = v.get(i + 1).ok_or_else(|| LangError::new(format!("plot3: '{key}' needs a value"), 0))?.clone();
+                        apply_plot_prop(&mut spec, key, &val)?;
+                        i += 2;
+                    }
                     self.figure_mut().push_xyz(x.data().to_vec(), y.data().to_vec(), z.data().to_vec(), spec);
-                    i += 3;
                     added = true;
                 }
                 if !added {
@@ -15859,18 +15869,45 @@ impl Session {
                 Ok(vec![Value::Mat(kernel)])
             }
             "peaks" => {
-                let n = v.first().map(|x| x.scalar()).transpose()?.unwrap_or(49.0).max(1.0) as usize;
-                check_elems(n.saturating_mul(n))?;
-                let (mut x, mut y, mut z) = (Matrix::zeros(n, n), Matrix::zeros(n, n), Matrix::zeros(n, n));
-                for c in 0..n {
-                    for r in 0..n {
-                        let xv = -3.0 + 6.0 * c as f64 / (n.saturating_sub(1)).max(1) as f64;
-                        let yv = -3.0 + 6.0 * r as f64 / (n.saturating_sub(1)).max(1) as f64;
+                // peaks(n) samples [-3, 3] at n points per side (49 by
+                // default), peaks(V) uses the vector V for both, and
+                // peaks(X, Y) evaluates at the given points.
+                let (x, y) = match v.as_slice() {
+                    [a, b] => {
+                        let (x, y) = (a.to_matrix()?, b.to_matrix()?);
+                        if x.shape() != y.shape() {
+                            return Err(LangError::new("peaks: X and Y must be the same size", 0));
+                        }
+                        (x, y)
+                    }
+                    [] | [_] => {
+                        let line: Vec<f64> = match v.first().map(|a| a.to_matrix()).transpose()? {
+                            Some(m) if m.numel() > 1 => m.data().to_vec(),
+                            m => {
+                                let n = m.and_then(|m| m.data().first().copied()).unwrap_or(49.0).max(1.0) as usize;
+                                (0..n).map(|k| -3.0 + 6.0 * k as f64 / n.saturating_sub(1).max(1) as f64).collect()
+                            }
+                        };
+                        let n = line.len();
+                        check_elems(n.saturating_mul(n))?;
+                        let (mut x, mut y) = (Matrix::zeros(n, n), Matrix::zeros(n, n));
+                        for c in 0..n {
+                            for r in 0..n {
+                                let _ = x.set(r, c, line[c]);
+                                let _ = y.set(r, c, line[r]);
+                            }
+                        }
+                        (x, y)
+                    }
+                    _ => return Err(LangError::new("peaks takes (n), (V) or (X, Y)", 0)),
+                };
+                let mut z = Matrix::zeros(x.rows(), x.cols());
+                for c in 0..x.cols() {
+                    for r in 0..x.rows() {
+                        let (xv, yv) = (x.get(r, c).unwrap_or(f64::NAN), y.get(r, c).unwrap_or(f64::NAN));
                         let zv = 3.0 * (1.0 - xv).powi(2) * (-(xv * xv) - (yv + 1.0) * (yv + 1.0)).exp()
                             - 10.0 * (xv / 5.0 - xv.powi(3) - yv.powi(5)) * (-(xv * xv) - yv * yv).exp()
                             - (1.0 / 3.0) * (-((xv + 1.0) * (xv + 1.0)) - yv * yv).exp();
-                        let _ = x.set(r, c, xv);
-                        let _ = y.set(r, c, yv);
                         let _ = z.set(r, c, zv);
                     }
                 }
@@ -18519,6 +18556,13 @@ fn apply_plot_prop(spec: &mut matplot::LineSpec, key: &str, val: &Value) -> Resu
         }
         "fontsize" | "markersize" => {
             spec.size = Some(val.scalar()?.max(1.0));
+        }
+        "linewidth" => {
+            let w = val.scalar()?;
+            if !(w.is_finite() && w > 0.0) {
+                return Err(LangError::new("plot: 'LineWidth' must be a positive number", 0));
+            }
+            spec.width = Some(w);
         }
         "horizontalalignment" => {
             let Value::Str(s) = val else {
@@ -22434,6 +22478,21 @@ mod tests {
     }
 
     #[test]
+    fn peaks_takes_a_size_a_vector_or_points() {
+        let mut s = Session::new();
+        s.run("a = peaks(3); [X, Y] = meshgrid(-3:3:3); b = peaks(X, Y); c = peaks([-3 0 3]); d = peaks(0, 0); [P, Q, R] = peaks([1 2]);").unwrap();
+        let a = mat_of(&s, "a");
+        assert_eq!(a, mat_of(&s, "b"));
+        assert_eq!(a, mat_of(&s, "c"));
+        // The centre value is 3/e - 1/(3e).
+        assert!((mat_of(&s, "d")[0] - (8.0 / 3.0) / std::f64::consts::E).abs() < 1e-12);
+        assert_eq!(mat_of(&s, "P"), vec![1.0, 1.0, 2.0, 2.0]);
+        assert_eq!(mat_of(&s, "Q"), vec![1.0, 2.0, 1.0, 2.0]);
+        assert_eq!(mat_of(&s, "R").len(), 4);
+        assert!(s.run("peaks([1 2], [1 2 3])").is_err());
+    }
+
+    #[test]
     fn pcolor_draws_curved_grids() {
         let mut s = Session::new();
         // A polar grid: X and Y give every grid point; each cell becomes a
@@ -22948,6 +23007,26 @@ mod tests {
         s.run("clf; plot(1:3, 1:3, 'o', 'MarkerFaceColor', 'g', 'MarkerSize', 10);").unwrap();
         let svg = matplot::to_svg(&s.figures()[0]);
         assert!(svg.contains("r=\"6.00\" fill=\"#00ff00\""), "{svg}");
+    }
+
+    #[test]
+    fn line_width_and_line_properties_reach_2d_and_3d_plots() {
+        let mut s = Session::new();
+        // 'LineWidth' thickens the line by 4/3 px per point past 0.5.
+        s.run("plot(1:3, [1 3 2], 'LineWidth', 2);").unwrap();
+        let f = &s.figures()[0];
+        assert_eq!(f.series[0].spec.width, Some(2.0));
+        assert!(matplot::to_svg(f).contains("stroke-width=\"3.6\""));
+        // plot3 takes the same properties; 'LineWidth' is not a line spec.
+        s.run("figure; plot3(1:3, 1:3, [1 3 2], 'LineWidth', 2);").unwrap();
+        let g = &s.figures()[1].series[0];
+        assert_eq!((g.spec.width, g.spec.marker), (Some(2.0), None));
+        s.run("figure; plot3(1:3, 1:3, [1 3 2], 'r--o', 'MarkerSize', 4);").unwrap();
+        let g = &s.figures()[2].series[0];
+        assert_eq!((g.spec.marker, g.spec.size, g.spec.color), (Some(matplot::Marker::Circle), Some(4.0), Some(matplot::Rgb(255, 0, 0))));
+        assert!(s.run("plot3(1:3, 1:3, 1:3, 'LineWidth')").is_err());
+        assert!(s.run("plot3(1:3, 1:3, 1:3, 'b', 'Bogus', 1)").is_err());
+        assert!(s.run("plot(1:3, 1:3, 'LineWidth', 0)").is_err());
     }
 
     #[test]

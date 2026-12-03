@@ -261,6 +261,8 @@ pub struct LineSpec {
     pub marker_face: Option<Rgb>,
     /// `text`'s `'HorizontalAlignment'` (default left, i.e. `Start`).
     pub align: Option<Anchor>,
+    /// `'LineWidth'` in points (MATLAB's default is 0.5).
+    pub width: Option<f64>,
 }
 
 impl Default for LineSpec {
@@ -271,12 +273,12 @@ impl Default for LineSpec {
 
 impl LineSpec {
     pub fn new() -> Self {
-        LineSpec { color: None, dash: DashStyle::Solid, marker: None, size: None, marker_face: None, align: None }
+        LineSpec { color: None, dash: DashStyle::Solid, marker: None, size: None, marker_face: None, align: None, width: None }
     }
 
     /// Parse a MATLAB-style spec string. Unknown characters are ignored.
     pub fn parse(s: &str) -> Self {
-        let mut out = LineSpec { color: None, dash: DashStyle::Solid, marker: None, size: None, marker_face: None, align: None };
+        let mut out = LineSpec { color: None, dash: DashStyle::Solid, marker: None, size: None, marker_face: None, align: None, width: None };
         let mut saw_dash = false;
         let cs: Vec<char> = s.chars().collect();
         let mut i = 0;
@@ -2443,7 +2445,8 @@ preserveAspectRatio=\"none\"{render} href=\"data:image/png;base64,{}\"/>\n",
                 }
                 prev = Some((cx, cy));
             }
-            o.push_str(&format!("<path d=\"{d}\" fill=\"none\" stroke=\"{col}\" stroke-width=\"1.6\"{dash}/>\n"));
+            let w = num_attr(line_px(s.spec.width, 1.6));
+            o.push_str(&format!("<path d=\"{d}\" fill=\"none\" stroke=\"{col}\" stroke-width=\"{w}\"{dash}/>\n"));
         }
         // Markers.
         let marker = match s.kind {
@@ -3114,7 +3117,8 @@ fn draw_axes3d(o: &mut String, fig: &Figure, ax: f64, ay: f64, aw: f64, ah: f64,
                     started = true;
                 }
                 if s.spec.dash != DashStyle::None {
-                    o.push_str(&format!("<path d=\"{d}\" fill=\"none\" stroke=\"{col}\" stroke-width=\"1.6\"/>\n"));
+                    let (w, dash) = (num_attr(line_px(s.spec.width, 1.6)), dash_attr(s.spec.dash));
+                    o.push_str(&format!("<path d=\"{d}\" fill=\"none\" stroke=\"{col}\" stroke-width=\"{w}\"{dash}/>\n"));
                 }
                 if let Some(mk) = s.spec.marker {
                     for i in 0..s.x.len().min(s.y.len()).min(s.z.len()) {
@@ -3526,6 +3530,22 @@ pub struct MarkerStyle {
 /// The marker style for point `i` of a series: per-point colour and size
 /// when given (`scatter`), else the series colour and `MarkerSize`
 /// (default 6 pt, about a 3.6 px radius).
+/// A line's drawn width in pixels: `base` for the default 0.5 pt, growing
+/// by 4/3 px per point beyond it (96 dpi), as `'LineWidth'` thickens
+/// MATLAB's lines.
+/// A number for an SVG attribute: two decimals, trailing zeros dropped.
+fn num_attr(v: f64) -> String {
+    let t = format!("{v:.2}");
+    t.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+pub fn line_px(width: Option<f64>, base: f64) -> f64 {
+    match width {
+        Some(w) if w.is_finite() && w > 0.0 => (base + (w - 0.5) * 4.0 / 3.0).max(0.5),
+        _ => base,
+    }
+}
+
 pub fn marker_style(s: &Series, i: usize) -> MarkerStyle {
     let color = s.colors.get(i).copied().or(s.spec.color).unwrap_or(CYCLE[0]);
     // MarkerSize is a diameter in points; scatter sizes are areas in points².

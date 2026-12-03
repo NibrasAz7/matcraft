@@ -71,7 +71,7 @@ files or depend on the host platform use a descriptive output.
 | **`false`** <code>false(n) &#124; false(m,n)</code> | Logical false array. | <code>r = false(2);</code> | <code>[0 0;0 0]</code> |
 | **`eye`** <code>eye(n) &#124; eye(m,n)</code> | Identity matrix. | <code>r = eye(2);</code> | <code>[1 0;0 1]</code> |
 | **`magic`** <code>magic(n)</code> | Magic square. | <code>r = magic(3);</code> | <code>[8 1 6;3 5 7;4 9 2]</code> |
-| **`peaks`** <code>peaks(n) &#124; [X,Y,Z] = peaks(n)</code> | Classic peaks demo surface. | <code>r = size(peaks(3));</code> | <code>[3 3]</code> |
+| **`peaks`** <code>peaks(n) &#124; peaks(V) &#124; peaks(X,Y) &#124; [X,Y,Z] = peaks(...)</code> | Classic peaks demo surface: n points per side over [-3, 3] (49 by default), the vector V for both axes, or the points X, Y. | <code>r = size(peaks(3));</code> | <code>[3 3]</code> |
 | **`rand`** <code>rand(n) &#124; rand(m,n)</code> | Uniform random numbers in [0,1]. | <code>rng(1); r = rand(1,3);</code> | <code>[0.5666 0.7458 0.971]</code> |
 | **`randn`** <code>randn(n) &#124; randn(m,n)</code> | Standard normal random numbers. | <code>rng(1); r = randn(1,3);</code> | <code>[1.4243 -0.6189 -0.5908]</code> |
 | **`randi`** <code>randi(imax,sz)</code> | Uniform random integers from 1 to imax. | <code>rng(1); r = randi(5,1,4);</code> | <code>[3 4 5 3]</code> |
@@ -1131,7 +1131,7 @@ files or depend on the host platform use a descriptive output.
 | **`clf`** <code>clf</code> | Clear the current figure. | <code>clf; r = 'cleared';</code> | <code>cleared</code> |
 | **`close`** <code>close([handle&#124;all])</code> | Close figures. | <code>close all; r = 'closed';</code> | <code>closed</code> |
 | **`subplot`** <code>subplot(m,n,p)</code> | Select an axes tile. | <code>clf; r = subplot(1,2,1);</code> | <code>[1]</code> |
-| **`plot`** <code>plot(x,y[,spec]) &#124; plot(G,Name,Value)</code> | Line plot; for a graph, nodes laid out automatically (layered for directed acyclic graphs, force-directed otherwise) or by 'Layout' ('force', 'layered', 'circle'), with 'NodeLabel', 'EdgeLabel', 'NodeColor', 'EdgeColor', 'XData' and 'YData'. | <code>clf; plot(1:3); r = gcf;</code> | <code>[1]</code> |
+| **`plot`** <code>plot(x,y[,spec][,Name,Value]) &#124; plot(G,Name,Value)</code> | Line plot ('LineWidth', 'Color', 'LineStyle', 'Marker', 'MarkerSize', 'MarkerFaceColor'); for a graph, nodes laid out automatically (layered for directed acyclic graphs, force-directed otherwise) or by 'Layout' ('force', 'layered', 'circle'), with 'NodeLabel', 'EdgeLabel', 'NodeColor', 'EdgeColor', 'XData' and 'YData'. | <code>clf; plot(1:3); r = gcf;</code> | <code>[1]</code> |
 | **`scatter`** <code>scatter(x,y[,spec])</code> | Scatter plot. | <code>clf; scatter(1:3,[3 1 2]); r = gcf;</code> | <code>[1]</code> |
 | **`stem`** <code>stem(x,y)</code> | Stem plot. | <code>clf; stem(1:3,[3 1 2]); r = gcf;</code> | <code>[1]</code> |
 | **`bar`** <code>bar(y) &#124; bar(x,y)</code> | Vertical bar chart; accepts `'FaceColor'`, `'EdgeColor'`, `'FaceAlpha'`, `'BarWidth'` and `'stacked'`. | <code>clf; bar([3 1 2]); r = gcf;</code> | <code>[1]</code> |
@@ -1253,7 +1253,7 @@ files or depend on the host platform use a descriptive output.
 | **`white`** <code>white([n])</code> | All-white colormap. | <code>r = size(white(4));</code> | <code>[4 3]</code> |
 | **`pie`** <code>pie(x[,labels])</code> | Pie chart. | <code>clf; pie([1 2 3]); r = gcf;</code> | <code>[1]</code> |
 | **`contour`** <code>contour(Z[,n])</code> | Contour plot. | <code>clf; contour(magic(3)); r = gcf;</code> | <code>[1]</code> |
-| **`plot3`** <code>plot3(x,y,z[,spec])</code> | 3-D line plot. | <code>clf; plot3(1:3,1:3,1:3); r = gcf;</code> | <code>[1]</code> |
+| **`plot3`** <code>plot3(x,y,z[,spec][,Name,Value])</code> | 3-D line plot, with the same line properties as plot ('LineWidth', 'Color', 'Marker', ...). | <code>clf; plot3(1:3,1:3,1:3); r = gcf;</code> | <code>[1]</code> |
 | **`surf`** <code>surf([X,Y,]Z[,C],Name,Value)</code> | 3-D shaded surface, coloured by Z or by a separate array C; takes `'FaceColor'` (colour, `'flat'`, `'interp'`, `'none'`), `'EdgeColor'` (colour or `'none'`), `'FaceAlpha'` and `'LineStyle','none'`. | <code>clf; surf(magic(3)); r = gcf;</code> | <code>[1]</code> |
 | **`surfl`** <code>surfl(Z)</code> | Lit 3-D surface. | <code>clf; surfl(magic(3)); r = gcf;</code> | <code>[1]</code> |
 | **`surfc`** <code>surfc(Z)</code> | Surface with base contours. | <code>clf; surfc(magic(3)); r = gcf;</code> | <code>[1]</code> |
