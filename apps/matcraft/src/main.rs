@@ -33,7 +33,12 @@ fn main() -> eframe::Result<()> {
             s => eprintln!("unknown argument `{s}`"),
         }
     }
-    let native = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([1400.0, 900.0]), ..Default::default() };
+    // The 3-D figure view depth-tests against this buffer.
+    let native = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1400.0, 900.0]),
+        depth_buffer: matcraft_ui_egui::gpufig::DEPTH_BITS,
+        ..Default::default()
+    };
     eframe::run_native(
         "MatCraft",
         native,

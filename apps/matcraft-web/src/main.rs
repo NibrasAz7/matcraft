@@ -18,7 +18,8 @@ fn main() {
         let Some(canvas) = document.get_element_by_id("matcraft_canvas").and_then(|e| e.dyn_into::<web_sys::HtmlCanvasElement>().ok()) else {
             return;
         };
-        let options = eframe::WebOptions::default();
+        // The 3-D figure view depth-tests against this buffer.
+        let options = eframe::WebOptions { depth_buffer: matcraft_ui_egui::gpufig::DEPTH_BITS, ..Default::default() };
         let result = eframe::WebRunner::new().start(canvas, options, Box::new(|cc| Ok(Box::new(MatApp::new(cc, MatAppOptions::default()))))).await;
         if let Some(el) = document.get_element_by_id("matcraft_loading") {
             if result.is_ok() {

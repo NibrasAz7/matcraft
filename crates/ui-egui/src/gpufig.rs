@@ -7,13 +7,14 @@
 //! Geometry and the orthographic projection mirror [`matplot::to_svg`]'s
 //! 3-D path so the viewport and `saveas` exports agree.
 //!
-//! egui's callback render pass has no depth attachment, so everything is
-//! painter-sorted far→near per frame on the CPU — the same ordering rule
-//! `to_svg` uses. Faces, line pieces and markers share one sorted list.
-//! Lines and face edges become screen-space strips of a fixed pixel width,
-//! built per frame for the current view, and each face's edges are drawn
-//! right after it: lines behind a surface stay hidden, and edges stay thin
-//! whatever the size of their face.
+//! The host gives egui's render pass a depth buffer ([`DEPTH_BITS`]), so
+//! faces, lines and markers are depth-tested per pixel: surfaces that cut
+//! through each other meet along a clean line. Everything is also sorted
+//! far→near per frame on the CPU (the rule `to_svg` uses), which blends
+//! see-through faces in the right order. Lines and face edges become
+//! screen-space strips of a fixed pixel width, built per frame for the
+//! current view and lifted a hair toward the camera so they win over
+//! their own face; edges stay thin whatever the size of their face.
 
 use std::sync::Arc;
 
@@ -86,6 +87,16 @@ fn mid(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 
 /// Default width of face edges, the axes box and unstyled lines, points.
 const THIN: f32 = 1.0;
+
+/// Bits of the depth buffer the host must give egui's render pass
+/// (`NativeOptions::depth_buffer` / `WebOptions::depth_buffer`): the 3-D
+/// pipeline is built for that format.
+pub const DEPTH_BITS: u8 = 24;
+
+/// How far lines and markers move toward the camera (normalized units, the
+/// box spanning 2 per axis) so they pass the depth test over the faces
+/// they lie on.
+const LIFT: f64 = 0.004;
 
 /// Flatten a figure's 3-D series into normalized-space sortable items —
 /// the same vertex order and colouring rules as `to_svg`'s 3-D path.
@@ -314,6 +325,8 @@ impl Geom {
         let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
         // A normalized point moved (ox, oy) pixels on screen (y up).
         let shift = |p: [f64; 3], ox: f64, oy: f64| [0, 1, 2].map(|k| p[k] + r[k] * ox / sx + s[k] * oy / sy);
+        // Lines and markers sit a hair toward the camera (`c` points at it).
+        let lift = |p: [f64; 3]| [0, 1, 2].map(|k| p[k] + c[k] * LIFT);
         let mut order: Vec<(f64, usize)> = self.items.iter().enumerate().map(|(i, it)| (dot(c, it.key), i)).collect();
         order.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         let mut out: Vec<Vert> = Vec::with_capacity(self.items.len() * 6);
@@ -339,8 +352,9 @@ impl Geom {
             let Some(item) = self.items.get(i) else { continue };
             match item.prim {
                 Prim::Tri(v) => out.extend_from_slice(&v),
-                Prim::Stroke { a, b, col, width } => strip(&mut out, a, b, col, f64::from(width) * ppp),
+                Prim::Stroke { a, b, col, width } => strip(&mut out, lift(a), lift(b), col, f64::from(width) * ppp),
                 Prim::Mark { p, shape, r: rad, edge, face } => {
+                    let p = lift(p);
                     let rr = f64::from(rad) * ppp;
                     let ring = |n: usize, rad: f64| -> Vec<(f64, f64)> {
                         (0..n).map(|k| (k as f64 * std::f64::consts::TAU / n as f64).sin_cos()).map(|(sn, cs)| (rad * cs, rad * sn)).collect()
@@ -441,7 +455,8 @@ fn fit(az: f64, el: f64, v: View3d, aspect: f32) -> [f64; 4] {
 }
 
 /// Clip-space matrix (column-major, wgpu layout): ortho projection + fit +
-/// zoom/pan + depth remap into [0, 1].
+/// zoom/pan + depth remap into [0.05, 0.95], nearer points smaller (the
+/// depth buffer clears to 1 and keeps the least).
 fn view_matrix(az: f64, el: f64, v: View3d, aspect: f32) -> [[f32; 4]; 4] {
     let [kx, ky, kd, dm] = fit(az, el, v, aspect);
     let (r, s, c) = view_basis(az, el);
@@ -449,7 +464,7 @@ fn view_matrix(az: f64, el: f64, v: View3d, aspect: f32) -> [[f32; 4]; 4] {
     let rows = [
         [r[0] * kx, r[1] * kx, 0.0, f64::from(v.pan[0])],
         [s[0] * ky, s[1] * ky, s[2] * ky, f64::from(v.pan[1])],
-        [c[0] * kd, c[1] * kd, c[2] * kd, 0.5 - dm * kd],
+        [-c[0] * kd, -c[1] * kd, -c[2] * kd, 0.5 + dm * kd],
         [0.0, 0.0, 0.0, 1.0],
     ];
     let mut m = [[0.0f32; 4]; 4];
@@ -478,9 +493,14 @@ struct VBuf {
     n: u32,
 }
 
+/// The depth format matching [`DEPTH_BITS`].
+pub fn depth_format() -> Option<wgpu::TextureFormat> {
+    egui_wgpu::depth_format_from_bits(DEPTH_BITS, 0)
+}
+
 /// Create the shared pipeline state — called once per `RenderState` by
-/// [`insert_pipes`].
-fn new_pipes(device: &wgpu::Device, format: wgpu::TextureFormat) -> GpuPipes {
+/// [`insert_pipes`]. `depth` is the render pass's depth format, if any.
+fn new_pipes(device: &wgpu::Device, format: wgpu::TextureFormat, depth: Option<wgpu::TextureFormat>) -> GpuPipes {
     let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("gpufig"),
         entries: &[wgpu::BindGroupLayoutEntry {
@@ -530,7 +550,13 @@ struct Out { @builtin(position) p: vec4<f32>, @location(0) c: vec4<f32> };
             targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
         }),
         primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
-        depth_stencil: None,
+        depth_stencil: depth.map(|format| wgpu::DepthStencilState {
+            format,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
         cache: None,
@@ -555,7 +581,7 @@ struct Out { @builtin(position) p: vec4<f32>, @location(0) c: vec4<f32> };
 pub fn insert_pipes(render_state: &egui_wgpu::RenderState) {
     let mut renderer = render_state.renderer.write();
     if renderer.callback_resources.get::<GpuPipes>().is_none() {
-        renderer.callback_resources.insert(new_pipes(&render_state.device, render_state.target_format));
+        renderer.callback_resources.insert(new_pipes(&render_state.device, render_state.target_format, depth_format()));
     }
 }
 
@@ -880,8 +906,9 @@ mod tests {
             let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
             let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
             let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
-            let mut renderer = egui_wgpu::Renderer::new(&device, FMT, egui_wgpu::RendererOptions::default());
-            renderer.callback_resources.insert(new_pipes(&device, FMT));
+            let options = egui_wgpu::RendererOptions { depth_stencil_format: depth_format(), ..Default::default() };
+            let mut renderer = egui_wgpu::Renderer::new(&device, FMT, options);
+            renderer.callback_resources.insert(new_pipes(&device, FMT, depth_format()));
             Some(Offscreen { device, queue, renderer, ctx: egui::Context::default(), t: 0.0, mods: egui::Modifiers::NONE })
         }
 
@@ -915,6 +942,21 @@ mod tests {
                 view_formats: &[],
             });
             let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            // The depth buffer the app asks eframe for, cleared to 1 per frame.
+            let depth = depth_format().map(|format| {
+                self.device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some("offscreen depth"),
+                        size,
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                        view_formats: &[],
+                    })
+                    .create_view(&wgpu::TextureViewDescriptor::default())
+            });
             let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
             let mut cmds = self.renderer.update_buffers(&self.device, &self.queue, &mut enc, &prims, &screen);
             {
@@ -931,6 +973,11 @@ mod tests {
                             store: wgpu::StoreOp::Store,
                         },
                     })],
+                    depth_stencil_attachment: depth.as_ref().map(|view| wgpu::RenderPassDepthStencilAttachment {
+                        view,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                        stencil_ops: None,
+                    }),
                     ..Default::default()
                 });
                 self.renderer.render(&mut pass.forget_lifetime(), &prims, &screen);
@@ -1112,5 +1159,48 @@ mod tests {
             assert!(changed(&start, &held[2]) > 2_000, "{name}: orbit must change the picture");
             save_shot(&format!("kind_{name}_1"), &held[2]);
         }
+    }
+
+    #[test]
+    fn rendered_3d_window_cuts_crossing_surfaces_cleanly() {
+        let Some(mut g) = Offscreen::new() else {
+            eprintln!("no GPU adapter: offscreen 3-D render skipped");
+            return;
+        };
+        // A tilted and a flat coarse plane that cut through each other along
+        // x = 0, across the middle of a row of faces: with
+        // depth testing the red/blue border on screen is a straight line,
+        // not the stair steps of whole faces painted in order.
+        let mut app = app_with(
+            "[X, Y] = meshgrid(-1:0.4:1); surf(X, Y, X, 'FaceColor', 'r', 'EdgeColor', 'none'); hold on; surf(X, Y, 0*X, 'FaceColor', 'b', 'EdgeColor', 'none');",
+        );
+        let _ = g.frame(&mut app, Vec::new());
+        let px = g.frame(&mut app, Vec::new());
+        save_shot("cut", &px);
+        let at = |x: u32, y: u32| px.get(((y * W + x) * 4) as usize..((y * W + x) * 4 + 3) as usize).map(|p| (p[0], p[1], p[2]));
+        let (red, blue) = (Some((255, 0, 0)), Some((0, 0, 255)));
+        // The cut (x = 0, z = 0) on screen: the scene fills the frame.
+        let aspect = W as f32 / H as f32;
+        let screen = |n: (f64, f64, f64)| {
+            let (x, y) = to_ndc(-37.5, 30.0, View3d::default(), aspect, n);
+            (f64::from(W) / 2.0 * (1.0 + f64::from(x)), f64::from(H) / 2.0 * (1.0 - f64::from(y)))
+        };
+        let (p0, p1) = (screen((0.0, -0.9, 0.0)), screen((0.0, 0.9, 0.0)));
+        let (dx, dy) = (p1.0 - p0.0, p1.1 - p0.1);
+        let len = dx.hypot(dy);
+        let (nx, ny) = (-dy / len, dx / len);
+        // Five pixels to either side of the cut, all along it, one plane
+        // shows on one side and the other on the other.
+        let k = 40;
+        let clean = (0..=k)
+            .filter(|&i| {
+                let t = f64::from(i) / f64::from(k);
+                let (x, y) = (p0.0 + dx * t, p0.1 + dy * t);
+                let side = |d: f64| at((x + nx * d).round() as u32, (y + ny * d).round() as u32);
+                let (a, b) = (side(5.0), side(-5.0));
+                (a == red && b == blue) || (a == blue && b == red)
+            })
+            .count();
+        assert!(clean as i32 >= k, "the planes meet cleanly at only {clean} of {} points along the cut", k + 1);
     }
 }
